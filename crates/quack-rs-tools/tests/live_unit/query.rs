@@ -103,7 +103,7 @@ fn multi_chunk_results_are_fully_drained() {
     let (db, con) = unsafe { open_raw() };
 
     // More rows than one vector holds, so DuckDB returns several chunks.
-    let rows = crate::vector::vector_size() * 3 + 7;
+    let rows = quack_rs::vector::vector_size() * 3 + 7;
     let sql = format!("SELECT i FROM range({rows}) t(i)");
     let mut result = unsafe { query(con, &sql) }.expect("range query");
 

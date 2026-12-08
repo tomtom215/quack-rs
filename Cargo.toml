@@ -1,5 +1,6 @@
 [workspace]
 members = [".", "crates/quack-rs-tools"]
+exclude = ["examples/hello-ext", "fuzz", "book/doctest", "benches/engine"]
 resolver = "3"
 
 [workspace.package]

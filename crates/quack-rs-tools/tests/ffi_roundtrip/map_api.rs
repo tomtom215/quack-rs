@@ -33,7 +33,7 @@ fn map_type() -> LogicalType {
 
 /// The key of entry `j` of the map for `x`.
 fn key_of(x: i64, j: usize) -> String {
-    if j % 2 == 0 {
+    if j.is_multiple_of(2) {
         format!("k{j}")
     } else {
         format!("a longer key number {x}-{j}")

@@ -13,7 +13,7 @@ use quack_rs::query::OwnedConnection;
 use super::Fixture;
 
 /// The row `statement` returns: `(length, is_null, text)`.
-fn row(stmt: &quack_rs::query::PreparedStatement) -> (i64, bool, Option<String>) {
+fn row(stmt: &quack_rs::query::PreparedStatement<'_>) -> (i64, bool, Option<String>) {
     let mut result = stmt.execute().expect("execute");
     let chunk = result.next_chunk().expect("fetch").expect("one row");
     assert_eq!(chunk.size(), 1);

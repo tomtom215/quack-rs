@@ -29,7 +29,6 @@ fn an_appender_round_trips_through_its_raw_handle() {
     let appender = unsafe { Appender::from_raw(raw) };
     appender.row(|row| row.append_i32(2)).expect("row 2");
     appender.close().expect("close");
-    drop(appender);
     assert_eq!(count(&fx, "SELECT sum(a)::BIGINT FROM ar"), Some(3));
 }
 
@@ -205,7 +204,6 @@ mod for_query {
             .expect("row");
         let err = appender.close().expect_err("the flush binds the query");
         assert!(err.to_string().contains("no_such_table"), "{err}");
-        drop(appender);
         assert_eq!(count(&fx, "SELECT 1::BIGINT"), Some(1));
     }
 }

@@ -7,6 +7,7 @@
 
 use super::{MockDuckValue, MockVectorWriter};
 use quack_rs::interval::DuckInterval;
+use quack_rs::vector::VectorWrite;
 
 impl MockVectorWriter {
     /// Creates a writer with room for `capacity` rows, all valid and unwritten.
@@ -82,13 +83,13 @@ impl MockVectorWriter {
 
     /// Returns the capacity: the number of rows this mock holds.
     #[must_use]
-    pub fn len(&self) -> usize {
+    pub const fn len(&self) -> usize {
         self.rows.len()
     }
 
     /// Returns `true` if the capacity is zero.
     #[must_use]
-    pub fn is_empty(&self) -> bool {
+    pub const fn is_empty(&self) -> bool {
         self.rows.is_empty()
     }
 
@@ -398,6 +399,199 @@ impl MockVectorWriter {
     /// [`try_get_i128`][Self::try_get_i128] returns the raw storage.
     #[must_use]
     pub fn try_get_uuid(&self, idx: usize) -> Option<u128> {
-        self.try_get_i128(idx).map(quack_rs::vector::uuid_from_storage)
+        self.try_get_i128(idx)
+            .map(quack_rs::vector::uuid_from_storage)
+    }
+
+    /// Writes a `UHUGEINT` (`u128`) value at row `idx`.
+    pub fn write_u128(&mut self, idx: usize, value: u128) {
+        self.check_bounds(idx);
+        self.rows[idx] = Some(MockDuckValue::U128(value));
+    }
+
+    /// Writes a `TIME_NS` value (nanoseconds since midnight) at row `idx`.
+    pub fn write_time_ns(&mut self, idx: usize, nanos_since_midnight: i64) {
+        self.check_bounds(idx);
+        self.rows[idx] = Some(MockDuckValue::TimeNs(nanos_since_midnight));
+    }
+
+    /// Writes a `TIMESTAMPTZ_NS` value (nanoseconds since Unix epoch) at row `idx`.
+    pub fn write_timestamp_tz_ns(&mut self, idx: usize, nanos_since_epoch: i64) {
+        self.check_bounds(idx);
+        self.rows[idx] = Some(MockDuckValue::TimestampTzNs(nanos_since_epoch));
+    }
+
+    /// Writes an unscaled `DECIMAL` value with declared `width` at row `idx`.
+    pub fn write_decimal(&mut self, idx: usize, width: u8, unscaled: i128) {
+        self.check_bounds(idx);
+        self.rows[idx] = Some(MockDuckValue::Decimal { unscaled, width });
+    }
+
+    /// Writes a `BIT` value at row `idx`.
+    pub fn write_bit(&mut self, idx: usize, bytes: &[u8]) {
+        self.check_bounds(idx);
+        self.rows[idx] = Some(MockDuckValue::Bit(bytes.to_vec()));
+    }
+
+    /// Writes a `BIGNUM` value at row `idx`.
+    pub fn write_bignum(&mut self, idx: usize, bytes: &[u8]) {
+        self.check_bounds(idx);
+        self.rows[idx] = Some(MockDuckValue::Bignum(bytes.to_vec()));
+    }
+
+    /// Returns the `UHUGEINT` value at row `idx`, or `None` if NULL or wrong type.
+    #[must_use]
+    pub fn try_get_u128(&self, idx: usize) -> Option<u128> {
+        match self.get(idx) {
+            Some(MockDuckValue::U128(v)) => Some(*v),
+            _ => None,
+        }
+    }
+
+    /// Returns the `TIME_NS` value at row `idx`, or `None` if NULL or wrong type.
+    #[must_use]
+    pub fn try_get_time_ns(&self, idx: usize) -> Option<i64> {
+        match self.get(idx) {
+            Some(MockDuckValue::TimeNs(v) | MockDuckValue::I64(v)) => Some(*v),
+            _ => None,
+        }
+    }
+
+    /// Returns the `TIMESTAMPTZ_NS` value at row `idx`, or `None` if NULL or wrong type.
+    #[must_use]
+    pub fn try_get_timestamp_tz_ns(&self, idx: usize) -> Option<i64> {
+        match self.get(idx) {
+            Some(MockDuckValue::TimestampTzNs(v) | MockDuckValue::I64(v)) => Some(*v),
+            _ => None,
+        }
+    }
+
+    /// Returns the unscaled `DECIMAL` value at row `idx`, or `None` if NULL or wrong type.
+    #[must_use]
+    pub fn try_get_decimal(&self, idx: usize) -> Option<i128> {
+        match self.get(idx) {
+            Some(MockDuckValue::Decimal { unscaled, .. }) => Some(*unscaled),
+            _ => None,
+        }
+    }
+
+    /// Returns the `BIT` bytes at row `idx`, or `None` if NULL or wrong type.
+    #[must_use]
+    pub fn try_get_bit(&self, idx: usize) -> Option<&[u8]> {
+        match self.get(idx) {
+            Some(MockDuckValue::Bit(v)) => Some(v.as_slice()),
+            _ => None,
+        }
+    }
+
+    /// Returns the `BIGNUM` bytes at row `idx`, or `None` if NULL or wrong type.
+    #[must_use]
+    pub fn try_get_bignum(&self, idx: usize) -> Option<&[u8]> {
+        match self.get(idx) {
+            Some(MockDuckValue::Bignum(v)) => Some(v.as_slice()),
+            _ => None,
+        }
+    }
+}
+
+impl VectorWrite for MockVectorWriter {
+    unsafe fn set_null(&mut self, idx: usize) {
+        Self::set_null(self, idx);
+    }
+
+    unsafe fn set_valid(&mut self, idx: usize) {
+        Self::set_valid(self, idx);
+    }
+
+    unsafe fn write_i8(&mut self, idx: usize, value: i8) {
+        Self::write_i8(self, idx, value);
+    }
+
+    unsafe fn write_i16(&mut self, idx: usize, value: i16) {
+        Self::write_i16(self, idx, value);
+    }
+
+    unsafe fn write_i32(&mut self, idx: usize, value: i32) {
+        Self::write_i32(self, idx, value);
+    }
+
+    unsafe fn write_i64(&mut self, idx: usize, value: i64) {
+        Self::write_i64(self, idx, value);
+    }
+
+    unsafe fn write_i128(&mut self, idx: usize, value: i128) {
+        Self::write_i128(self, idx, value);
+    }
+
+    unsafe fn write_u8(&mut self, idx: usize, value: u8) {
+        Self::write_u8(self, idx, value);
+    }
+
+    unsafe fn write_u16(&mut self, idx: usize, value: u16) {
+        Self::write_u16(self, idx, value);
+    }
+
+    unsafe fn write_u32(&mut self, idx: usize, value: u32) {
+        Self::write_u32(self, idx, value);
+    }
+
+    unsafe fn write_u64(&mut self, idx: usize, value: u64) {
+        Self::write_u64(self, idx, value);
+    }
+
+    unsafe fn write_u128(&mut self, idx: usize, value: u128) {
+        Self::write_u128(self, idx, value);
+    }
+
+    unsafe fn write_f32(&mut self, idx: usize, value: f32) {
+        Self::write_f32(self, idx, value);
+    }
+
+    unsafe fn write_f64(&mut self, idx: usize, value: f64) {
+        Self::write_f64(self, idx, value);
+    }
+
+    unsafe fn write_bool(&mut self, idx: usize, value: bool) {
+        Self::write_bool(self, idx, value);
+    }
+
+    unsafe fn write_varchar(&mut self, idx: usize, value: &str) {
+        Self::write_varchar(self, idx, value);
+    }
+
+    unsafe fn write_blob(&mut self, idx: usize, value: &[u8]) {
+        Self::write_blob(self, idx, value);
+    }
+
+    unsafe fn write_date(&mut self, idx: usize, days_since_epoch: i32) {
+        Self::write_date(self, idx, days_since_epoch);
+    }
+
+    unsafe fn write_time(&mut self, idx: usize, micros_since_midnight: i64) {
+        Self::write_time(self, idx, micros_since_midnight);
+    }
+
+    unsafe fn write_time_ns(&mut self, idx: usize, nanos_since_midnight: i64) {
+        Self::write_time_ns(self, idx, nanos_since_midnight);
+    }
+
+    unsafe fn write_timestamp(&mut self, idx: usize, micros_since_epoch: i64) {
+        Self::write_timestamp(self, idx, micros_since_epoch);
+    }
+
+    unsafe fn write_timestamp_tz_ns(&mut self, idx: usize, nanos_since_epoch: i64) {
+        Self::write_timestamp_tz_ns(self, idx, nanos_since_epoch);
+    }
+
+    unsafe fn write_interval(&mut self, idx: usize, value: DuckInterval) {
+        Self::write_interval(self, idx, value);
+    }
+
+    unsafe fn write_uuid(&mut self, idx: usize, bits: u128) {
+        Self::write_uuid(self, idx, bits);
+    }
+
+    unsafe fn write_decimal(&mut self, idx: usize, width: u8, unscaled: i128) {
+        Self::write_decimal(self, idx, width, unscaled);
     }
 }

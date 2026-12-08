@@ -99,6 +99,22 @@ impl core::hash::Hasher for Fnv1a {
     }
 }
 
+/// Per-process random salt mixed into every [`FfiState`] tag so that
+/// uninitialised or attacker-controlled bytes cannot predict a valid tag across
+/// runs (`FFI-08`). Its low bit is always 0 so `TAG_KEY ^ salt` stays odd and
+/// nonzero.
+fn process_salt() -> usize {
+    use core::hash::{BuildHasher, Hasher};
+    static SALT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *SALT.get_or_init(|| {
+        let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+        h.write_u64(0xA5A5_5A5A_C3C3_3C3C);
+        #[allow(clippy::cast_possible_truncation)]
+        let raw = h.finish() as usize;
+        raw & !1
+    })
+}
+
 /// A generic FFI-compatible state wrapper for use with `DuckDB` aggregate functions.
 ///
 /// `FfiState<T>` describes the bytes `DuckDB` allocates for each aggregate
@@ -273,7 +289,7 @@ impl<T: AggregateState> FfiState<T> {
     /// default release profile (16 codegen units, no fat LTO) `init`,
     /// `with_state` and `destroy` could each see a different address.
     fn tag_for(boxed: *const T) -> usize {
-        (boxed as usize) ^ Self::TAG_KEY ^ Self::salt(Self::type_hash())
+        (boxed as usize) ^ Self::TAG_KEY ^ Self::salt(Self::type_hash()) ^ process_salt()
     }
 
     /// FNV-1a over `T`'s `TypeId`, as its `Hash` impl feeds it: the same
@@ -385,6 +401,18 @@ impl<T: AggregateState> FfiState<T> {
         info: duckdb_function_info,
         state: duckdb_aggregate_state,
     ) {
+        if state.is_null() {
+            if !info.is_null() {
+                let c_msg = crate::callback::message_to_c_string(
+                    "quack-rs: aggregate state initialiser received a null state pointer",
+                );
+                // SAFETY: `info` is non-null and valid per DuckDB's callback contract.
+                unsafe {
+                    libduckdb_sys::duckdb_aggregate_function_set_error(info, c_msg.as_ptr());
+                }
+            }
+            return;
+        }
         let payload = Self::payload(state);
         // SAFETY: `state` is `size()` writable bytes aligned to `usize`, so
         // the tag word and (for a boxed `T`) the pointer word after it are in
@@ -526,6 +554,9 @@ impl<T: AggregateState> FfiState<T> {
     ///
     /// `state` must be a slot [`init_callback`][Self::init_callback] has run on.
     unsafe fn value(state: duckdb_aggregate_state) -> Option<*mut T> {
+        if state.is_null() {
+            return None;
+        }
         let payload = Self::payload(state);
         // SAFETY: `init_callback` wrote the tag word, and for a boxed `T` the
         // pointer word.
@@ -751,21 +782,33 @@ mod tests {
     /// (no box) is the key itself.
     #[test]
     fn a_tag_is_the_box_address_xor_the_types_key() {
-        // Pin the whole structure `addr ^ TAG_KEY ^ salt` against `TAG_KEY`
-        // and the salt directly. Asserting only `tag ^ key == addr` is weaker:
-        // it also holds when the second XOR is an AND and `addr` is a submask
-        // of the salt.
+        // Pin the whole structure `addr ^ TAG_KEY ^ salt ^ process_salt`
+        // against `TAG_KEY` and the salts directly. Asserting only
+        // `tag ^ key == addr` is weaker: it also holds when the second XOR is
+        // an AND and `addr` is a submask of the salt.
         let salt = FfiState::<Counter>::salt(FfiState::<Counter>::type_hash());
-        let key = FfiState::<Counter>::TAG_KEY ^ salt;
+        let psalt = process_salt();
+        assert_eq!(psalt & 1, 0);
+        let key = FfiState::<Counter>::TAG_KEY ^ salt ^ psalt;
+        assert_eq!(key & 1, 1);
+        assert_ne!(key, 0);
         // An inline state (null box) carries the key itself.
         assert_eq!(FfiState::<Counter>::tag_for(core::ptr::null()), key);
         for addr in [0x10_usize, 0x1000, 0xFFFF_FFF0, usize::MAX & !0xF] {
             let boxed = core::ptr::without_provenance::<Counter>(addr);
             let tag = FfiState::<Counter>::tag_for(boxed);
-            assert_eq!(tag, addr ^ FfiState::<Counter>::TAG_KEY ^ salt, "{addr:#x}");
+            assert_eq!(
+                tag,
+                addr ^ FfiState::<Counter>::TAG_KEY ^ salt ^ psalt,
+                "{addr:#x}"
+            );
             // And two tags of one type differ exactly where the addresses do.
             assert_eq!(tag ^ key, addr, "{addr:#x}");
         }
+        // Null state pointer returns None without dereferencing.
+        assert!(unsafe { FfiState::<Counter>::with_state(core::ptr::null_mut()) }.is_none());
+        assert!(unsafe { FfiState::<Counter>::with_state_mut(core::ptr::null_mut()) }.is_none());
+        unsafe { FfiState::<Counter>::init_callback(core::ptr::null_mut(), core::ptr::null_mut()) };
     }
 
     /// The key is odd, whatever the type hash, so no zeroed slot and no

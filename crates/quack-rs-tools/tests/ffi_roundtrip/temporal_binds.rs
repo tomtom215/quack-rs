@@ -13,7 +13,9 @@ use super::Fixture;
 /// Binds `bind` into `SELECT CAST($1 AS VARCHAR)` and renders the result.
 fn rendered(
     fx: &Fixture,
-    bind: impl Fn(&quack_rs::query::PreparedStatement) -> Result<(), quack_rs::error::ExtensionError>,
+    bind: impl Fn(
+        &quack_rs::query::PreparedStatement<'_>,
+    ) -> Result<(), quack_rs::error::ExtensionError>,
 ) -> Result<String, String> {
     // SAFETY: `con` is open.
     let statement = unsafe { quack_rs::query::prepare(fx.con(), "SELECT CAST($1 AS VARCHAR)") }
@@ -108,7 +110,6 @@ fn out_of_range_temporal_appends_are_refused() {
         })
         .expect("an in-range row still appends");
     appender.close().expect("close");
-    drop(appender);
     assert_eq!(
         fx.scalar(
             "SELECT t::VARCHAR || ' ' || ts::VARCHAR FROM tb_t",
@@ -136,7 +137,6 @@ fn values_over_four_gib_are_refused_by_append_and_bind() {
         .expect_err("append_bytes");
     assert!(err.to_string().contains("appender limit"), "{err}");
     appender.close().expect("close");
-    drop(appender);
     let err = rendered(&fx, |s| s.bind_blob(1, &huge)).expect_err("bind_blob");
     assert!(err.contains("maximum string length"), "{err}");
 }

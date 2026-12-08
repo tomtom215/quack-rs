@@ -12,9 +12,9 @@ use crate::aggregate::callbacks::{
     CombineFn, DestroyFn, FinalizeFn, StateInitFn, StateSizeFn, UpdateFn,
 };
 use crate::error::ExtensionError;
+use crate::sql_ident::validate_function_name;
 use crate::types::logical_type::SlotCheck;
 use crate::types::{LogicalType, NullHandling, TypeId};
-use crate::sql_ident::validate_function_name;
 
 mod register;
 

@@ -183,7 +183,7 @@ CREATE TABLE diary(day DATE, m mood);
 use quack_rs::types::LogicalType;
 # use quack_rs::types::TypeId;
 # use quack_rs::query::OwnedConnection;
-# std::mem::forget(quack_rs::testing::InMemoryDb::open().unwrap());
+# std::mem::forget(quack_rs_tools::testing::InMemoryDb::open().unwrap());
 # let mut db = std::ptr::null_mut();
 # unsafe { assert_eq!(libduckdb_sys::duckdb_open(std::ptr::null(), &mut db), libduckdb_sys::DuckDBSuccess); }
 # let con = unsafe { OwnedConnection::open(db) }.unwrap();

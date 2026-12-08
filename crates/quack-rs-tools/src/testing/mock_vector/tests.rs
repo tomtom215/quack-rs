@@ -465,3 +465,65 @@ fn reader_uuid_round_trip() {
         assert_ne!(storage as u128, bits);
     }
 }
+
+#[test]
+fn generic_row_loop_runs_against_mock_via_shared_vector_traits() {
+    use quack_rs::vector::{VectorRead, VectorWrite};
+
+    unsafe fn double_generic<R: VectorRead, W: VectorWrite>(reader: &R, writer: &mut W) {
+        for row in 0..reader.row_count() {
+            if unsafe { reader.is_valid(row) } {
+                let v = unsafe { reader.read_i64(row) };
+                unsafe { writer.write_i64(row, v * 2) };
+            } else {
+                unsafe { writer.set_null(row) };
+            }
+        }
+    }
+
+    let reader = MockVectorReader::from_i64s([Some(3), None, Some(-7)]);
+    let mut writer = MockVectorWriter::new(3);
+    unsafe { double_generic(&reader, &mut writer) };
+    assert_eq!(writer.try_get_i64(0), Some(6));
+    assert!(writer.is_null(1));
+    assert_eq!(writer.try_get_i64(2), Some(-14));
+}
+
+#[test]
+fn checked_reads_distinguish_oob_null_and_wrong_type() {
+    let reader = MockVectorReader::from_i64s([Some(42), None]);
+    assert_eq!(reader.read_i64_checked(0), Ok(42));
+    assert_eq!(
+        reader.read_i64_checked(1),
+        Err(MockReadError::Null { row: 1 })
+    );
+    assert_eq!(
+        reader.read_i64_checked(2),
+        Err(MockReadError::OutOfBounds { row: 2, len: 2 })
+    );
+    assert_eq!(
+        reader.read_str_checked(0),
+        Err(MockReadError::WrongType {
+            row: 0,
+            expected: "VARCHAR",
+            actual: "BIGINT",
+        })
+    );
+}
+
+#[test]
+fn new_duckdb_types_round_trip_through_mock_vectors() {
+    let mut w = MockVectorWriter::new(6);
+    w.write_u128(0, u128::MAX);
+    w.write_time_ns(1, 123_456_789);
+    w.write_timestamp_tz_ns(2, -987_654_321);
+    w.write_decimal(3, 18, -42_000);
+    w.write_bit(4, &[0x03, 0xFF]);
+    w.write_bignum(5, &[0x80, 0x01]);
+    assert_eq!(w.try_get_u128(0), Some(u128::MAX));
+    assert_eq!(w.try_get_time_ns(1), Some(123_456_789));
+    assert_eq!(w.try_get_timestamp_tz_ns(2), Some(-987_654_321));
+    assert_eq!(w.try_get_decimal(3), Some(-42_000));
+    assert_eq!(w.try_get_bit(4), Some(&[0x03, 0xFF][..]));
+    assert_eq!(w.try_get_bignum(5), Some(&[0x80, 0x01][..]));
+}

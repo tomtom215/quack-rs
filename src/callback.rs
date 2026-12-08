@@ -630,6 +630,63 @@ macro_rules! aggregate_destroy_callback {
     };
 }
 
+/// Thread-local flag tracking whether [`CastFunctionInfo::set_error`][crate::cast::CastFunctionInfo::set_error]
+/// or [`CastFunctionInfo::set_row_error`][crate::cast::CastFunctionInfo::set_row_error]
+/// was called during the active [`cast_callback!`][crate::cast_callback] invocation.
+///
+/// This lets [`cast_callback!`][crate::cast_callback] avoid pre-emptively
+/// calling `duckdb_cast_function_set_error` (which heap-allocates a C++
+/// `std::string` on every chunk even when the cast succeeds) while still
+/// supplying [`CAST_FAILED_WITHOUT_MESSAGE`] when a body returns `false`
+/// without reporting an error.
+#[doc(hidden)]
+pub mod cast_error_flag {
+    use std::cell::Cell;
+
+    std::thread_local! {
+        static REPORTED: Cell<bool> = const { Cell::new(false) };
+    }
+
+    /// RAII guard that resets the flag on entry and restores the enclosing
+    /// invocation's state on drop (safe under nested or re-entrant casts).
+    #[derive(Debug)]
+    pub struct Guard {
+        prev: bool,
+    }
+
+    impl Guard {
+        /// Enters a new cast invocation scope with `reported = false`.
+        #[inline]
+        #[must_use]
+        pub fn enter() -> Self {
+            let prev = REPORTED.try_with(|c| c.replace(false)).unwrap_or(false);
+            Self { prev }
+        }
+
+        /// Returns whether an error was reported through
+        /// [`CastFunctionInfo`][crate::cast::CastFunctionInfo] during this
+        /// invocation.
+        #[inline]
+        #[must_use]
+        pub fn was_reported(&self) -> bool {
+            REPORTED.try_with(Cell::get).unwrap_or(false)
+        }
+    }
+
+    impl Drop for Guard {
+        #[inline]
+        fn drop(&mut self) {
+            let _ = REPORTED.try_with(|c| c.set(self.prev));
+        }
+    }
+
+    /// Marks that the active cast invocation reported an error.
+    #[inline]
+    pub fn mark() {
+        let _ = REPORTED.try_with(|c| c.set(true));
+    }
+}
+
 /// The error a [`cast_callback!`][crate::cast_callback] function reports in a
 /// regular `CAST` when its body returns `false` without setting a message.
 pub const CAST_FAILED_WITHOUT_MESSAGE: &std::ffi::CStr =
@@ -653,8 +710,16 @@ pub const CAST_FAILED_WITHOUT_MESSAGE: &std::ffi::CStr =
 ///
 /// A body that returns `false` without panicking is passed through untouched;
 /// in `TRY_CAST` mode it must null its own failed rows. In a regular `CAST`, a
-/// body that returns `false` without setting a message fails the query with
-/// [`CAST_FAILED_WITHOUT_MESSAGE`] rather than an empty `Conversion Error: `.
+/// body that returns `false` without reporting an error through
+/// [`CastFunctionInfo::set_error`][crate::cast::CastFunctionInfo::set_error] or
+/// [`CastFunctionInfo::set_row_error`][crate::cast::CastFunctionInfo::set_row_error]
+/// fails the query with [`CAST_FAILED_WITHOUT_MESSAGE`] rather than an empty
+/// `Conversion Error: `. On the happy path (`true`), no FFI error call or C++
+/// string allocation occurs. (If your callback invokes raw
+/// `libduckdb_sys::duckdb_cast_function_set_error` directly instead of
+/// [`CastFunctionInfo`][crate::cast::CastFunctionInfo], prefer
+/// [`CastFunctionInfo`][crate::cast::CastFunctionInfo] or [`cast_callback_result!`][crate::cast_callback_result]
+/// so the fallback message does not overwrite it.)
 ///
 /// # Example
 ///
@@ -682,32 +747,45 @@ macro_rules! cast_callback {
             // The body is an ordinary `fn`, so it is not an `unsafe` context:
             // unsafe operations in it need their own `unsafe` block.
             #[inline]
-            fn __quack_rs_body($info: ::libduckdb_sys::duckdb_function_info, $count: ::libduckdb_sys::idx_t, $input: ::libduckdb_sys::duckdb_vector, $output: ::libduckdb_sys::duckdb_vector) -> bool $body
-            // SAFETY: `info` is the pointer DuckDB passed in.
-            let try_mode = unsafe {
-                ::libduckdb_sys::duckdb_cast_function_get_cast_mode($info)
-                    == ::libduckdb_sys::duckdb_cast_mode_DUCKDB_CAST_TRY
-            };
-            if !try_mode {
-                // A default for a body that returns `false` without a message:
-                // `set_error` only assigns the message (cast_function-c.cpp),
-                // so the body's own call replaces it, and DuckDB reads it only
-                // when the callback returns `false`.
-                // SAFETY: `info` is the pointer DuckDB passed in; the message
-                // is a static NUL-terminated string DuckDB copies.
-                unsafe {
-                    ::libduckdb_sys::duckdb_cast_function_set_error(
-                        $info,
-                        $crate::callback::CAST_FAILED_WITHOUT_MESSAGE.as_ptr(),
-                    );
-                }
-            }
-            let outcome: ::std::result::Result<bool, _> =
-                ::std::panic::catch_unwind(::std::panic::AssertUnwindSafe(|| __quack_rs_body($info, $count, $input, $output)));
+            fn __quack_rs_body(
+                $info: ::libduckdb_sys::duckdb_function_info,
+                $count: ::libduckdb_sys::idx_t,
+                $input: ::libduckdb_sys::duckdb_vector,
+                $output: ::libduckdb_sys::duckdb_vector,
+            ) -> bool $body
+            let __quack_rs_err_guard = $crate::callback::cast_error_flag::Guard::enter();
+            let outcome: ::std::result::Result<bool, _> = ::std::panic::catch_unwind(
+                ::std::panic::AssertUnwindSafe(|| __quack_rs_body($info, $count, $input, $output)),
+            );
             match outcome {
-                ::std::result::Result::Ok(ok) => ok,
+                ::std::result::Result::Ok(true) => true,
+                ::std::result::Result::Ok(false) => {
+                    if !__quack_rs_err_guard.was_reported() {
+                        // SAFETY: `info` is the pointer DuckDB passed in.
+                        let try_mode = unsafe {
+                            ::libduckdb_sys::duckdb_cast_function_get_cast_mode($info)
+                                == ::libduckdb_sys::duckdb_cast_mode_DUCKDB_CAST_TRY
+                        };
+                        if !try_mode {
+                            // SAFETY: `info` is the pointer DuckDB passed in; the
+                            // message is a static NUL-terminated string DuckDB copies.
+                            unsafe {
+                                ::libduckdb_sys::duckdb_cast_function_set_error(
+                                    $info,
+                                    $crate::callback::CAST_FAILED_WITHOUT_MESSAGE.as_ptr(),
+                                );
+                            }
+                        }
+                    }
+                    false
+                }
                 ::std::result::Result::Err(panic) => {
                     let c_msg = $crate::callback::panic_c_message(panic);
+                    // SAFETY: `info` is the pointer DuckDB passed in.
+                    let try_mode = unsafe {
+                        ::libduckdb_sys::duckdb_cast_function_get_cast_mode($info)
+                            == ::libduckdb_sys::duckdb_cast_mode_DUCKDB_CAST_TRY
+                    };
                     if try_mode {
                         // DuckDB ignores the return value of a TRY cast
                         // (execute_cast.cpp), so the rows must be nulled here.
@@ -733,6 +811,104 @@ macro_rules! cast_callback {
                 }
             }
         }
+    };
+}
+
+/// Generates a panic-safe `unsafe extern "C"` **cast** callback whose body
+/// returns `Result<(), E>` (where `E: Display`, e.g.
+/// [`ExtensionError`][crate::error::ExtensionError]).
+///
+/// Emits
+/// `unsafe extern "C" fn $name(info: duckdb_function_info, count: idx_t, input: duckdb_vector, output: duckdb_vector) -> bool`.
+///
+/// - On `Ok(())`, returns `true` with zero error-path FFI calls or allocations.
+/// - On `Err(err)`, reports `err`'s `Display` text (falling back to
+///   [`CAST_FAILED_WITHOUT_MESSAGE`] if empty) and returns `false`. In
+///   `TRY_CAST` mode, every row `0..count` is nulled via
+///   `duckdb_cast_function_set_row_error` so partially written rows are never
+///   exposed.
+/// - On panic, reports the panic message identically to [`cast_callback!`].
+///
+/// # Example
+///
+/// ```rust,no_run
+/// use quack_rs::error::ExtensionError;
+///
+/// quack_rs::cast_callback_result!(my_cast, |_info, _count, _input, _output| -> Result<(), ExtensionError> {
+///     Ok(())
+/// });
+/// ```
+#[macro_export]
+macro_rules! cast_callback_result {
+    ($name:ident, |$info:ident, $count:ident, $input:ident, $output:ident| -> $ret:ty $body:block) => {
+        /// Cast function callback (generated by `cast_callback_result!`).
+        ///
+        /// # Safety
+        ///
+        /// Called by DuckDB. All parameters are provided by the DuckDB runtime.
+        #[allow(unused_unsafe)]
+        pub unsafe extern "C" fn $name(
+            $info: ::libduckdb_sys::duckdb_function_info,
+            $count: ::libduckdb_sys::idx_t,
+            $input: ::libduckdb_sys::duckdb_vector,
+            $output: ::libduckdb_sys::duckdb_vector,
+        ) -> bool {
+            #[inline]
+            fn __quack_rs_body(
+                $info: ::libduckdb_sys::duckdb_function_info,
+                $count: ::libduckdb_sys::idx_t,
+                $input: ::libduckdb_sys::duckdb_vector,
+                $output: ::libduckdb_sys::duckdb_vector,
+            ) -> $ret $body
+            let outcome = ::std::panic::catch_unwind(::std::panic::AssertUnwindSafe(|| {
+                __quack_rs_body($info, $count, $input, $output)
+            }));
+            let c_msg = match outcome {
+                ::std::result::Result::Ok(::std::result::Result::Ok(())) => return true,
+                ::std::result::Result::Ok(::std::result::Result::Err(err)) => {
+                    let text = ::std::string::ToString::to_string(&err);
+                    if text.is_empty() {
+                        ::std::borrow::ToOwned::to_owned(
+                            $crate::callback::CAST_FAILED_WITHOUT_MESSAGE,
+                        )
+                    } else {
+                        $crate::callback::message_to_c_string(&text)
+                    }
+                }
+                ::std::result::Result::Err(panic) => $crate::callback::panic_c_message(panic),
+            };
+            // SAFETY: `info` is the pointer DuckDB passed in.
+            let try_mode = unsafe {
+                ::libduckdb_sys::duckdb_cast_function_get_cast_mode($info)
+                    == ::libduckdb_sys::duckdb_cast_mode_DUCKDB_CAST_TRY
+            };
+            if try_mode {
+                for row in 0..$count {
+                    // SAFETY: `info` and `output` are the handles DuckDB passed in,
+                    // and `row < count`.
+                    unsafe {
+                        ::libduckdb_sys::duckdb_cast_function_set_row_error(
+                            $info,
+                            c_msg.as_ptr(),
+                            row,
+                            $output,
+                        );
+                    }
+                }
+            } else {
+                // SAFETY: `info` is the pointer DuckDB passed in.
+                unsafe {
+                    ::libduckdb_sys::duckdb_cast_function_set_error($info, c_msg.as_ptr());
+                }
+            }
+            false
+        }
+    };
+    ($name:ident, |$info:ident, $count:ident, $input:ident, $output:ident| $body:block) => {
+        $crate::cast_callback_result!(
+            $name,
+            |$info, $count, $input, $output| -> ::std::result::Result<(), $crate::error::ExtensionError> $body
+        );
     };
 }
 

@@ -62,9 +62,7 @@ fn struct_and_union_constructors_apply_duckdbs_name_rules() {
     assert!(
         LogicalType::try_union_type(&[("m", TypeId::Integer), ("M", TypeId::Varchar)]).is_err()
     );
-    assert!(
-        LogicalType::try_struct_type(&[("", TypeId::Integer), ("", TypeId::Integer)]).is_ok()
-    );
+    assert!(LogicalType::try_struct_type(&[("", TypeId::Integer), ("", TypeId::Integer)]).is_ok());
 
     let owned: Vec<String> = (0..=MAX_UNION_MEMBERS).map(|i| format!("m{i}")).collect();
     let members: Vec<(&str, TypeId)> = owned

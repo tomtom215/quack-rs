@@ -7,11 +7,20 @@
 //! Exposed as a library module so both the `append_metadata` binary and fuzz
 //! targets share the exact same parser, entry-point scanner, and footer writer.
 
-#[allow(missing_docs, reason = "CLI internals exposed for binary and fuzz targets")]
+#[allow(
+    missing_docs,
+    reason = "CLI internals exposed for binary and fuzz targets"
+)]
 pub mod cli;
-#[allow(missing_docs, reason = "Binary scanner internals exposed for fuzz targets")]
+#[allow(
+    missing_docs,
+    reason = "Binary scanner internals exposed for fuzz targets"
+)]
 pub mod entry;
-#[allow(missing_docs, reason = "Footer serializer internals exposed for fuzz targets")]
+#[allow(
+    missing_docs,
+    reason = "Footer serializer internals exposed for fuzz targets"
+)]
 pub mod footer;
 #[allow(missing_docs, reason = "Atomic I/O helpers exposed for CLI and tests")]
 pub mod output;
@@ -78,7 +87,8 @@ pub fn run() -> Result<(), String> {
 
     let so_data = output::read_input(&args.input)?;
     if args.abi_type != "CPP" && !args.wasm {
-        if let Some(note) = entry::entry_point_note(&so_data, &args.output) {
+        let is_v2 = cli::uses_v2_entry_point(&args.abi_type, &args.duckdb_version);
+        if let Some(note) = entry::entry_point_note_for_version(&so_data, &args.output, is_v2) {
             eprintln!("warning: {note}");
         }
     }

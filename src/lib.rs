@@ -67,11 +67,14 @@
 //! | [`interval`] | `INTERVAL` → microseconds conversion with overflow checking |
 //! | [`error`] | `ExtensionError` for FFI error propagation |
 //! | [`config`] | RAII wrapper for `DuckDB` database configuration |
+//! | [`database`] | RAII `OwnedDatabase` handle (`duckdb_open_ext` / `duckdb_close`) |
+//! | [`profiling`] | Query profiling tree inspection (`ProfilingInfo`) |
+//! | [`task_state`] | Cooperative background task execution (`TaskState`) |
 //! | [`value`] | RAII wrapper for `DuckDB` values with typed extraction |
 //! | [`tls`] | Type-erased TLS configuration provider for HTTP-capable extensions |
 //! | [`warning`] | Structured security warning API (`ExtensionWarning`, `WarningCollector`) |
 //! | [`secrets`] | Secrets manager bridge trait (`SecretsManager`, `SecretEntry`) |
-//! | [`query`] | Running SQL from an extension (`QueryResult`, `PreparedStatement`, `OwnedConnection`) |
+//! | [`query`] | Running SQL from an extension (`QueryResult`, `PreparedStatement`, `OwnedConnection`, `PendingResult`) |
 //! | [`prelude`] | Convenience re-exports of the most commonly used items |
 //! | [`appender`] | Bulk row appender (`Appender`) |
 //! | [`table_description`] | Table metadata (column names, `DEFAULT`s) |
@@ -84,7 +87,9 @@
 //! | `expression` | Bound expression inspection / constant folding (`duckdb-1-5` feature) |
 //! | `file_system` | `DuckDB` virtual file system access (`duckdb-1-5` feature) |
 //! | `instance_cache` | Shared database instance cache (`duckdb-1-5` feature) |
+//! | `log_storage` | Custom `DuckDB` log storage registration (`duckdb-1-5` feature) |
 //! | `selection_vector` | Zero-copy row-index selection vectors (`duckdb-1-5` feature) |
+//! | `v2` | Opt-in `DuckDB` 2.0 C Extension API v2 entry-point & handle scaffold (`capi-v2-unstable` feature) |
 //!
 //! ## Safety
 //!
@@ -173,6 +178,7 @@ pub mod chunk_writer;
 pub mod config;
 pub mod connection;
 pub mod data_chunk;
+pub mod database;
 pub mod datetime;
 mod debug_repr;
 pub mod entry_point;
@@ -180,6 +186,7 @@ pub mod error;
 mod extra_info;
 pub mod interval;
 pub mod prelude;
+pub mod profiling;
 pub mod query;
 pub mod replacement_scan;
 pub mod scalar;
@@ -187,6 +194,7 @@ pub mod secrets;
 pub mod sql_ident;
 pub mod sql_macro;
 pub mod table;
+pub mod task_state;
 pub mod tls;
 pub mod types;
 pub mod value;
@@ -216,8 +224,14 @@ pub mod file_system;
 #[cfg(feature = "duckdb-1-5")]
 pub mod instance_cache;
 #[cfg(feature = "duckdb-1-5")]
+pub mod log_storage;
+#[cfg(feature = "duckdb-1-5")]
 pub mod selection_vector;
 pub mod table_description;
+
+// Opt-in DuckDB 2.0 C Extension API v2 entry-point & core scaffold.
+#[cfg(feature = "capi-v2-unstable")]
+pub mod v2;
 
 /// The `DuckDB` C API version string required by [`duckdb_rs_extension_api_init`][libduckdb_sys::duckdb_rs_extension_api_init].
 ///
@@ -249,7 +263,8 @@ pub const DUCKDB_API_VERSION: &str = "v1.2.0";
 /// this version is refused by `DuckDB` v1.2.0 – v1.5.5 (whose C API is
 /// [`DUCKDB_API_VERSION`]) and loads into v1.5.6 and v2.0.0.
 ///
-/// It replaces `C_STRUCT_UNSTABLE` for that purpose: `DuckDB` 2.0 loads a
-/// `C_STRUCT_UNSTABLE` binary only through the C API v2 entry point
-/// (`<name>_init_c_api_v2`), which quack-rs does not generate.
+/// It replaces `C_STRUCT_UNSTABLE` for V1 extensions: `DuckDB` 2.0 routes a
+/// `C_STRUCT_UNSTABLE` binary to the C API v2 entry point
+/// (`<name>_init_c_api_v2`), which is provided behind the opt-in
+/// `capi-v2-unstable` feature (`quack_rs::v2`).
 pub const DUCKDB_API_VERSION_1_5_6: &str = "v1.5.6";

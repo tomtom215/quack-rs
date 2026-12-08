@@ -7,7 +7,7 @@
 
 #[cfg(feature = "duckdb-1-5")]
 use libduckdb_sys::duckdb_appender_clear;
-use libduckdb_sys::{duckdb_appender_close, duckdb_appender_flush};
+use libduckdb_sys::{duckdb_appender_close, duckdb_appender_destroy, duckdb_appender_flush};
 
 use super::{AppendError, Appender, Lifecycle};
 
@@ -33,34 +33,51 @@ impl Appender {
         self.flushed(state)
     }
 
-    /// Flushes and closes the appender. Every later append, `row`, `end_row`,
-    /// `flush` and `append_chunk` returns an error; closing again is a no-op.
+    /// Flushes, closes, and destroys the appender, consuming `self` (`ACID-D1`).
+    ///
+    /// Because `close` takes `self` by value, using an appender after closing
+    /// it is a compile-time error and `Drop` never retries a failed close:
+    ///
+    /// ```rust,compile_fail,E0382
+    /// use quack_rs::appender::Appender;
+    ///
+    /// # fn demo(appender: Appender) -> Result<(), quack_rs::appender::AppendError> {
+    /// appender.close()?;
+    /// appender.append_i32(1)?; // error[E0382]: use of moved value: `appender`
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// If you want to recover from a flush error without destroying the
+    /// appender (for example, by calling `clear` under `duckdb-1-5`), call
+    /// [`flush`][Self::flush] before `close`.
     ///
     /// # Errors
     ///
-    /// Returns an [`AppendError`] if the final flush fails (the appender then
-    /// stays open; up to `DuckDB` 1.5.x the buffered rows can be discarded
-    /// with `clear` under `duckdb-1-5`, and from 2.0.0 `DuckDB` has already
-    /// discarded them, so closing again succeeds and writes nothing), and —
-    /// instead of `DuckDB`'s silent success — when a row
-    /// is unfinished or the appender is poisoned: `DuckDB`'s `Close` writes
-    /// nothing in that state, so the error gives an upper bound on how many
-    /// buffered rows were not written. An unfinished row appended by hand can still be completed
-    /// and the appender closed again.
-    pub fn close(&self) -> Result<(), AppendError> {
-        match self.lifecycle.get() {
-            Lifecycle::Closed => return Ok(()),
-            Lifecycle::Poisoned => return Err(self.lost_rows_error("close")),
-            Lifecycle::Open if self.column.get() != 0 => {
-                return Err(self.lost_rows_error("close"));
+    /// Returns an [`AppendError`] if the final flush fails, or — instead of
+    /// `DuckDB`'s silent success — when a row is unfinished or the appender is
+    /// poisoned. In all cases the underlying C handle is destroyed once before
+    /// returning so `Drop` is a no-op.
+    pub fn close(mut self) -> Result<(), AppendError> {
+        let outcome = match self.lifecycle.get() {
+            Lifecycle::Closed => Ok(()),
+            Lifecycle::Poisoned => Err(self.lost_rows_error("close")),
+            Lifecycle::Open if self.column.get() != 0 => Err(self.lost_rows_error("close")),
+            Lifecycle::Open => {
+                // SAFETY: self.handle is valid and non-null.
+                let state = unsafe { duckdb_appender_close(self.handle) };
+                self.flushed(state)
             }
-            Lifecycle::Open => {}
-        }
-        // SAFETY: self.handle is valid.
-        let state = unsafe { duckdb_appender_close(self.handle) };
-        self.flushed(state)?;
+        };
         self.lifecycle.set(Lifecycle::Closed);
-        Ok(())
+        if !self.handle.is_null() {
+            // Destroy the handle once here and null it out so `Drop` will never
+            // retry a failed close (`ACID-D1`).
+            // SAFETY: self.handle is a live handle owned by `self`.
+            unsafe { duckdb_appender_destroy(&raw mut self.handle) };
+            self.handle = std::ptr::null_mut();
+        }
+        outcome
     }
 
     /// Discards all buffered, unflushed rows, and any half-written row.
@@ -68,13 +85,19 @@ impl Appender {
     /// Useful for recovering after a [`flush`][Self::flush] error without
     /// re-appending the rows that were already committed, and the only way
     /// to make a poisoned appender (see the [module docs][crate::appender])
-    /// usable again. It does not reopen a closed one.
+    /// usable again. Returns an error if the appender is already closed.
     ///
     /// # Errors
     ///
-    /// Returns an [`AppendError`] if the appender state is invalid.
+    /// Returns an [`AppendError`] if the appender is closed or its state is
+    /// invalid.
     #[cfg(feature = "duckdb-1-5")]
     pub fn clear(&self) -> Result<(), AppendError> {
+        if self.lifecycle.get() == Lifecycle::Closed {
+            return Err(super::append_error(
+                "clear: the appender is closed; create a new one to append more rows",
+            ));
+        }
         // SAFETY: self.handle is valid.
         let state = unsafe { duckdb_appender_clear(self.handle) };
         self.check(state)?;

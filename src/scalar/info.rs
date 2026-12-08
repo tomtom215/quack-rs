@@ -514,10 +514,37 @@ impl ScalarBindInfo {
         }
     }
 
+    /// Returns the client context for this callback, or `None` if `DuckDB`
+    /// returned a null handle.
+    ///
+    /// # Safety
+    ///
+    /// The inner handle must be valid (requires `DuckDB` runtime), and the
+    /// returned context must not be used after the connection running this
+    /// query is closed — see
+    /// [`ClientContext`](crate::client_context::ClientContext#lifetime).
+    #[must_use]
+    pub unsafe fn try_get_client_context(&self) -> Option<crate::client_context::ClientContext> {
+        let mut ctx: duckdb_client_context = core::ptr::null_mut();
+        // SAFETY: self.info is a valid bind-info handle per this fn's contract;
+        // the call writes the client-context handle into `ctx`.
+        unsafe { duckdb_scalar_function_get_client_context(self.info, &raw mut ctx) };
+        if ctx.is_null() {
+            return None;
+        }
+        // SAFETY: `ctx` is non-null and freshly allocated by DuckDB.
+        Some(unsafe { crate::client_context::ClientContext::from_raw(ctx) })
+    }
+
     /// Returns the client context for this callback.
     ///
     /// The returned [`ClientContext`][crate::client_context::ClientContext] provides
     /// access to the connection's catalog, configuration, and connection ID.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `DuckDB` returns a null client-context handle (use
+    /// [`try_get_client_context`][Self::try_get_client_context] to handle `None`).
     ///
     /// # Safety
     ///
@@ -526,12 +553,9 @@ impl ScalarBindInfo {
     /// query is closed — see
     /// [`ClientContext`](crate::client_context::ClientContext#lifetime).
     pub unsafe fn get_client_context(&self) -> crate::client_context::ClientContext {
-        let mut ctx: duckdb_client_context = core::ptr::null_mut();
-        // SAFETY: self.info is a valid bind-info handle per this fn's contract;
-        // the call writes the client-context handle into `ctx`.
-        unsafe { duckdb_scalar_function_get_client_context(self.info, &raw mut ctx) };
-        // SAFETY: `ctx` was just populated by DuckDB with a client-context handle.
-        unsafe { crate::client_context::ClientContext::from_raw(ctx) }
+        // SAFETY: forwarded from this fn's contract.
+        unsafe { self.try_get_client_context() }
+            .expect("duckdb_scalar_function_get_client_context returned a null client context")
     }
 
     /// Returns the raw `duckdb_bind_info` handle.
@@ -635,10 +659,37 @@ impl ScalarInitInfo {
         }
     }
 
+    /// Returns the client context for this callback, or `None` if `DuckDB`
+    /// returned a null handle.
+    ///
+    /// # Safety
+    ///
+    /// The inner handle must be valid (requires `DuckDB` runtime), and the
+    /// returned context must not be used after the connection running this
+    /// query is closed — see
+    /// [`ClientContext`](crate::client_context::ClientContext#lifetime).
+    #[must_use]
+    pub unsafe fn try_get_client_context(&self) -> Option<crate::client_context::ClientContext> {
+        let mut ctx: duckdb_client_context = core::ptr::null_mut();
+        // SAFETY: self.info is a valid init-info handle per this fn's contract;
+        // the call writes the client-context handle into `ctx`.
+        unsafe { duckdb_scalar_function_init_get_client_context(self.info, &raw mut ctx) };
+        if ctx.is_null() {
+            return None;
+        }
+        // SAFETY: `ctx` is non-null and freshly allocated by DuckDB.
+        Some(unsafe { crate::client_context::ClientContext::from_raw(ctx) })
+    }
+
     /// Returns the client context for this callback.
     ///
     /// The returned [`ClientContext`][crate::client_context::ClientContext] provides
     /// access to the connection's catalog, configuration, and connection ID.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `DuckDB` returns a null client-context handle (use
+    /// [`try_get_client_context`][Self::try_get_client_context] to handle `None`).
     ///
     /// # Safety
     ///
@@ -647,12 +698,9 @@ impl ScalarInitInfo {
     /// query is closed — see
     /// [`ClientContext`](crate::client_context::ClientContext#lifetime).
     pub unsafe fn get_client_context(&self) -> crate::client_context::ClientContext {
-        let mut ctx: duckdb_client_context = core::ptr::null_mut();
-        // SAFETY: self.info is a valid init-info handle per this fn's contract;
-        // the call writes the client-context handle into `ctx`.
-        unsafe { duckdb_scalar_function_init_get_client_context(self.info, &raw mut ctx) };
-        // SAFETY: `ctx` was just populated by DuckDB with a client-context handle.
-        unsafe { crate::client_context::ClientContext::from_raw(ctx) }
+        // SAFETY: forwarded from this fn's contract.
+        unsafe { self.try_get_client_context() }
+            .expect("duckdb_scalar_function_init_get_client_context returned a null client context")
     }
 
     /// Returns the raw `duckdb_init_info` handle.

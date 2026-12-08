@@ -74,14 +74,17 @@ mod checks;
 #[cfg(test)]
 mod tests;
 
-pub use checks::{is_valid_date, DECIMAL_MAX_WIDTH, MICROS_PER_DAY, TIME_TZ_MAX_OFFSET_SECONDS};
+pub use checks::{
+    is_valid_date, is_valid_time, DECIMAL_MAX_WIDTH, MICROS_PER_DAY, TIME_TZ_MAX_OFFSET_SECONDS,
+};
 
 /// A calendar date, as `DuckDB` decomposes a `DATE`.
 ///
-/// `month` is 1–12 and `day` is 1–31; `year` may be negative (BCE).
+/// `month` is 1–12 and `day` is 1–31; `year` uses astronomical year numbering
+/// (`1` is 1 CE, `0` is 1 BCE, `-1` is 2 BCE, etc.).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Date {
-    /// Proleptic Gregorian year. Negative values are BCE.
+    /// Proleptic Gregorian year in astronomical numbering (`0` = 1 BCE, `-1` = 2 BCE).
     pub year: i32,
     /// Month of year, 1–12.
     pub month: i8,
@@ -263,6 +266,41 @@ pub unsafe fn time_from_micros(micros: i64) -> Option<Time> {
     Some(unsafe { duckdb_from_time(duckdb_time { micros }) }.into())
 }
 
+/// Composes a wall-clock time into a `TIME` (microseconds since midnight),
+/// validating every component first.
+///
+/// Returns `None` if `time` does not satisfy [`is_valid_time`] (i.e. hours
+/// `0..=23`, minutes `0..=59`, seconds `0..=59`, micros `0..=999_999`, or
+/// exactly `24:00:00.000000`).
+///
+/// # Safety
+///
+/// See [`date_from_days`].
+#[must_use]
+pub unsafe fn try_time_to_micros(time: Time) -> Option<i64> {
+    if !is_valid_time(time) {
+        return None;
+    }
+    // SAFETY: forwarded from this function's own contract.
+    Some(unsafe { duckdb_to_time(time.into()) }.micros)
+}
+
+/// Packs a decomposed [`TimeTz`] into `DuckDB`'s `TIME WITH TIME ZONE` bit
+/// representation, validating every time component and offset first.
+///
+/// # Safety
+///
+/// See [`date_from_days`].
+#[must_use]
+pub unsafe fn time_tz_to_bits(tz: TimeTz) -> Option<u64> {
+    if !is_valid_time(tz.time) {
+        return None;
+    }
+    let micros = checks::time_micros(tz.time);
+    // SAFETY: forwarded from this function's own contract.
+    unsafe { time_tz_bits(micros, tz.offset_seconds) }
+}
+
 /// Composes a wall-clock time into a `TIME` (microseconds since midnight).
 ///
 /// Like `DuckDB`, this does not range-check the fields: it computes
@@ -366,17 +404,20 @@ pub unsafe fn timestamp_from_micros(micros: i64) -> Option<Timestamp> {
 
 /// Composes date and time into a `TIMESTAMP` (microseconds since the epoch).
 ///
-/// Returns `None` if the date is invalid (see [`is_valid_date`]), if the
-/// result overflows an `i64`, or if it would equal one of the infinity
-/// sentinels — every case in which `DuckDB` throws, which would abort the
-/// process. The time fields are not range-checked, exactly as in
-/// [`time_to_micros`].
+/// Returns `None` if the date is invalid (see [`is_valid_date`]), if the time
+/// components are out of range (see [`is_valid_time`]), if the result
+/// overflows an `i64`, equals `i64::MIN` or one of the infinity sentinels, or
+/// cannot be decomposed back — preventing both `DuckDB` throws (process abort)
+/// and silent date rollovers on invalid time fields.
 ///
 /// # Safety
 ///
 /// See [`date_from_days`].
 #[must_use]
 pub unsafe fn timestamp_to_micros(timestamp: Timestamp) -> Option<i64> {
+    if !is_valid_time(timestamp.time) {
+        return None;
+    }
     // SAFETY: forwarded from this function's own contract.
     let days = unsafe { date_to_days(timestamp.date) }?;
     checks::timestamp_from_parts(days, checks::time_micros(timestamp.time))?;
@@ -444,9 +485,13 @@ pub unsafe fn is_finite_timestamp_ns(nanos: i64) -> bool {
 #[must_use]
 pub unsafe fn hugeint_to_f64(value: i128) -> f64 {
     let raw = duckdb_hugeint {
-        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        #[allow(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "low 64 bits of i128"
+        )]
         lower: value as u64,
-        #[allow(clippy::cast_possible_truncation)]
+        #[allow(clippy::cast_possible_truncation, reason = "high 64 bits of i128")]
         upper: (value >> 64) as i64,
     };
     // SAFETY: forwarded from this function's own contract.
@@ -507,9 +552,9 @@ pub unsafe fn try_f64_to_hugeint(value: f64) -> Option<i128> {
 #[must_use]
 pub unsafe fn uhugeint_to_f64(value: u128) -> f64 {
     let raw = duckdb_uhugeint {
-        #[allow(clippy::cast_possible_truncation)]
+        #[allow(clippy::cast_possible_truncation, reason = "low 64 bits of u128")]
         lower: value as u64,
-        #[allow(clippy::cast_possible_truncation)]
+        #[allow(clippy::cast_possible_truncation, reason = "high 64 bits of u128")]
         upper: (value >> 64) as u64,
     };
     // SAFETY: forwarded from this function's own contract.
@@ -569,7 +614,12 @@ pub struct Decimal {
     pub value: i128,
 }
 
-/// Converts an `f64` into a `DECIMAL` of the given width and scale.
+/// Converts an `f64` into a `DECIMAL` of the given width and scale, rounding
+/// half away from zero.
+///
+/// Matches `DuckDB`'s `duckdb_double_to_decimal` semantics; note that
+/// [`f64_to_hugeint`] truncates toward zero while `Value::double().as_i*`
+/// rounds half to even.
 ///
 /// When `DuckDB` cannot convert — the value does not fit `DECIMAL(width,
 /// scale)`, it is NaN or infinite, `width` exceeds 38, or `scale` exceeds
@@ -615,30 +665,39 @@ pub unsafe fn try_f64_to_decimal(value: f64, width: u8, scale: u8) -> Option<Dec
 
 /// Converts a `DECIMAL` to `f64` the way `DuckDB` does.
 ///
-/// Returns `None` if `width` exceeds [`DECIMAL_MAX_WIDTH`] (38) or `scale`
-/// exceeds `width`. `DuckDB` indexes its powers-of-ten tables by `scale`
-/// without a bounds check, so such a scale reads past the table (returning
-/// `inf`, `NaN` or garbage).
+/// Returns `None` if `width` is `0` or exceeds [`DECIMAL_MAX_WIDTH`] (38), if
+/// `scale` exceeds `width`, or if `value` falls outside `(-10^width, 10^width)`
+/// (including `i128::MIN`). `DuckDB` indexes its powers-of-ten tables by
+/// `scale` without a bounds check and negates `i128::MIN` when `scale >= 1`
+/// (throwing an uncaught C++ `OutOfRangeException` across FFI and aborting
+/// the process).
 ///
 /// # Safety
 ///
 /// See [`date_from_days`].
 #[must_use]
 pub unsafe fn decimal_to_f64(decimal: Decimal) -> Option<f64> {
-    if !checks::decimal_is_valid(decimal.width, decimal.scale) {
+    if crate::value::validate_decimal(decimal.width, decimal.scale, decimal.value).is_err() {
         return None;
     }
     let raw = duckdb_decimal {
         width: decimal.width,
         scale: decimal.scale,
         value: duckdb_hugeint {
-            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            #[allow(
+                clippy::cast_possible_truncation,
+                clippy::cast_sign_loss,
+                reason = "splitting i128 into low u64 and high i64 for duckdb_hugeint"
+            )]
             lower: decimal.value as u64,
-            #[allow(clippy::cast_possible_truncation)]
+            #[allow(
+                clippy::cast_possible_truncation,
+                reason = "arithmetic right shift by 64 fits in i64"
+            )]
             upper: (decimal.value >> 64) as i64,
         },
     };
-    // SAFETY: forwarded from this function's own contract; `scale <= 38`
-    // keeps DuckDB's table lookups in bounds.
+    // SAFETY: forwarded from this function's own contract; `validate_decimal`
+    // verified width/scale bounds and `|value| < 10^width` (excluding `i128::MIN`).
     Some(unsafe { duckdb_decimal_to_double(raw) })
 }

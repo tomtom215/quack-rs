@@ -21,7 +21,7 @@
 //!
 //! # Limitation: builders with `LogicalType` fields
 //!
-//! Builders that contain [`LogicalType`] values (e.g.,
+//! Builders that contain [`LogicalType`][quack_rs::types::LogicalType] values (e.g.,
 //! created with `.returns_logical(...)` or `.param_logical(...)`) cannot be used
 //! with `MockRegistrar` in `loadable-extension` test mode. `LogicalType`'s `Drop`
 //! implementation calls `duckdb_destroy_logical_type`, which panics when the
@@ -74,6 +74,37 @@ use quack_rs::sql_macro::SqlMacro;
 use quack_rs::table::TableFunctionBuilder;
 use quack_rs::types::TypeId;
 
+/// Recorded signature of a scalar function or scalar function set.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScalarSignature {
+    /// Registered function name.
+    pub name: String,
+    /// Parameter `TypeId` lists for each overload (`(params, is_varargs)`).
+    pub overloads: Vec<(Vec<TypeId>, bool)>,
+    /// Return `TypeId` (if registered as a single simple-typed function).
+    pub return_type: Option<TypeId>,
+}
+
+/// Recorded signature of an aggregate function or aggregate function set.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AggregateSignature {
+    /// Registered function name.
+    pub name: String,
+    /// Parameter `TypeId` lists for each overload.
+    pub overloads: Vec<Vec<TypeId>>,
+    /// Return `TypeId` (if set via simple `TypeId`).
+    pub return_type: Option<TypeId>,
+}
+
+/// Recorded signature of a table function.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TableSignature {
+    /// Registered function name.
+    pub name: String,
+    /// Positional parameter `TypeId`s.
+    pub params: Vec<TypeId>,
+}
+
 /// A record of a single cast function registration.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CastRecord {
@@ -85,8 +116,9 @@ pub struct CastRecord {
 
 /// An in-memory mock implementation of [`Registrar`] for unit testing.
 ///
-/// All `register_*` methods succeed silently (returning `Ok(())`) and record
-/// the function name (or types for casts). No `DuckDB` C API is called.
+/// Validates builders offline via `validate_offline()`, rejects case-insensitive
+/// duplicate function/copy/config-option name collisions, and records both names
+/// and signatures without calling any `DuckDB` C API.
 ///
 /// # Thread safety
 ///
@@ -96,9 +128,12 @@ pub struct CastRecord {
 pub struct MockRegistrar {
     scalar_names: RefCell<Vec<String>>,
     scalar_set_names: RefCell<Vec<String>>,
+    scalar_signatures: RefCell<Vec<ScalarSignature>>,
     aggregate_names: RefCell<Vec<String>>,
     aggregate_set_names: RefCell<Vec<String>>,
+    aggregate_signatures: RefCell<Vec<AggregateSignature>>,
     table_names: RefCell<Vec<String>>,
+    table_signatures: RefCell<Vec<TableSignature>>,
     sql_macro_names: RefCell<Vec<String>>,
     casts: RefCell<Vec<CastRecord>>,
     #[cfg(feature = "duckdb-1-5")]
@@ -238,6 +273,44 @@ impl MockRegistrar {
         self.table_names.borrow().iter().any(|n| n == name)
     }
 
+    /// Returns all recorded scalar function (and scalar set) signatures.
+    #[must_use]
+    pub fn scalar_signatures(&self) -> Vec<ScalarSignature> {
+        self.scalar_signatures.borrow().clone()
+    }
+
+    /// Returns all recorded aggregate function (and aggregate set) signatures.
+    #[must_use]
+    pub fn aggregate_signatures(&self) -> Vec<AggregateSignature> {
+        self.aggregate_signatures.borrow().clone()
+    }
+
+    /// Returns all recorded table function signatures.
+    #[must_use]
+    pub fn table_signatures(&self) -> Vec<TableSignature> {
+        self.table_signatures.borrow().clone()
+    }
+
+    /// Rejects case-insensitive name collisions across catalog functions
+    /// (scalar, scalar set, aggregate, aggregate set, table).
+    fn check_function_collision(&self, kind: &str, name: &str) -> Result<(), ExtensionError> {
+        let lists: &[(&str, &RefCell<Vec<String>>)] = &[
+            ("scalar function", &self.scalar_names),
+            ("scalar function set", &self.scalar_set_names),
+            ("aggregate function", &self.aggregate_names),
+            ("aggregate function set", &self.aggregate_set_names),
+            ("table function", &self.table_names),
+        ];
+        for (existing_kind, list) in lists {
+            if list.borrow().iter().any(|n| n.eq_ignore_ascii_case(name)) {
+                return Err(ExtensionError::new(format!(
+                    "{kind} '{name}' collides with already-registered {existing_kind} '{name}'"
+                )));
+            }
+        }
+        Ok(())
+    }
+
     /// Returns `true` if a SQL macro with the given name was registered.
     #[must_use]
     pub fn has_sql_macro(&self, name: &str) -> bool {
@@ -254,6 +327,12 @@ impl Registrar for MockRegistrar {
     /// connection is required.
     unsafe fn register_scalar(&self, builder: ScalarFunctionBuilder) -> Result<(), ExtensionError> {
         builder.validate_offline()?;
+        self.check_function_collision("scalar function", builder.name())?;
+        self.scalar_signatures.borrow_mut().push(ScalarSignature {
+            name: builder.name().to_owned(),
+            overloads: vec![(builder.params().to_vec(), builder.is_varargs())],
+            return_type: builder.return_type(),
+        });
         self.scalar_names
             .borrow_mut()
             .push(builder.name().to_owned());
@@ -270,6 +349,12 @@ impl Registrar for MockRegistrar {
         builder: ScalarFunctionSetBuilder,
     ) -> Result<(), ExtensionError> {
         builder.validate_offline()?;
+        self.check_function_collision("scalar function set", builder.name())?;
+        self.scalar_signatures.borrow_mut().push(ScalarSignature {
+            name: builder.name().to_owned(),
+            overloads: builder.overload_param_types(),
+            return_type: None,
+        });
         self.scalar_set_names
             .borrow_mut()
             .push(builder.name().to_owned());
@@ -286,6 +371,14 @@ impl Registrar for MockRegistrar {
         builder: AggregateFunctionBuilder,
     ) -> Result<(), ExtensionError> {
         builder.validate_offline()?;
+        self.check_function_collision("aggregate function", builder.name())?;
+        self.aggregate_signatures
+            .borrow_mut()
+            .push(AggregateSignature {
+                name: builder.name().to_owned(),
+                overloads: vec![builder.params().to_vec()],
+                return_type: builder.return_type(),
+            });
         self.aggregate_names
             .borrow_mut()
             .push(builder.name().to_owned());
@@ -302,6 +395,14 @@ impl Registrar for MockRegistrar {
         builder: AggregateFunctionSetBuilder,
     ) -> Result<(), ExtensionError> {
         builder.validate_offline()?;
+        self.check_function_collision("aggregate function set", builder.name())?;
+        self.aggregate_signatures
+            .borrow_mut()
+            .push(AggregateSignature {
+                name: builder.name().to_owned(),
+                overloads: builder.overload_param_types(),
+                return_type: None,
+            });
         self.aggregate_set_names
             .borrow_mut()
             .push(builder.name().to_owned());
@@ -315,6 +416,11 @@ impl Registrar for MockRegistrar {
     /// This implementation is safe to call in any context.
     unsafe fn register_table(&self, builder: TableFunctionBuilder) -> Result<(), ExtensionError> {
         builder.validate_offline()?;
+        self.check_function_collision("table function", builder.name())?;
+        self.table_signatures.borrow_mut().push(TableSignature {
+            name: builder.name().to_owned(),
+            params: builder.params().to_vec(),
+        });
         self.table_names
             .borrow_mut()
             .push(builder.name().to_owned());
@@ -355,6 +461,17 @@ impl Registrar for MockRegistrar {
         builder: quack_rs::copy_function::CopyFunctionBuilder,
     ) -> Result<(), ExtensionError> {
         builder.validate_offline()?;
+        if self
+            .copy_function_names
+            .borrow()
+            .iter()
+            .any(|n| n.eq_ignore_ascii_case(builder.name()))
+        {
+            return Err(ExtensionError::new(format!(
+                "copy function '{}' is already registered",
+                builder.name()
+            )));
+        }
         self.copy_function_names
             .borrow_mut()
             .push(builder.name().to_owned());
@@ -367,6 +484,17 @@ impl Registrar for MockRegistrar {
         builder: quack_rs::config_option::ConfigOptionBuilder,
     ) -> Result<(), ExtensionError> {
         builder.validate_offline()?;
+        if self
+            .config_option_names
+            .borrow()
+            .iter()
+            .any(|n| n.eq_ignore_ascii_case(builder.name()))
+        {
+            return Err(ExtensionError::new(format!(
+                "config option '{}' is already registered",
+                builder.name()
+            )));
+        }
         self.config_option_names
             .borrow_mut()
             .push(builder.name().to_owned());
@@ -377,11 +505,11 @@ impl Registrar for MockRegistrar {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use quack_rs::types::TypeId;
     use libduckdb_sys::{
         duckdb_aggregate_state, duckdb_bind_info, duckdb_data_chunk, duckdb_function_info,
         duckdb_init_info, duckdb_vector, idx_t,
     };
+    use quack_rs::types::TypeId;
 
     // Callbacks for complete builders. Never invoked: the mock only records.
     unsafe extern "C" fn scalar_fn(
@@ -864,5 +992,23 @@ mod tests {
         let err = unsafe { mock.register_config_option(option) }.expect_err("composite type");
         assert!(err.as_str().starts_with("config option type: "), "{err}");
         assert_eq!(mock.total_registrations(), 0);
+    }
+
+    #[test]
+    fn mock_registrar_tracks_signatures_and_rejects_name_collisions() {
+        let mock = MockRegistrar::new();
+        unsafe { mock.register_scalar(scalar("dup_fn")).unwrap() };
+        let sigs = mock.scalar_signatures();
+        assert_eq!(sigs.len(), 1);
+        assert_eq!(sigs[0].name, "dup_fn");
+        assert_eq!(sigs[0].overloads, vec![(vec![TypeId::BigInt], false)]);
+        assert_eq!(sigs[0].return_type, Some(TypeId::BigInt));
+
+        // Case-insensitive collision across function kinds is rejected.
+        let err = unsafe { mock.register_aggregate(aggregate("DUP_FN")) }.unwrap_err();
+        assert!(err.as_str().contains("collides"), "{err}");
+        let err = unsafe { mock.register_table(table("dup_fn")) }.unwrap_err();
+        assert!(err.as_str().contains("collides"), "{err}");
+        assert_eq!(mock.total_registrations(), 1);
     }
 }

@@ -423,7 +423,7 @@ fn description_yml_documents_the_per_release_refs() {
         assert!(yml.contains(key), "{key}: {yml}");
     }
     assert!(
-        yml.contains("(which is built for\n  # the newest release, v2.0.0)"),
+        yml.contains("(which is built for\n  # the newest release, v2.0.1)"),
         "{yml}"
     );
 
@@ -476,29 +476,16 @@ fn generated_files_link_the_book_not_lessons_md() {
     }
 }
 
-/// DEPS-1: a new project locks `zip` 6 through `libduckdb-sys` 1.10506.0, and
-/// `cargo deny check` failed on three advisories that cannot reach a loadable
-/// extension. The generated `deny.toml` ignores exactly those, with reasons,
-/// and allows the project's own license. (`cargo deny check` on a generated,
-/// locked project passes with it and fails on the three without the ignores:
-/// see the commit message.)
+/// With MSRV 1.88.0 / `quack-rs` 0.21.0, the generated `deny.toml` carries no
+/// stale `zip < 9` advisory ignores and allows the project's own SPDX license
+/// expression terms cleanly.
 #[test]
-fn deny_toml_ignores_the_zip_advisories_and_allows_the_project_license() {
+fn deny_toml_has_no_stale_zip_ignores_and_allows_the_project_license() {
     let files =
         generate_scaffold(&with_license("BUSL-1.1 OR Apache-2.0 WITH LLVM-exception")).unwrap();
     let deny = file(&files, "deny.toml");
-    for id in [
-        "RUSTSEC-2026-0367",
-        "RUSTSEC-2026-0368",
-        "RUSTSEC-2026-0369",
-    ] {
-        assert!(
-            deny.lines()
-                .any(|l| l.contains(&format!("{{ id = \"{id}\", reason = \"zip < 9"))),
-            "{id}: {deny}"
-        );
-    }
-    assert_eq!(deny.matches("RUSTSEC-").count(), 3, "{deny}");
+    assert!(deny.contains("ignore = []"), "{deny}");
+    assert_eq!(deny.matches("RUSTSEC-").count(), 0, "{deny}");
     assert!(deny.contains("\n    \"BUSL-1.1\",\n"), "{deny}");
     assert_eq!(
         deny.matches("\"Apache-2.0 WITH LLVM-exception\"").count(),

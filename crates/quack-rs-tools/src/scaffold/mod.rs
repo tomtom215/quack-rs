@@ -26,7 +26,7 @@
 //! `README.md`, the license text, a `cargo-deny` configuration, the
 //! `docs/function_descriptions.csv` the community documentation site reads,
 //! and the supporting dotfiles. The `quack_scaffold` binary
-//! (`cargo install quack-rs --bin quack_scaffold`) writes them to disk.
+//! (`cargo install quack-rs-tools --bin quack_scaffold`) writes them to disk.
 //!
 //! # Example
 //!
@@ -78,9 +78,9 @@ mod tests_make;
 #[cfg(test)]
 mod tests_workflows;
 
-use quack_rs::error::ExtensionError;
 #[cfg(test)]
 use checks::libduckdb_sys_requirement;
+use quack_rs::error::ExtensionError;
 
 /// Configuration for generating a new extension project.
 #[derive(Debug, Clone)]
@@ -153,8 +153,9 @@ pub struct ScaffoldConfig {
     ///   the `Makefile` tests against it (`DUCKDB_TEST_VERSION`) and refuses to
     ///   build when the resolved bindings and `TARGET_DUCKDB_VERSION` disagree.
     ///   A 2.x release is refused: `DuckDB` 2.0 loads a `C_STRUCT_UNSTABLE`
-    ///   binary only through the C API v2 entry point, which quack-rs does not
-    ///   generate.
+    ///   binary only through the C API v2 entry point (`<name>_init_c_api_v2`),
+    ///   which the V1 scaffold template does not emit (quack-rs provides
+    ///   `v2_entry_point!` behind the opt-in `capi-v2-unstable` feature).
     ///
     /// Defaults to [`DUCKDB_API_VERSION`][quack_rs::DUCKDB_API_VERSION].
     pub target_duckdb_version: String,
@@ -223,7 +224,7 @@ pub const DEFAULT_EXCLUDED_PLATFORMS: &[&str] =
 /// An unstable-ABI scaffold uses its
 /// [`target_duckdb_version`][ScaffoldConfig::target_duckdb_version] instead,
 /// since that binary loads into no other release.
-pub const DISTRIBUTION_DUCKDB_VERSION: &str = "v2.0.0";
+pub const DISTRIBUTION_DUCKDB_VERSION: &str = "v2.0.1";
 
 /// The `extension-ci-tools` branch a stable-ABI (`C_STRUCT`) scaffold builds
 /// with, for [`DISTRIBUTION_DUCKDB_VERSION`].

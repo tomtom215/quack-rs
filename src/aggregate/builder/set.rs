@@ -18,9 +18,9 @@ use libduckdb_sys::{
 use super::overload::{AggregateOverloadBuilder, OverloadSpec};
 use crate::error::ExtensionError;
 use crate::scalar::builder::signature::{merged_params, reject_duplicate_overloads};
+use crate::sql_ident::validate_function_name;
 use crate::types::logical_type::SlotCheck;
 use crate::types::{LogicalType, NullHandling, TypeId};
-use crate::sql_ident::validate_function_name;
 
 /// Builder for registering a `DuckDB` aggregate function set (multiple overloads).
 ///
@@ -315,7 +315,7 @@ impl AggregateFunctionSetBuilder {
 
     /// Returns the number of overloads currently added to this set.
     #[must_use]
-    pub fn overload_count(&self) -> usize {
+    pub const fn overload_count(&self) -> usize {
         self.overloads.len()
     }
 
@@ -453,6 +453,12 @@ impl AggregateFunctionSetBuilder {
 
         // SAFETY: Creates a new aggregate function set handle.
         let mut set = unsafe { duckdb_create_aggregate_function_set(self.name.as_ptr()) };
+        if set.is_null() {
+            return Err(ExtensionError::new(format!(
+                "duckdb_create_aggregate_function_set returned null for '{}'",
+                self.name.to_string_lossy()
+            )));
+        }
 
         let mut register_error: Option<ExtensionError> = None;
 
@@ -493,6 +499,13 @@ impl AggregateFunctionSetBuilder {
 
             // SAFETY: Creates a new aggregate function handle for this overload.
             let mut func = unsafe { duckdb_create_aggregate_function() };
+            if func.is_null() {
+                register_error = Some(ExtensionError::new(format!(
+                    "duckdb_create_aggregate_function returned null for '{}' overload {i}",
+                    self.name.to_string_lossy()
+                )));
+                break;
+            }
 
             // PITFALL L6: CRITICAL — must call this on EACH function, not just the set.
             // Without this, duckdb_register_aggregate_function_set silently returns DuckDBError.
@@ -592,13 +605,19 @@ impl AggregateFunctionSetBuilder {
 
             // Add this function to the set
             // SAFETY: set and func are valid handles.
-            unsafe {
-                duckdb_add_aggregate_function_to_set(set, func);
-            }
+            let add_rc = unsafe { duckdb_add_aggregate_function_to_set(set, func) };
 
-            // SAFETY: func was created above and ownership transferred to the set.
+            // SAFETY: func was created above and must be destroyed whether or not add succeeded.
             unsafe {
                 duckdb_destroy_aggregate_function(&raw mut func);
+            }
+
+            if add_rc != DuckDBSuccess {
+                register_error = Some(ExtensionError::new(format!(
+                    "duckdb_add_aggregate_function_to_set failed for '{}' overload {i}",
+                    self.name.to_string_lossy()
+                )));
+                break;
             }
         }
 

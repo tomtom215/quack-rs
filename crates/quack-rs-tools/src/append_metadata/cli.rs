@@ -52,9 +52,10 @@ Options (each value can also be given as --option=VALUE):
                                build using quack-rs's duckdb-1-5 features, which DuckDB
                                v1.5.6 and v2.0.0 load and older releases refuse.
                                CPP / C_STRUCT_UNSTABLE: the exact DuckDB release the
-                               binary is for (e.g. v1.5.5, or a dev build's commit hash).
-                               DuckDB 2.0 loads C_STRUCT_UNSTABLE only through the C API
-                               v2 entry point, which quack-rs does not generate.
+                               binary is for (e.g. v1.5.5, v2.0.1, or a dev build's
+                               commit hash). On DuckDB 2.x, C_STRUCT_UNSTABLE loads
+                               through the C API v2 entry point (<name>_init_c_api_v2,
+                               behind quack-rs's `capi-v2-unstable` feature).
                                [default: {api}]
   --platform <PLATFORM>        DuckDB platform the binary was built for, e.g. linux_amd64,
                                linux_arm64, osx_arm64, windows_amd64, wasm_eh. DuckDB
@@ -106,6 +107,10 @@ pub fn parse<S: AsRef<OsStr>>(raw: &[S]) -> Result<Command, String> {
             positional.push(raw_os);
             continue;
         };
+        if raw_arg == "--" {
+            positional.extend(iter);
+            break;
+        }
         // `--flag=value` is the same as `--flag value`.
         let (arg, inline) = match raw_arg.split_once('=') {
             Some((flag, value)) if flag.starts_with("--") => (flag, Some(value)),
@@ -142,18 +147,7 @@ pub fn parse<S: AsRef<OsStr>>(raw: &[S]) -> Result<Command, String> {
         };
         // A following flag is not a value: `--platform --dump` used to stamp
         // the platform "--dump". An inline `--flag=value` is taken as given.
-        let value = match inline {
-            Some("") => return Err(format!("{arg} requires a value")),
-            Some(v) => v,
-            None => match iter.next() {
-                Some(v) => match v.to_str() {
-                    Some(v) if !v.starts_with('-') => v,
-                    Some(v) => return Err(format!("{arg} requires a value, got the flag {v:?}")),
-                    None => return Err(format!("{arg} requires a UTF-8 value, got {v:?}")),
-                },
-                None => return Err(format!("{arg} requires a value")),
-            },
-        };
+        let value = take_flag_value(arg, inline, &mut iter)?;
         if slot.replace(value).is_some() {
             return Err(format!("{arg} given more than once"));
         }
@@ -203,6 +197,25 @@ pub fn parse<S: AsRef<OsStr>>(raw: &[S]) -> Result<Command, String> {
         wasm,
         warnings,
     }))
+}
+
+fn take_flag_value<'a>(
+    arg: &str,
+    inline: Option<&'a str>,
+    iter: &mut impl Iterator<Item = &'a OsStr>,
+) -> Result<&'a str, String> {
+    match inline {
+        Some("") => Err(format!("{arg} requires a value")),
+        Some(v) => Ok(v),
+        None => iter.next().map_or_else(
+            || Err(format!("{arg} requires a value")),
+            |v| match v.to_str() {
+                Some(v) if !v.starts_with('-') => Ok(v),
+                Some(v) => Err(format!("{arg} requires a value, got the flag {v:?}")),
+                None => Err(format!("{arg} requires a UTF-8 value, got {}", v.display())),
+            },
+        ),
+    }
 }
 
 /// A WebAssembly module must carry the footer inside a custom section;
@@ -255,7 +268,9 @@ fn resolve_platform<'a>(
              stamped with it. Name the exact platform, e.g. {platform}_amd64 or wasm_eh"
         ));
     }
-    if !crate::validate::DUCKDB_CI_PLATFORMS.contains(&platform) {
+    if !crate::validate::DUCKDB_CI_PLATFORMS.contains(&platform)
+        && platform != "windows_arm64_mingw"
+    {
         warnings.push(format!(
             "platform {platform:?} is not one DuckDB's community CI builds; DuckDB only loads the \
              file if it reports exactly this platform"
@@ -278,19 +293,28 @@ fn parse_release(version: &str) -> Option<(u64, u64, u64)> {
     parts.next().is_none().then_some(parsed)
 }
 
+/// Returns `true` when `DuckDB` loads the stamped binary through the C API v2
+/// entry point (`<name>_init_c_api_v2`): `C_STRUCT_UNSTABLE` targeting `DuckDB`
+/// 2.x or later.
+#[must_use]
+pub fn uses_v2_entry_point(abi_type: &str, duckdb_version: &str) -> bool {
+    abi_type == "C_STRUCT_UNSTABLE" && parse_release(duckdb_version).is_some_and(|v| v.0 >= 2)
+}
+
 /// Checks `--duckdb-version` against what `DuckDB`'s loader does with it.
 ///
 /// For `C_STRUCT`, `DuckDB` parses it as a semver C API version and refuses the
 /// file unless the major matches and minor/patch are at most its own
 /// (`VersioningUtils::IsSupportedCAPIVersion`). The V1 C API versions `DuckDB`
 /// has declared are [`quack_rs::DUCKDB_API_VERSION`] (v1.2.0 – v1.5.5) and
-/// [`quack_rs::DUCKDB_API_VERSION_1_5_6`] (v1.5.6, v2.0.0), so anything but one
+/// [`quack_rs::DUCKDB_API_VERSION_1_5_6`] (v1.5.6, v2.0.x), so anything but one
 /// of those or an older C API is an error — in practice, a `DuckDB` release
 /// number written where the C API version belongs (the book's pitfall P2). v1.5.6 is
-/// refused by `DuckDB` before v1.5.6, which gets a warning. For `CPP` / `C_STRUCT_UNSTABLE` it is compared with
-/// the engine's version string: a release tag, or a commit hash for dev builds.
-/// `C_STRUCT_UNSTABLE` naming a 2.x or later release is an error: those
-/// releases load it only through the C API v2 entry point.
+/// refused by `DuckDB` before v1.5.6, which gets a warning. For `CPP` / `C_STRUCT_UNSTABLE`
+/// it is compared with the engine's version string: a release tag, or a commit hash for dev
+/// builds. `C_STRUCT_UNSTABLE` naming a 2.x release targets `DuckDB` 2.x's unstable C API v2
+/// (`<name>_init_c_api_v2`) and emits a warning reminding the caller to use `C_STRUCT` +
+/// `v1.5.6` for stable V1 extensions.
 fn check_duckdb_version(
     abi_type: &str,
     version: &str,
@@ -307,7 +331,7 @@ fn check_duckdb_version(
             ));
         };
         // The only V1 C API versions DuckDB has declared are v1.2.0 (v1.2.0 -
-        // v1.5.5) and v1.5.6 (v1.5.6, v2.0.0). Anything strictly between them is
+        // v1.5.5) and v1.5.6 (v1.5.6, v2.0.x). Anything strictly between them is
         // a DuckDB release pasted where the C API version belongs: v1.5.5 is
         // refused by DuckDB v1.5.5 itself.
         if parsed.0 != api_parsed.0 || (parsed > api_parsed && parsed != newest_parsed) {
@@ -328,7 +352,7 @@ fn check_duckdb_version(
         if parsed > api_parsed {
             warnings.push(format!(
                 "--duckdb-version {version}: DuckDB v1.2.0 - v1.5.5 declare C API {api} and will \
-                 refuse this file; DuckDB v1.5.6 and v2.0.0 load it. That is the point for a \
+                 refuse this file; DuckDB v1.5.6 and v2.0.x load it. That is the point for a \
                  build using the duckdb-1-5 features; one that uses only the stable API can use \
                  {api} and load everywhere"
             ));
@@ -336,13 +360,13 @@ fn check_duckdb_version(
         return Ok(());
     }
     if abi_type == "C_STRUCT_UNSTABLE" && parse_release(version).is_some_and(|v| v.0 >= 2) {
-        return Err(format!(
-            "--abi-type C_STRUCT_UNSTABLE --duckdb-version {version}: DuckDB 2.0 and later \
-             load a C_STRUCT_UNSTABLE binary only through the C API v2 entry point \
-             (<name>_init_c_api_v2), which quack-rs does not generate, so LOAD would fail. \
-             Use --abi-type C_STRUCT --duckdb-version {newest}, which DuckDB v1.5.6 and v2.0.0 \
-             load."
+        warnings.push(format!(
+            "--abi-type C_STRUCT_UNSTABLE --duckdb-version {version}: targets DuckDB {version}'s \
+             unstable C API v2 (<name>_init_c_api_v2, via quack-rs's `capi-v2-unstable` feature) \
+             and loads only into {version}. For a stable V1 extension, use --abi-type C_STRUCT \
+             --duckdb-version {newest} instead"
         ));
+        return Ok(());
     }
     let is_hash = (7..=40).contains(&version.len())
         && version

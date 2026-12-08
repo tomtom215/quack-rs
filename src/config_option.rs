@@ -60,22 +60,47 @@ use crate::vector::VectorReader;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ConfigOptionScope {
-    /// Option is local to the current statement.
+    /// Option is scoped to the current transaction only.
+    ///
+    /// **Currently unimplemented in `DuckDB`** (`duckdb.h` notes
+    /// `DUCKDB_CONFIG_OPTION_SCOPE_LOCAL`: *"CURRENTLY NOT IMPLEMENTED"*).
+    /// On `DuckDB` 1.5–2.0, `SET LOCAL ...` fails with a `Not implemented`
+    /// error; prefer [`Session`][Self::Session] or [`Global`][Self::Global].
     Local,
-    /// Option is scoped to the current session.
+    /// Option is scoped to the current session/connection only.
     Session,
-    /// Option applies globally to the database.
+    /// Option applies globally to all sessions/connections in the database.
     Global,
 }
 
 impl ConfigOptionScope {
     /// Converts to the `DuckDB` C API scope constant.
     #[must_use]
-    pub(crate) const fn to_raw(self) -> u32 {
+    pub(crate) const fn to_raw(self) -> libduckdb_sys::duckdb_config_option_scope {
         match self {
             Self::Local => duckdb_config_option_scope_DUCKDB_CONFIG_OPTION_SCOPE_LOCAL,
             Self::Session => duckdb_config_option_scope_DUCKDB_CONFIG_OPTION_SCOPE_SESSION,
             Self::Global => duckdb_config_option_scope_DUCKDB_CONFIG_OPTION_SCOPE_GLOBAL,
+        }
+    }
+
+    /// Converts from a `DuckDB` C API `duckdb_config_option_scope` value.
+    ///
+    /// Returns `None` for `DUCKDB_CONFIG_OPTION_SCOPE_INVALID` (`0`) or any
+    /// unrecognised future scope value.
+    #[must_use]
+    pub const fn from_raw(raw: libduckdb_sys::duckdb_config_option_scope) -> Option<Self> {
+        match raw {
+            x if x == duckdb_config_option_scope_DUCKDB_CONFIG_OPTION_SCOPE_LOCAL => {
+                Some(Self::Local)
+            }
+            x if x == duckdb_config_option_scope_DUCKDB_CONFIG_OPTION_SCOPE_SESSION => {
+                Some(Self::Session)
+            }
+            x if x == duckdb_config_option_scope_DUCKDB_CONFIG_OPTION_SCOPE_GLOBAL => {
+                Some(Self::Global)
+            }
+            _ => None,
         }
     }
 }
@@ -90,12 +115,17 @@ pub struct ConfigOptionBuilder {
     name: CString,
     description: Option<CString>,
     option_type: Option<TypeId>,
+    logical_type: Option<LogicalType>,
     default_value: Option<CString>,
+    typed_default: Option<Value>,
     scope: ConfigOptionScope,
 }
 
 impl ConfigOptionBuilder {
     /// Creates a new config option builder with the given name.
+    ///
+    /// The default scope is [`ConfigOptionScope::Session`], matching `DuckDB`'s
+    /// own C API default (`duckdb_config_option_set_default_scope`).
     ///
     /// # Errors
     ///
@@ -107,8 +137,10 @@ impl ConfigOptionBuilder {
             name: c_name,
             description: None,
             option_type: None,
+            logical_type: None,
             default_value: None,
-            scope: ConfigOptionScope::Global,
+            typed_default: None,
+            scope: ConfigOptionScope::Session,
         })
     }
 
@@ -132,8 +164,24 @@ impl ConfigOptionBuilder {
     }
 
     /// Sets the value type for this option (e.g. `TypeId::BigInt`, `TypeId::Varchar`).
-    pub const fn option_type(mut self, type_id: TypeId) -> Self {
+    ///
+    /// Clears any previously set [`logical_type`][Self::logical_type].
+    pub fn option_type(mut self, type_id: TypeId) -> Self {
+        self.logical_type = None;
         self.option_type = Some(type_id);
+        self
+    }
+
+    /// Sets an arbitrary [`LogicalType`] for this option (such as `VARCHAR[]`,
+    /// `DECIMAL(18, 3)`, or a `STRUCT`).
+    ///
+    /// Pair this with [`default_value_typed`][Self::default_value_typed]
+    /// carrying a [`Value`] of the exact same logical type so `DuckDB` stores
+    /// the default without invoking its throwing C API cast. Clears any
+    /// previously set [`option_type`][Self::option_type].
+    pub fn logical_type(mut self, logical_type: LogicalType) -> Self {
+        self.option_type = None;
+        self.logical_type = Some(logical_type);
         self
     }
 
@@ -142,17 +190,31 @@ impl ConfigOptionBuilder {
     /// The string is converted to the option's type at
     /// [`register`][Self::register] time, with the same SQL cast `SET` uses;
     /// a string that does not convert is an error there. Every option needs a
-    /// default — see [`register`][Self::register].
+    /// default — see [`register`][Self::register]. Clears any previously set
+    /// [`default_value_typed`][Self::default_value_typed].
     ///
     /// # Errors
     ///
     /// Returns `ExtensionError` if `value` contains a null byte.
     pub fn default_value(mut self, value: &str) -> Result<Self, ExtensionError> {
+        self.typed_default = None;
         self.default_value =
             Some(CString::new(value).map_err(|_| {
                 ExtensionError::new("config option default value contains null byte")
             })?);
         Ok(self)
+    }
+
+    /// Sets a pre-typed [`Value`] as the default for this option.
+    ///
+    /// Use this with [`logical_type`][Self::logical_type] (for complex types
+    /// like `LIST`, `STRUCT`, `DECIMAL`) or whenever you already have a `Value`
+    /// of the option's exact type. Clears any previously set
+    /// [`default_value`][Self::default_value].
+    pub fn default_value_typed(mut self, value: Value) -> Self {
+        self.default_value = None;
+        self.typed_default = Some(value);
+        self
     }
 
     /// Sets the scope for this option.
@@ -173,24 +235,37 @@ impl ConfigOptionBuilder {
     /// them too.
     pub(crate) fn check_parts(&self) -> Result<(), ExtensionError> {
         let name = self.name.to_string_lossy();
-        let type_id = self
-            .option_type
-            .ok_or_else(|| ExtensionError::new("config option type not set"))?;
-        if matches!(
-            type_id,
-            TypeId::Any | TypeId::SqlNull | TypeId::IntegerLiteral | TypeId::StringLiteral
-        ) {
-            return Err(ExtensionError::new(format!(
-                "config option '{name}': {} cannot be the type of a config option; it is a \
-                 pseudo-type that no value is stored as. Use a concrete type such as VARCHAR.",
-                type_id.sql_name()
-            )));
+        if let Some(type_id) = self.option_type {
+            if matches!(
+                type_id,
+                TypeId::Any | TypeId::SqlNull | TypeId::IntegerLiteral | TypeId::StringLiteral
+            ) {
+                return Err(ExtensionError::new(format!(
+                    "config option '{name}': {} cannot be the type of a config option; it is a \
+                     pseudo-type that no value is stored as. Use a concrete type such as VARCHAR.",
+                    type_id.sql_name()
+                )));
+            }
+        } else if self.logical_type.is_none() {
+            return Err(ExtensionError::new("config option type not set"));
         }
-        if self.default_value.is_none() {
+        if self.default_value.is_none() && self.typed_default.is_none() {
             return Err(ExtensionError::new(format!(
                 "config option '{name}' has no default value. DuckDB treats an extension option \
                  without one as unset: current_setting('{name}') fails with \"unrecognized \
-                 configuration parameter\" until it is SET. Call default_value(...)."
+                 configuration parameter\" until it is SET. Call default_value(...) or \
+                 default_value_typed(...)."
+            )));
+        }
+        if self.logical_type.is_some() && self.typed_default.is_none() {
+            return Err(ExtensionError::new(format!(
+                "config option '{name}': options configured with logical_type(...) require a \
+                 matching typed default via default_value_typed(...)"
+            )));
+        }
+        if self.typed_default.as_ref().is_some_and(Value::is_null) {
+            return Err(ExtensionError::new(format!(
+                "config option '{name}': typed default handle is null"
             )));
         }
         Ok(())
@@ -255,23 +330,28 @@ impl ConfigOptionBuilder {
     pub unsafe fn register(self, con: duckdb_connection) -> Result<(), ExtensionError> {
         self.check_parts()?;
         self.check_types(LogicalType::check_slot)?;
-        let name = self.name.to_string_lossy();
-        let type_id = self
-            .option_type
-            .ok_or_else(|| ExtensionError::new("config option type not set"))?;
-        let Some(ref default) = self.default_value else {
-            return Err(ExtensionError::new("config option has no default value"));
-        };
-        let lt = LogicalType::for_slot(type_id, "config option type")?;
-        // SAFETY: `con` is valid per this function's contract.
-        unsafe { refuse_existing_setting(con, &name) }?;
-        // SAFETY: `con` is valid per this function's contract.
-        let default = unsafe { typed_default(con, &name, type_id, default) }?;
+        let name = self.name.to_string_lossy().into_owned();
+        // SAFETY: `con` is valid per caller's contract.
+        let (lt, default) = unsafe {
+            Self::resolve_type_and_default(
+                con,
+                &name,
+                self.logical_type,
+                self.option_type,
+                self.typed_default,
+                self.default_value.as_ref(),
+            )
+        }?;
 
         // SAFETY: duckdb_create_config_option allocates a new handle.
         let option: duckdb_config_option = unsafe { duckdb_create_config_option() };
+        if option.is_null() {
+            return Err(ExtensionError::new(format!(
+                "duckdb_create_config_option returned null for '{name}'"
+            )));
+        }
 
-        // SAFETY: option is a valid newly created handle.
+        // SAFETY: option is a valid non-null handle.
         unsafe {
             duckdb_config_option_set_name(option, self.name.as_ptr());
             duckdb_config_option_set_type(option, lt.as_raw());
@@ -286,8 +366,8 @@ impl ConfigOptionBuilder {
         }
 
         // SAFETY: option and the value are valid. The value already has the
-        // option's type, so DuckDB copies it without casting (no throw
-        // possible); `default` still owns it and destroys it on drop.
+        // option's exact logical type, so DuckDB copies it without casting (no
+        // throw possible); `default` still owns it and destroys it on drop.
         unsafe {
             duckdb_config_option_set_default_value(option, default.as_raw());
         }
@@ -314,6 +394,116 @@ impl ConfigOptionBuilder {
                 "duckdb_register_config_option failed for '{name}'"
             )))
         }
+    }
+
+    /// Validates the option's [`LogicalType`] and constructs (or verifies) a
+    /// matching [`Value`] default so `duckdb_config_option_set_default_value`
+    /// never invokes a throwing `DefaultCastAs` across FFI.
+    ///
+    /// # Safety
+    ///
+    /// `con` must be a valid, open `duckdb_connection`.
+    unsafe fn resolve_type_and_default(
+        con: duckdb_connection,
+        name: &str,
+        logical_type: Option<LogicalType>,
+        option_type: Option<TypeId>,
+        explicit_default: Option<Value>,
+        default_value: Option<&CString>,
+    ) -> Result<(LogicalType, Value), ExtensionError> {
+        if let Some(lt) = logical_type {
+            // SAFETY: `lt` is a live `LogicalType` owned by this builder.
+            if unsafe { crate::table::type_check::contains_any_or_invalid(lt.as_raw()) } {
+                return Err(ExtensionError::new(format!(
+                    "config option '{name}': logical_type is or contains ANY or INVALID"
+                )));
+            }
+            // SAFETY: `lt` is a live `LogicalType` owned by this builder.
+            let lt_id = unsafe { lt.try_get_type_id() }.ok_or_else(|| {
+                ExtensionError::new(format!(
+                    "config option '{name}': unsupported logical_type id"
+                ))
+            })?;
+            if matches!(
+                lt_id,
+                TypeId::Any | TypeId::SqlNull | TypeId::IntegerLiteral | TypeId::StringLiteral
+            ) {
+                return Err(ExtensionError::new(format!(
+                    "config option '{name}': {} cannot be the type of a config option",
+                    lt_id.sql_name()
+                )));
+            }
+            let Some(val) = explicit_default else {
+                return Err(ExtensionError::new(format!(
+                    "config option '{name}': logical_type(...) requires default_value_typed(...)"
+                )));
+            };
+            if val.is_null() {
+                return Err(ExtensionError::new(format!(
+                    "config option '{name}': typed default handle is null"
+                )));
+            }
+            if val.is_sql_null() {
+                return Err(ExtensionError::new(format!(
+                    "config option '{name}': typed default value must not be SQL NULL \
+                     (DuckDB treats a NULL default as unset)"
+                )));
+            }
+            if val.type_id() != Some(lt_id) {
+                return Err(ExtensionError::new(format!(
+                    "config option '{name}': typed default value type {:?} does not match \
+                     option logical_type {lt_id:?}",
+                    val.type_id(),
+                )));
+            }
+            // Convert through `try_cast` (which runs inside DuckDB's C++ try/catch)
+            // so nested child mismatches (e.g. `LIST(VARCHAR)` vs `LIST(BIGINT)` or
+            // overflowing `DECIMAL` widths) return `Err` instead of throwing inside
+            // `duckdb_config_option_set_default_value`.
+            let checked_val = val.try_cast(&lt).ok_or_else(|| {
+                ExtensionError::new(format!(
+                    "config option '{name}': typed default value is not compatible with the \
+                     declared logical_type"
+                ))
+            })?;
+            // SAFETY: `con` is valid per this function's contract.
+            unsafe { refuse_existing_setting(con, name) }?;
+            return Ok((lt, checked_val));
+        }
+
+        let type_id =
+            option_type.ok_or_else(|| ExtensionError::new("config option type not set"))?;
+        let lt = LogicalType::for_slot(type_id, "config option type")?;
+        // SAFETY: `con` is valid per this function's contract.
+        unsafe { refuse_existing_setting(con, name) }?;
+        let val = if let Some(val) = explicit_default {
+            if val.is_null() {
+                return Err(ExtensionError::new(format!(
+                    "config option '{name}': typed default handle is null"
+                )));
+            }
+            if val.is_sql_null() {
+                return Err(ExtensionError::new(format!(
+                    "config option '{name}': typed default value must not be SQL NULL \
+                     (DuckDB treats a NULL default as unset)"
+                )));
+            }
+            if val.type_id() != Some(type_id) {
+                return Err(ExtensionError::new(format!(
+                    "config option '{name}': typed default value type {:?} does not match \
+                     option type {type_id:?}",
+                    val.type_id()
+                )));
+            }
+            val
+        } else {
+            let Some(default_text) = default_value else {
+                return Err(ExtensionError::new("config option has no default value"));
+            };
+            // SAFETY: `con` is valid per this function's contract.
+            unsafe { typed_default(con, name, type_id, default_text) }?
+        };
+        Ok((lt, val))
     }
 }
 
@@ -563,11 +753,24 @@ mod tests {
     }
 
     #[test]
-    fn scope_default_is_global() {
+    fn scope_default_is_session() {
         let builder = ConfigOptionBuilder::try_new("opt").unwrap();
-        assert_eq!(builder.scope, ConfigOptionScope::Global);
-        let builder = builder.scope(ConfigOptionScope::Session);
         assert_eq!(builder.scope, ConfigOptionScope::Session);
+        let builder = builder.scope(ConfigOptionScope::Global);
+        assert_eq!(builder.scope, ConfigOptionScope::Global);
+    }
+
+    #[test]
+    fn scope_from_raw_roundtrips_and_rejects_invalid() {
+        for scope in [
+            ConfigOptionScope::Local,
+            ConfigOptionScope::Session,
+            ConfigOptionScope::Global,
+        ] {
+            assert_eq!(ConfigOptionScope::from_raw(scope.to_raw()), Some(scope));
+        }
+        assert_eq!(ConfigOptionScope::from_raw(0), None);
+        assert_eq!(ConfigOptionScope::from_raw(999), None);
     }
 
     /// The pseudo-type and missing-default checks run before `con` is used,
@@ -647,5 +850,18 @@ mod tests {
         assert_eq!(builder.option_type, Some(TypeId::BigInt));
         assert_eq!(builder.default_value.as_deref(), Some(c"100"));
         assert_eq!(builder.scope, ConfigOptionScope::Local);
+    }
+
+    #[test]
+    fn null_typed_default_handle_is_refused_offline() {
+        // SAFETY: null handle never invokes DuckDB FFI on drop or check.
+        let null_val = unsafe { Value::from_raw(std::ptr::null_mut()) };
+        let err = ConfigOptionBuilder::try_new("opt")
+            .unwrap()
+            .option_type(TypeId::BigInt)
+            .default_value_typed(null_val)
+            .validate_offline()
+            .expect_err("null typed default handle must be refused offline");
+        assert!(err.as_str().contains("null"), "{err}");
     }
 }

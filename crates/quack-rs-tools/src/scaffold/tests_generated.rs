@@ -165,7 +165,8 @@ fn unstable_scaffold_rejects_a_release_libduckdb_sys_cannot_encode() {
 }
 
 /// `DuckDB` 2.0 sends every `C_STRUCT_UNSTABLE` binary to the C API v2 entry
-/// point (`<name>_init_c_api_v2`), which a quack-rs extension does not export:
+/// point (`<name>_init_c_api_v2`), which the V1 scaffold template does not export
+/// (quack-rs exports it only behind `capi-v2-unstable` via `v2_entry_point!`):
 /// verified against the v2.0.0 CLI ("did not contain function
 /// \"`hello_ext_init_c_api_v2`\""). The scaffold refuses and names the stamping
 /// that loads there.
@@ -175,6 +176,15 @@ fn unstable_scaffold_refuses_duckdb_2_and_names_c_api_v1_5_6() {
         let err = generate_scaffold(&unstable_config(target)).unwrap_err();
         assert!(err.as_str().contains("_init_c_api_v2"), "{target}: {err}");
         assert!(err.as_str().contains("\"v1.5.6\""), "{target}: {err}");
+        assert!(err.as_str().contains("v2_entry_point!"), "{target}: {err}");
+        assert!(
+            err.as_str().contains("capi-v2-unstable"),
+            "for {target}: {err}"
+        );
+        assert!(
+            !err.as_str().contains("does not generate"),
+            "{target}: {err}"
+        );
     }
 }
 

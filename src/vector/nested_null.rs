@@ -22,8 +22,10 @@ use libduckdb_sys::{
     duckdb_array_type_array_size, duckdb_array_vector_get_child, duckdb_destroy_logical_type,
     duckdb_get_type_id, duckdb_struct_type_child_count, duckdb_struct_vector_get_child,
     duckdb_vector, duckdb_vector_ensure_validity_writable, duckdb_vector_get_column_type,
-    duckdb_vector_get_validity, idx_t, DUCKDB_TYPE_DUCKDB_TYPE_ARRAY,
+    duckdb_vector_get_validity, DUCKDB_TYPE_DUCKDB_TYPE_ARRAY,
 };
+
+use super::validity::{bitmap_clear_range, bitmap_set_range};
 
 /// A descendant validity mask that a NULL in the top-level vector also clears.
 ///
@@ -45,17 +47,19 @@ impl NullTarget {
     /// rows are within this descendant's capacity.
     pub unsafe fn clear(&self, rows: core::ops::Range<usize>) {
         let (Some(start), Some(end)) = (
-            (rows.start as u64).checked_mul(self.rows_per_row),
-            (rows.end as u64).checked_mul(self.rows_per_row),
+            usize::try_from(self.rows_per_row)
+                .ok()
+                .and_then(|r| rows.start.checked_mul(r)),
+            usize::try_from(self.rows_per_row)
+                .ok()
+                .and_then(|r| rows.end.checked_mul(r)),
         ) else {
             return;
         };
-        for row in start..end {
-            // SAFETY: the mask covers the descendant's capacity, which holds
-            // `rows_per_row` rows for every top-level row, and `rows` is in
-            // bounds per the caller's contract.
-            unsafe { libduckdb_sys::duckdb_validity_set_row_invalid(self.validity, row as idx_t) };
-        }
+        // SAFETY: the mask covers the descendant's capacity, which holds
+        // `rows_per_row` rows for every top-level row, and `rows` is in
+        // bounds per the caller's contract.
+        unsafe { bitmap_clear_range(self.validity, start, end) };
     }
 
     /// Marks valid the rows of this mask that `rows` of the top-level vector
@@ -66,15 +70,17 @@ impl NullTarget {
     /// As for [`clear`][Self::clear].
     pub unsafe fn restore(&self, rows: core::ops::Range<usize>) {
         let (Some(start), Some(end)) = (
-            (rows.start as u64).checked_mul(self.rows_per_row),
-            (rows.end as u64).checked_mul(self.rows_per_row),
+            usize::try_from(self.rows_per_row)
+                .ok()
+                .and_then(|r| rows.start.checked_mul(r)),
+            usize::try_from(self.rows_per_row)
+                .ok()
+                .and_then(|r| rows.end.checked_mul(r)),
         ) else {
             return;
         };
-        for row in start..end {
-            // SAFETY: as in `clear`.
-            unsafe { libduckdb_sys::duckdb_validity_set_row_valid(self.validity, row as idx_t) };
-        }
+        // SAFETY: as in `clear`.
+        unsafe { bitmap_set_range(self.validity, start, end) };
     }
 }
 

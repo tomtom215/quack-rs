@@ -194,6 +194,7 @@ impl Value {
     pub fn bit(bits: &[bool]) -> Result<Self, ExtensionError> {
         let bytes = encode_bits(bits)
             .ok_or_else(|| ExtensionError::new("Value::bit: a BIT needs at least one bit"))?;
+        crate::vector::string::check_string_len(bytes.len())?;
         let size = idx_t::try_from(bytes.len())
             .map_err(|_| ExtensionError::new("Value::bit: too many bits"))?;
         // SAFETY: `bytes` is a well-formed BIT payload of `size` bytes, live
@@ -279,10 +280,9 @@ impl Value {
     /// all of which `duckdb_get_bignum` itself aborts the process.
     ///
     /// A `BIGNUM` `DuckDB` builds is always well formed. One built through
-    /// the raw `duckdb_create_bignum` with an empty magnitude is not, and
-    /// reading it here — or rendering it with [`as_str`][Self::as_str] —
-    /// throws inside `DuckDB` and aborts; [`bignum`][Self::bignum] never
-    /// builds one.
+    /// the raw `duckdb_create_bignum` with an empty magnitude is refused here
+    /// (returning `None`) and by [`as_str`][Self::as_str] rather than throwing
+    /// across FFI (`FFI-02`); [`bignum`][Self::bignum] never builds one.
     ///
     /// Works on every supported `DuckDB` (1.4.4 to 2.0.x).
     // Every path past the null-handle check calls DuckDB, so a `--lib` mutation run
@@ -291,9 +291,14 @@ impl Value {
     #[must_use]
     pub fn as_bignum(&self) -> Option<(Vec<u8>, bool)> {
         self.with_type(TypeId::Varint, |value| {
-            // SAFETY: `with_type` passes a live, non-NULL BIGNUM value, so
-            // `DefaultCastAs(BIGNUM)` is a copy and `StringValue::Get` does
-            // not throw; DuckDB `malloc`s the returned magnitude.
+            // An empty BIGNUM wrapped via `Value::from_raw` throws inside
+            // `duckdb_get_bignum` across FFI; `renderable()` probes it inside
+            // DuckDB's C++ `try/catch` first (FFI-02).
+            if !value.renderable() {
+                return None;
+            }
+            // SAFETY: `with_type` passes a live, non-NULL BIGNUM value, and
+            // `renderable()` verified its payload is well-formed.
             let raw: duckdb_bignum = unsafe { duckdb_get_bignum(value.raw) };
             if raw.data.is_null() {
                 return None;

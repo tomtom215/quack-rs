@@ -104,6 +104,12 @@ exclude_globs = [
     "src/catalog.rs",
     "src/client_context.rs",
     "src/config.rs",
+    # DuckDB 2.0.1 / V1 host-session FFI wrapper modules added in 0.21.0:
+    # every method calls DuckDB C API functions directly.
+    "src/database.rs",
+    "src/query/pending.rs",
+    "src/profiling.rs",
+    "src/task_state.rs",
 ]
 
 # Skip mutants whose full name matches, regardless of which file they are in.

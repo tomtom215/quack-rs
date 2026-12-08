@@ -14,9 +14,13 @@
 
 use std::path::Path;
 
-/// The suffix of the symbol `DuckDB` calls, with the NUL that ends it in the
-/// string table of an ELF, Mach-O or PE file.
+/// The suffix of the C API v1 entry point symbol `DuckDB` calls, with the NUL
+/// that ends it in the string table of an ELF, Mach-O or PE file.
 const ENTRY_SUFFIX: &[u8] = b"_init_c_api\0";
+
+/// The suffix of the C API v2 entry point symbol `DuckDB` 2.x calls for
+/// `C_STRUCT_UNSTABLE` extensions.
+const ENTRY_SUFFIX_V2: &[u8] = b"_init_c_api_v2\0";
 
 /// The extension name `DuckDB` derives from `output`: its file name up to the
 /// first `.`, lowercased, as `ExtractBaseName` and `StringUtil::Lower` make it.
@@ -26,28 +30,27 @@ pub fn extension_name(output: &Path) -> Option<String> {
     (!stem.is_empty()).then(|| stem.to_lowercase())
 }
 
-/// Whether `data` is a Mach-O image (thin or universal), whose symbol and
-/// export tables carry each C symbol with a leading underscore.
+/// Whether `data` is a Mach-O image (thin 32/64-bit or universal 32/64-bit,
+/// either byte order), whose symbol and export tables carry each C symbol with
+/// a leading underscore.
 fn is_macho(data: &[u8]) -> bool {
     matches!(
         data.get(..4),
         Some(
             [0xfe, 0xed, 0xfa, 0xce | 0xcf]
                 | [0xce | 0xcf, 0xfa, 0xed, 0xfe]
-                | [0xca, 0xfe, 0xba, 0xbe]
+                | [0xca, 0xfe, 0xba, 0xbe | 0xbf]
+                | [0xbe | 0xbf, 0xba, 0xfe, 0xca]
         )
     )
 }
 
-/// Every `X` for which `data` holds the NUL-terminated string `X_init_c_api`,
+/// Every `X` for which `data` holds the NUL-terminated string `X<suffix>`,
 /// in first-seen order and without repeats, at most eight of them.
-///
-/// `X_init_c_api_v2` (the C API v2 entry point) does not count: its string
-/// continues past `_init_c_api`, so the NUL does not follow.
-pub fn entry_point_names(data: &[u8]) -> Vec<String> {
+fn entry_point_names_with_suffix(data: &[u8], suffix: &[u8]) -> Vec<String> {
     let mut names: Vec<String> = Vec::new();
     let mut from = 0;
-    while let Some(at) = find(&data[from..], ENTRY_SUFFIX) {
+    while let Some(at) = find(&data[from..], suffix) {
         let end = from + at;
         let start = data[..end]
             .iter()
@@ -61,22 +64,49 @@ pub fn entry_point_names(data: &[u8]) -> Vec<String> {
         if names.len() == 8 {
             break;
         }
-        from = end + ENTRY_SUFFIX.len();
+        from = end + suffix.len();
     }
     names
+}
+
+/// Every `X` for which `data` holds the NUL-terminated string `X_init_c_api`,
+/// in first-seen order and without repeats, at most eight of them.
+///
+/// `X_init_c_api_v2` (the C API v2 entry point) does not count: its string
+/// continues past `_init_c_api`, so the NUL does not follow.
+pub fn entry_point_names(data: &[u8]) -> Vec<String> {
+    entry_point_names_with_suffix(data, ENTRY_SUFFIX)
+}
+
+/// Every `X` for which `data` holds the NUL-terminated string `X_init_c_api_v2`,
+/// in first-seen order and without repeats, at most eight of them.
+pub fn entry_point_names_v2(data: &[u8]) -> Vec<String> {
+    entry_point_names_with_suffix(data, ENTRY_SUFFIX_V2)
 }
 
 fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack.windows(needle.len()).position(|w| w == needle)
 }
 
-/// What to tell the user about the entry point of `data` stamped as `output`,
-/// or `None` when it is as `DuckDB` will look for it. A note, not an error:
-/// stamping to a temporary name and renaming is ordinary, and a file name is
-/// all `DuckDB` goes by.
+/// What to tell the user about the C API v1 entry point of `data` stamped as
+/// `output`, or `None` when it is as `DuckDB` will look for it.
+///
+/// A note, not an error: stamping to a temporary name and renaming is ordinary,
+/// and a file name is all `DuckDB` goes by.
 pub fn entry_point_note(data: &[u8], output: &Path) -> Option<String> {
+    entry_point_note_for_version(data, output, false)
+}
+
+/// What to tell the user about the entry point (`_init_c_api` for V1, or
+/// `_init_c_api_v2` when `is_v2` is `true`) of `data` stamped as `output`, or
+/// `None` when it matches what `DuckDB` will look for.
+pub fn entry_point_note_for_version(data: &[u8], output: &Path, is_v2: bool) -> Option<String> {
     let expected = extension_name(output)?;
-    let mut found = entry_point_names(data);
+    let (suffix_str, mut found) = if is_v2 {
+        ("_init_c_api_v2", entry_point_names_v2(data))
+    } else {
+        ("_init_c_api", entry_point_names(data))
+    };
     if is_macho(data) {
         for name in &mut found {
             if let Some(c_name) = name.strip_prefix('_') {
@@ -89,19 +119,19 @@ pub fn entry_point_note(data: &[u8], output: &Path) -> Option<String> {
     }
     Some(if found.is_empty() {
         format!(
-            "the input exports no `<name>_init_c_api` symbol, so DuckDB cannot load it as \
+            "the input exports no `<name>{suffix_str}` symbol, so DuckDB cannot load it as \
              `{expected}`: check that the crate builds a cdylib and that the entry point's \
-             name is `{expected}_init_c_api`"
+             name is `{expected}{suffix_str}`"
         )
     } else {
         let list = found
             .iter()
-            .map(|n| format!("`{n}_init_c_api`"))
+            .map(|n| format!("`{n}{suffix_str}`"))
             .collect::<Vec<_>>()
             .join(", ");
         format!(
             "the input exports {list}, but DuckDB takes the extension name from the file \
-             name and will look for `{expected}_init_c_api` in `{}`: LOAD fails with \
+             name and will look for `{expected}{suffix_str}` in `{}`: LOAD fails with \
              \"did not contain function\" unless the file is named `{}.duckdb_extension`",
             output.display(),
             found[0]

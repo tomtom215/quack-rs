@@ -49,7 +49,7 @@ const fn element_of(x: i64, j: usize) -> Option<i64> {
 /// The text of element `j`: short for even `j`, past the 12 inline bytes for odd.
 fn text_of(x: i64, j: usize) -> String {
     let v = x * 100 + j as i64;
-    if j % 2 == 0 {
+    if j.is_multiple_of(2) {
         v.to_string()
     } else {
         format!("element number {v}")

@@ -35,7 +35,7 @@ functions:
 
 ```rust
 # // ErrorData is a DuckDB object: fill the dispatch table first.
-# std::mem::forget(quack_rs::testing::InMemoryDb::open().unwrap());
+# std::mem::forget(quack_rs_tools::testing::InMemoryDb::open().unwrap());
 use quack_rs::error_data::{DuckDbErrorType, ErrorData};
 
 let err = ErrorData::new(DuckDbErrorType::InvalidInput, "row index out of range");
@@ -100,7 +100,7 @@ you want DuckDB's structured `ErrorData` for the failure; for a yes/no answer,
 
 ```rust
 # // ErrorData is a DuckDB object: fill the dispatch table first.
-# std::mem::forget(quack_rs::testing::InMemoryDb::open().unwrap());
+# std::mem::forget(quack_rs_tools::testing::InMemoryDb::open().unwrap());
 use quack_rs::error_data::check_valid_utf8;
 
 # fn demo(bytes: &[u8]) {

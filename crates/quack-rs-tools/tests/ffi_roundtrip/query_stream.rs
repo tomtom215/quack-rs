@@ -128,7 +128,6 @@ fn an_appender_flush_while_a_stream_is_open_on_its_connection() {
         );
         while result.next_chunk().expect("the stream is intact").is_some() {}
         appender.close().expect("nothing left to write");
-        drop(appender);
         assert_eq!(
             fx.scalar("SELECT count(*) FROM qs_app", |r, i| unsafe {
                 r.read_i64(i)

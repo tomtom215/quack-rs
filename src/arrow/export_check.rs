@@ -24,8 +24,8 @@
 
 use libduckdb_sys::{
     duckdb_array_type_array_size, duckdb_interval, duckdb_list_entry, duckdb_logical_type,
-    duckdb_validity_row_is_valid, duckdb_vector, duckdb_vector_get_column_type,
-    duckdb_vector_get_data, duckdb_vector_get_validity, idx_t,
+    duckdb_vector, duckdb_vector_get_column_type, duckdb_vector_get_data,
+    duckdb_vector_get_validity,
 };
 
 use super::{to_arrow_schema, ArrowOptions, ArrowSchema, RawArrowArray};
@@ -84,7 +84,7 @@ impl Rules {
 
     /// Reads the rules from the formats `DuckDB` gives the affected types
     /// under `options`.
-    fn of(options: &ArrowOptions<'_>) -> Result<Self, ErrorData> {
+    pub(super) fn of(options: &ArrowOptions<'_>) -> Result<Self, ErrorData> {
         let interval = LogicalType::new(TypeId::Interval);
         let hugeint = LogicalType::new(TypeId::HugeInt);
         let uhugeint = LogicalType::new(TypeId::UHugeInt);
@@ -111,10 +111,14 @@ impl Rules {
 /// # Safety
 ///
 /// `validity` is null or the mask of a vector with more than `row` rows.
+#[inline]
 unsafe fn is_valid(validity: *mut u64, row: usize) -> bool {
-    // SAFETY: forwarded from this function's contract; a null mask means
-    // every row is valid.
-    validity.is_null() || unsafe { duckdb_validity_row_is_valid(validity, row as idx_t) }
+    if validity.is_null() {
+        return true;
+    }
+    // SAFETY: `validity` covers more than `row` bits per caller's contract.
+    let word = unsafe { *validity.add(row >> 6) };
+    (word & (1_u64 << (row & 63))) != 0
 }
 
 /// The child rows of the valid `rows` of a `LIST` or `MAP` with `entries`.
@@ -294,7 +298,7 @@ const unsafe fn uhugeint_at(data: *mut std::ffi::c_void, row: usize) -> u128 {
 /// whatever `DuckDB` reports while the check copies a column or reads the
 /// export's formats.
 pub(super) fn check_chunk(options: &ArrowOptions<'_>, chunk: &DataChunk) -> Result<(), ErrorData> {
-    let rules = Rules::of(options)?;
+    let rules = options.export_rules()?;
     if rules
         == (Rules {
             interval: false,
@@ -417,12 +421,34 @@ pub(super) unsafe fn check_layout(
     chunk: &DataChunk,
     array: &super::ArrowArray,
 ) -> Result<(), ErrorData> {
+    // DuckDB 1.5.5+ (including 2.0.x) fixed the BIGNUM/GEOMETRY binary-view
+    // mismatch (docs/upstream-duckdb-reports.md, item 34), so skip the extra
+    // ArrowSchema allocation on known-good engines (`P5`).
+    if crate::abi::cached_engine_version().is_some_and(|v| v >= (1, 5, 5)) {
+        return Ok(());
+    }
     let types: Vec<LogicalType> = (0..chunk.column_count())
         .map(|column| {
             // SAFETY: `column` is in range; the returned type is owned.
             unsafe { LogicalType::from_raw(duckdb_vector_get_column_type(chunk.vector(column))) }
         })
         .collect();
+    // Only chunks containing BIGNUM (`Varint`) or `Geometry` at any nesting
+    // depth are affected by item 34; skip schema construction for other chunks.
+    let needs_layout_check = types.iter().any(|ty| {
+        // SAFETY: `ty` is a live logical type owned by `types`.
+        unsafe {
+            crate::table::type_check::contains_type(ty.as_raw(), &|raw| {
+                matches!(
+                    TypeId::try_from_duckdb_type(raw),
+                    Some(TypeId::Varint | TypeId::Geometry)
+                )
+            })
+        }
+    });
+    if !needs_layout_check {
+        return Ok(());
+    }
     let names: Vec<String> = (0..types.len()).map(|i| format!("c{i}")).collect();
     let columns: Vec<(&str, &LogicalType)> =
         names.iter().map(String::as_str).zip(types.iter()).collect();

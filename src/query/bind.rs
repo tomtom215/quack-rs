@@ -14,7 +14,7 @@ use super::PreparedStatement;
 use crate::error::ExtensionError;
 use crate::types::TypeId;
 
-impl PreparedStatement {
+impl PreparedStatement<'_> {
     /// Binds a `BIGINT` at 1-based `index`.
     ///
     /// # Errors
@@ -431,7 +431,7 @@ impl PreparedStatement {
     /// use quack_rs::types::{LogicalType, TypeId};
     /// use quack_rs::value::Value;
     ///
-    /// # fn demo(stmt: &quack_rs::query::PreparedStatement)
+    /// # fn demo(stmt: &quack_rs::query::PreparedStatement<'_>)
     /// # -> Result<(), quack_rs::error::ExtensionError> {
     /// let ty = LogicalType::list(TypeId::BigInt);
     /// let list = Value::list_value(&ty, &[Value::bigint(1), Value::bigint(2)])?;

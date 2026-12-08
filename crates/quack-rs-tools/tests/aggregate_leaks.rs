@@ -38,9 +38,9 @@ use std::sync::atomic::{AtomicIsize, Ordering};
 use quack_rs::aggregate::{AggregateFunctionBuilder, AggregateState, FfiState};
 use quack_rs::data_chunk::DataChunk;
 use quack_rs::query::OwnedConnection;
-use quack_rs_tools::testing::InMemoryDb;
 use quack_rs::types::TypeId;
 use quack_rs::vector::VectorWriter;
+use quack_rs_tools::testing::InMemoryDb;
 
 struct Counting;
 

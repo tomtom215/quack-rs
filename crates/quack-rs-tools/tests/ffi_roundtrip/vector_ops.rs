@@ -102,7 +102,7 @@ fn vector_get_column_type_reports_the_full_type() {
 fn source_text(r: usize) -> Option<String> {
     match r % 5 {
         2 => None,
-        _ if r % 2 == 0 => Some(format!("s{r}")),
+        _ if r.is_multiple_of(2) => Some(format!("s{r}")),
         _ => Some(format!("a string that is not inline: {r}")),
     }
 }

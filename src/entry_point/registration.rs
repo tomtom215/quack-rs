@@ -63,14 +63,17 @@ pub enum Registration {
 pub struct EntryPointOptions {
     abi_policy: AbiPolicy,
     registration: Registration,
+    api_version: Option<&'static str>,
 }
 
 impl EntryPointOptions {
-    /// The defaults: [`AbiPolicy::Strict`] and [`Registration::Transactional`].
+    /// The defaults: [`AbiPolicy::Strict`], [`Registration::Transactional`],
+    /// and [`abi::default_api_version`][crate::abi::default_api_version].
     pub const fn new() -> Self {
         Self {
             abi_policy: AbiPolicy::Strict,
             registration: Registration::Transactional,
+            api_version: None,
         }
     }
 
@@ -86,6 +89,17 @@ impl EntryPointOptions {
         self
     }
 
+    /// Overrides the C API version requested from `DuckDB` (e.g.
+    /// [`DUCKDB_API_VERSION`][crate::DUCKDB_API_VERSION] or
+    /// [`DUCKDB_API_VERSION_1_5_6`][crate::DUCKDB_API_VERSION_1_5_6]).
+    ///
+    /// When unset, `entry_point!` and `entry_point_v2!` use
+    /// [`crate::abi::default_api_version()`].
+    pub const fn api_version(mut self, version: &'static str) -> Self {
+        self.api_version = Some(version);
+        self
+    }
+
     /// The configured [`AbiPolicy`].
     #[must_use]
     pub const fn get_abi_policy(&self) -> AbiPolicy {
@@ -96,6 +110,12 @@ impl EntryPointOptions {
     #[must_use]
     pub const fn get_registration(&self) -> Registration {
         self.registration
+    }
+
+    /// The configured C API version override, if any.
+    #[must_use]
+    pub const fn get_api_version(&self) -> Option<&'static str> {
+        self.api_version
     }
 }
 
@@ -145,15 +165,34 @@ where
         super::catch_registration_panic(register)
     };
     match result {
-        // SAFETY: as above.
-        Ok(()) => unsafe { crate::query::execute(con, "COMMIT") }
-            .map(drop)
-            .map_err(|e| {
-                ExtensionError::new(format!(
-                    "the extension's registrations could not be committed, so none of them took \
-                     effect: {e}"
-                ))
-            }),
+        Ok(()) => {
+            // Probe transaction liveness before COMMIT (`ACID-A1`): if a SQL
+            // statement failed inside the closure and the error was swallowed,
+            // DuckDB 2.0 marks the transaction aborted and `COMMIT` then
+            // returns `DuckDBSuccess` while silently rolling everything back!
+            // SAFETY: `con` is open per this function's contract.
+            if let Err(probe_err) = unsafe { crate::query::execute(con, "SELECT 1") } {
+                // SAFETY: `con` is open per this function's contract.
+                let _ = unsafe { crate::query::execute(con, "ROLLBACK") };
+                return Err(ExtensionError::new(format!(
+                    "the extension's registration transaction was aborted by an earlier error \
+                     and has been rolled back (catalog entries did not take effect; \
+                     database-level casts, config options, replacement scans, and log storages \
+                     registered outside transactions may still persist): {probe_err}"
+                )));
+            }
+            // SAFETY: as above.
+            unsafe { crate::query::execute(con, "COMMIT") }
+                .map(drop)
+                .map_err(|e| {
+                    ExtensionError::new(format!(
+                        "the extension's registration transaction could not be committed, so \
+                         catalog entries were rolled back (database-level casts, config options, \
+                         replacement scans, and log storages are not transactional and may still \
+                         persist): {e}"
+                    ))
+                })
+        }
         Err(error) => {
             // A failed rollback leaves the transaction open; disconnecting
             // the connection, which the caller does next, rolls it back.
@@ -164,80 +203,106 @@ where
     }
 }
 
-/// The registration transaction the entry point has open on this thread.
+/// `Send` wrapper preserving pointer provenance for a `duckdb_database` handle
+/// stored in the registration scope map (`ACID-A2`).
+#[cfg(feature = "duckdb-1-5")]
+#[derive(Clone, Copy)]
+struct SendDb(duckdb_database);
+
+// SAFETY: `duckdb_database` is a thread-safe `DatabaseInstance` handle; storing
+// it in the mutex-protected scope map preserves pointer provenance under Miri
+// without round-tripping through `usize`.
+#[cfg(feature = "duckdb-1-5")]
+unsafe impl Send for SendDb {}
+
+/// One active registration transaction tracked per connection pointer (`con as usize`).
 ///
-/// Only the copy-format check needs it (with `duckdb-1-5`): it probes with a
-/// statement that fails on purpose, and on `DuckDB` 2.0 any failed statement
-/// aborts the transaction it runs in, so inside this one it must run on a
-/// connection of its own — which needs the database — and must be told the
-/// formats registered in the still-uncommitted transaction, which that
-/// connection cannot see.
+/// Keyed in a process-wide [`std::sync::Mutex`] rather than a thread-local
+/// (`ACID-A2`) so that registering a copy function from a scoped worker thread
+/// still sees the active registration transaction, and dropping a [`Scope`]
+/// during thread-local teardown never panics.
 #[cfg(feature = "duckdb-1-5")]
 struct ScopeState {
-    con: duckdb_connection,
-    db: duckdb_database,
+    db: SendDb,
     copy_formats: Vec<String>,
 }
 
 #[cfg(feature = "duckdb-1-5")]
-std::thread_local! {
-    static SCOPE: core::cell::RefCell<Option<ScopeState>> =
-        const { core::cell::RefCell::new(None) };
+fn scopes() -> &'static std::sync::Mutex<std::collections::HashMap<usize, Vec<ScopeState>>> {
+    static SCOPES: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<usize, Vec<ScopeState>>>,
+    > = std::sync::OnceLock::new();
+    SCOPES.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
 }
 
-/// Marks a registration transaction as open on this thread until dropped,
-/// restoring whatever was marked before (a nested `LOAD` of another extension
-/// built with this same copy of quack-rs).
+/// Marks a registration transaction as open for `con` until dropped, supporting
+/// both concurrent connections across threads and nested `LOAD` scopes on the
+/// same connection.
 #[cfg(feature = "duckdb-1-5")]
 struct Scope {
-    previous: Option<ScopeState>,
+    con_key: usize,
 }
 
 #[cfg(feature = "duckdb-1-5")]
 impl Scope {
     fn enter(con: duckdb_connection, db: duckdb_database) -> Self {
+        let con_key = con as usize;
         let state = ScopeState {
-            con,
-            db,
+            db: SendDb(db),
             copy_formats: Vec::new(),
         };
-        let previous = SCOPE.with(|scope| scope.replace(Some(state)));
-        Self { previous }
+        scopes()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entry(con_key)
+            .or_default()
+            .push(state);
+        Self { con_key }
     }
 }
 
 #[cfg(feature = "duckdb-1-5")]
 impl Drop for Scope {
     fn drop(&mut self) {
-        let previous = self.previous.take();
-        SCOPE.with(|scope| {
-            scope.replace(previous);
-        });
+        let mut guard = scopes()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(stack) = guard.get_mut(&self.con_key) {
+            stack.pop();
+            if stack.is_empty() {
+                guard.remove(&self.con_key);
+            }
+        }
     }
 }
 
-/// When `con` is the connection of the registration transaction open on this
-/// thread: its database, and whether a copy format named `name` (compared
-/// case-insensitively) was registered in that transaction.
+/// When `con` has an active registration transaction: its database, and whether
+/// a copy format named `name` (compared case-insensitively) was registered in
+/// that transaction.
 #[cfg(feature = "duckdb-1-5")]
 pub fn copy_format_scope(con: duckdb_connection, name: &str) -> Option<(duckdb_database, bool)> {
-    SCOPE.with(|scope| {
-        scope.borrow().as_ref().filter(|s| s.con == con).map(|s| {
-            let taken = s.copy_formats.iter().any(|f| f.eq_ignore_ascii_case(name));
-            (s.db, taken)
-        })
+    let guard = scopes()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    guard.get(&(con as usize))?.last().map(|s| {
+        let taken = s.copy_formats.iter().any(|f| f.eq_ignore_ascii_case(name));
+        (s.db.0, taken)
     })
 }
 
-/// Records a copy format registered on `con`, if `con` is the connection of
-/// the registration transaction open on this thread.
+/// Records a copy format registered on `con`, if `con` has an active
+/// registration transaction.
 #[cfg(feature = "duckdb-1-5")]
 pub fn record_copy_format(con: duckdb_connection, name: &str) {
-    SCOPE.with(|scope| {
-        if let Some(s) = scope.borrow_mut().as_mut().filter(|s| s.con == con) {
-            s.copy_formats.push(name.to_owned());
-        }
-    });
+    let mut guard = scopes()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(s) = guard
+        .get_mut(&(con as usize))
+        .and_then(|stack| stack.last_mut())
+    {
+        s.copy_formats.push(name.to_owned());
+    }
 }
 
 #[cfg(test)]
@@ -264,8 +329,8 @@ mod tests {
         assert_eq!(options.get_registration(), Registration::Autocommit);
     }
 
-    /// The scope names only its own connection, and a nested scope restores
-    /// the outer one when it ends.
+    /// The scope tracks connections across threads and supports nested scopes
+    /// on the same connection.
     #[cfg(feature = "duckdb-1-5")]
     #[test]
     fn the_scope_tracks_one_connection_and_nests() {
@@ -286,18 +351,46 @@ mod tests {
                 Some((outer_db, false))
             );
             assert_eq!(copy_format_scope(inner_con, "myfmt"), None);
+            // Visible from a scoped worker thread too (`ACID-A2`).
+            let outer_addr = outer_con as usize;
+            let outer_db_addr = outer_db as usize;
+            std::thread::scope(|s| {
+                s.spawn(move || {
+                    assert_eq!(
+                        copy_format_scope(outer_addr as _, "myfmt"),
+                        Some((outer_db_addr as _, true))
+                    );
+                });
+            });
             {
                 let _inner = Scope::enter(inner_con, inner_db);
                 assert_eq!(
                     copy_format_scope(inner_con, "myfmt"),
                     Some((inner_db, false))
                 );
-                assert_eq!(copy_format_scope(outer_con, "myfmt"), None);
+                // Distinct connections stay independently visible concurrently.
+                assert_eq!(
+                    copy_format_scope(outer_con, "myfmt"),
+                    Some((outer_db, true))
+                );
+                // Nested scope on the same connection shadows and restores on drop.
+                {
+                    let _nested_same = Scope::enter(outer_con, inner_db);
+                    assert_eq!(
+                        copy_format_scope(outer_con, "myfmt"),
+                        Some((inner_db, false))
+                    );
+                }
+                assert_eq!(
+                    copy_format_scope(outer_con, "myfmt"),
+                    Some((outer_db, true))
+                );
             }
             assert_eq!(
                 copy_format_scope(outer_con, "myfmt"),
                 Some((outer_db, true))
             );
+            assert_eq!(copy_format_scope(inner_con, "myfmt"), None);
         }
         assert_eq!(copy_format_scope(outer_con, "myfmt"), None);
     }

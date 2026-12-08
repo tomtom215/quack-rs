@@ -52,9 +52,7 @@ fn main() {
             .flag_if_supported("/std:c++17");
         println!("cargo:rerun-if-changed=src/testing/bundled_api_init.cpp");
     }
-    build
-        .include(&duckdb_include)
-        .flag_if_supported("-w");
+    build.include(&duckdb_include).flag_if_supported("-w");
     // Only define `DUCKDB_STATIC_BUILD` when linking statically against a
     // source build; in dynamic prebuilt mode on Windows/MSVC, public symbols
     // are imported from `duckdb.dll`.

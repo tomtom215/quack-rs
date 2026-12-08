@@ -47,6 +47,7 @@ fn checked_names<'a>(
     api_func: &'static str,
     names: impl ExactSizeIterator<Item = &'a str>,
     max: Option<usize>,
+    allow_empty_duplicates: bool,
 ) -> Result<Vec<CString>, LogicalTypeError> {
     if let Some(max) = max {
         if names.len() > max {
@@ -62,7 +63,8 @@ fn checked_names<'a>(
     let mut seen = std::collections::HashSet::new();
     names
         .map(|name| {
-            if !name.is_empty() && !seen.insert(name.to_ascii_lowercase()) {
+            let check_dup = !allow_empty_duplicates || !name.is_empty();
+            if check_dup && !seen.insert(name.to_ascii_lowercase()) {
                 return Err(LogicalTypeError::with_detail(
                     api_func,
                     format!(
@@ -481,7 +483,13 @@ impl LogicalType {
     /// are allowed, as in an unnamed `STRUCT`.
     pub fn try_struct_type_from_logical(fields: &[(&str, Self)]) -> Result<Self, LogicalTypeError> {
         const API: &str = "duckdb_create_struct_type";
-        let names = checked_names("STRUCT field", API, fields.iter().map(|&(n, _)| n), None)?;
+        let names = checked_names(
+            "STRUCT field",
+            API,
+            fields.iter().map(|&(n, _)| n),
+            None,
+            true,
+        )?;
         // SAFETY: `duckdb_create_struct_type` is one of the two functions
         // `create_named` accepts.
         unsafe { create_named(duckdb_create_struct_type, API, fields, &names) }
@@ -657,6 +665,7 @@ impl LogicalType {
             API,
             members.iter().map(|&(n, _)| n),
             Some(MAX_UNION_MEMBERS),
+            false,
         )?;
         // SAFETY: `duckdb_create_union_type` is one of the two functions
         // `create_named` accepts.
@@ -788,7 +797,7 @@ mod tests {
     }
 
     fn names(list: &[&str], max: Option<usize>) -> Result<usize, String> {
-        checked_names("STRUCT field", "api", list.iter().copied(), max)
+        checked_names("STRUCT field", "api", list.iter().copied(), max, true)
             .map(|v| v.len())
             .map_err(|e| e.to_string())
     }
@@ -816,6 +825,22 @@ mod tests {
     fn empty_names_are_allowed_and_may_repeat() {
         // An unnamed STRUCT (e.g. `row(1, 2)`) has an empty name per field.
         assert_eq!(names(&["", ""], None), Ok(2));
+    }
+
+    #[test]
+    fn union_rejects_duplicate_empty_names() {
+        let err = checked_names(
+            "UNION member",
+            "duckdb_create_union_type",
+            ["", ""].into_iter(),
+            Some(MAX_UNION_MEMBERS),
+            false,
+        )
+        .expect_err("duplicate empty UNION member names must be rejected");
+        assert!(
+            err.to_string().contains("duplicate UNION member name"),
+            "{err}"
+        );
     }
 
     #[test]

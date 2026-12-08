@@ -167,8 +167,10 @@ pub mod mock_vector;
 pub mod in_memory_db;
 
 pub use harness::AggregateTestHarness;
-pub use mock_registrar::{CastRecord, MockRegistrar};
-pub use mock_vector::{MockDuckValue, MockVectorReader, MockVectorWriter};
+pub use mock_registrar::{
+    AggregateSignature, CastRecord, MockRegistrar, ScalarSignature, TableSignature,
+};
+pub use mock_vector::{MockDuckValue, MockReadError, MockVectorReader, MockVectorWriter};
 
 #[cfg(feature = "_duckdb-testing")]
 pub use in_memory_db::InMemoryDb;

@@ -3,7 +3,6 @@
 // My way of giving something small back to the open source community
 // and encouraging more Rust development!
 
-use quack_rs::error::ExtensionError;
 use crate::validate::platform::{
     is_opt_in_platform, platforms_in_group, DUCKDB_OPT_IN_PLATFORMS, DUCKDB_PLATFORM_GROUPS,
     DUCKDB_RETIRED_PLATFORMS,
@@ -12,6 +11,7 @@ use crate::validate::{
     validate_community_extension_name, validate_excluded_platforms_str, validate_extension_version,
     validate_platform, validate_spdx_license,
 };
+use quack_rs::error::ExtensionError;
 
 use super::model::DescriptionYml;
 use super::yaml::{read_sections, Entry, Section, Value};

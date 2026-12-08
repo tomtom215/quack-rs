@@ -75,7 +75,7 @@ fn struct_type() -> LogicalType {
 
 /// Whether the model says field `k` is NULL in a valid struct at row `i`.
 const fn field_is_null(i: usize, k: usize) -> bool {
-    i % 13 == 6 || (i + k) % 5 == 0
+    i % 13 == 6 || (i + k).is_multiple_of(5)
 }
 
 /// Whether the model says the struct itself is NULL at row `i`.

@@ -177,7 +177,10 @@ pub(crate) const fn capacity_for(bytes_per_element: Option<u64>) -> usize {
         MAX_CHILD_CAPACITY_USIZE
     } else {
         // The branch above proves it fits.
-        #[allow(clippy::cast_possible_truncation)]
+        #[allow(
+            clippy::cast_possible_truncation,
+            reason = "guarded above by elements <= MAX_CHILD_CAPACITY_USIZE as u64"
+        )]
         {
             elements as usize
         }
@@ -327,6 +330,12 @@ pub struct ListBuilder {
     /// for NULL elements, its NULL state). Dropped whenever a reserve grows the
     /// child, because that reallocates the child's buffers.
     child: Option<VectorWriter>,
+    /// Cached key and value writers for `MAP` rows (`P7`), avoiding 5 FFI calls
+    /// per row. Dropped whenever a reserve grows the child.
+    map_children: Option<(VectorWriter, VectorWriter)>,
+    /// Set once [`finish`][Self::finish] commits the child vector size so
+    /// [`Drop`] does not commit it a second time.
+    finished: bool,
 }
 
 /// What to reserve for `capacity` elements under `limit` (with
@@ -370,6 +379,8 @@ impl ListBuilder {
             ceiling: MAX_CHILD_CAPACITY_USIZE,
             overflowed: false,
             child: None,
+            map_children: None,
+            finished: false,
         }
     }
 
@@ -453,8 +464,9 @@ impl ListBuilder {
             // `target` is within DuckDB's limit.
             unsafe { ListVector::reserve(self.vector, target) };
             self.reserved = target;
-            // The child's buffers may have moved; a cached writer would dangle.
+            // The child's buffers may have moved; any cached writers would dangle.
             self.child = None;
+            self.map_children = None;
         }
         true
     }
@@ -556,16 +568,18 @@ impl ListBuilder {
             return;
         }
         if len > 0 {
-            // SAFETY: the child STRUCT was just reserved, so both writers are
-            // fresh. MAP children are always key at field 0, value at field 1.
-            let (mut keys, mut values) = unsafe {
-                let struct_child = MapVector::struct_child(self.vector);
+            let vector = self.vector;
+            // SAFETY: `ensure_capacity` returned true and cleared `map_children`
+            // if the child vector grew, so cached key/value writers have current
+            // buffer pointers. MAP children are always key at field 0, value at 1.
+            let (keys, values) = self.map_children.get_or_insert_with(|| unsafe {
+                let struct_child = MapVector::struct_child(vector);
                 (
                     VectorWriter::from_vector(StructVector::get_child(struct_child, 0)),
                     VectorWriter::from_vector(StructVector::get_child(struct_child, 1)),
                 )
-            };
-            write(&mut keys, &mut values, base);
+            });
+            write(keys, values, base);
         }
         // SAFETY: `row_idx` is in bounds per the caller's contract.
         unsafe { self.set_entry(row_idx, base, len) };
@@ -627,6 +641,7 @@ impl ListBuilder {
         // SAFETY: `self.vector` is valid per the constructor's contract, and
         // `self.written` counts exactly the elements the caller wrote.
         unsafe { ListVector::set_size(self.vector, self.written) };
+        self.finished = true;
     }
 
     /// [`finish`][Self::finish], then an error if any row was refused for the
@@ -660,6 +675,21 @@ impl ListBuilder {
             )));
         }
         Ok(())
+    }
+}
+
+impl Drop for ListBuilder {
+    fn drop(&mut self) {
+        // If rows were pushed but `finish` was not called (e.g., an early `?`
+        // return), commit `self.written` so DuckDB does not see list entries
+        // referencing child elements past the recorded child size (`FFI-10`).
+        if self.started && !self.finished && !self.vector.is_null() {
+            // SAFETY: `self.vector` is valid per `ListBuilder::new`'s contract,
+            // and `self.written` reflects the elements committed by `push_row` /
+            // `push_map_row`.
+            unsafe { ListVector::set_size(self.vector, self.written) };
+            self.finished = true;
+        }
     }
 }
 

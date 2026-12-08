@@ -53,6 +53,9 @@ pub const DUCKDB_API_VERSION: &str = "v1.2.0";
 
 pub mod abi {
     pub enum AbiPolicy { Strict, Trust }
+    pub fn default_api_version() -> &'static str {
+        "v1.2.0"
+    }
 }
 
 pub mod entry_point {
@@ -177,7 +180,7 @@ fn the_entry_point_macros_refuse_to_compile_under_panic_abort() {
 // Edition 2024 also makes `export_name` and `link_section` unsafe attributes
 // and requires `unsafe extern` blocks. `cargo fix --edition` rewrites those
 // outside macro bodies, but writing them that way now (valid from Rust 1.82;
-// the MSRV is 1.86) keeps any future macro that copies them safe too.
+// the MSRV is 1.88) keeps any future macro that copies them safe too.
 
 /// Every `.rs` file under `dir`, recursively.
 fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {

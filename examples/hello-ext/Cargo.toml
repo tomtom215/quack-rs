@@ -1,3 +1,5 @@
+[workspace]
+
 [package]
 name = "hello-ext"
 version = "0.1.0"
@@ -16,6 +18,9 @@ crate-type = ["cdylib"]
 [dependencies]
 quack_rs = { path = "../..", package = "quack-rs" }
 libduckdb-sys = { version = ">=1.4.4, <1.20100", default-features = false, features = ["loadable-extension"] }
+
+[dev-dependencies]
+quack-rs-tools = { path = "../../crates/quack-rs-tools" }
 
 [profile.release]
 # `unwind`, not `abort`. quack-rs catches panics at every FFI boundary with

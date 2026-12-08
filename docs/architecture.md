@@ -61,9 +61,14 @@ quack_rs
 ├── expression       Expression — bound expression inspection / constant folding (requires `duckdb-1-5`)
 ├── file_system      FileSystem, FileHandle, FileOpenOptions, FileFlag — DuckDB virtual file system (requires `duckdb-1-5`)
 ├── instance_cache   InstanceCache — shared database instance cache (requires `duckdb-1-5`)
+├── log_storage      LogStorageBuilder, LogEntry — custom log storage registration (requires `duckdb-1-5`)
 ├── selection_vector SelectionVector — zero-copy row-index selection vectors (requires `duckdb-1-5`)
 ├── replacement_scan ReplacementScanBuilder — SELECT * FROM 'file.xyz' patterns
-├── query            QueryResult, PreparedStatement, OwnedConnection — running SQL from inside an extension
+├── database         OwnedDatabase — RAII wrapper for duckdb_database (`duckdb_open` / `duckdb_open_ext` / `duckdb_close`)
+├── profiling        ProfilingInfo — query profiling tree and metrics inspection
+├── task_state       TaskState — cooperative DuckDB task scheduler execution
+├── query            QueryResult, PreparedStatement, PendingResult, OwnedConnection — running SQL from inside an extension
+├── v2               Opt-in DuckDB 2.0 C API v2 entry point, error/string/handle wrappers, and static descriptor v2 (requires `capi-v2-unstable`)
 ├── data_chunk       DataChunk — ergonomic wrapper for duckdb_data_chunk
 ├── value            Value — RAII wrapper for duckdb_value with typed extraction
 ├── vector
@@ -132,10 +137,15 @@ quack_rs
 | `expression` | `Expression` — inspect/constant-fold scalar-function argument expressions at bind time (requires `duckdb-1-5`) | Yes |
 | `file_system` | `FileSystem`, `FileHandle`, `FileOpenOptions`, `FileFlag` — read/write via DuckDB's virtual file system (requires `duckdb-1-5`) | Yes |
 | `instance_cache` | `InstanceCache` — share one database instance across opens of the same path (requires `duckdb-1-5`) | Yes |
+| `log_storage` | `LogStorageBuilder`, `LogEntry` — custom log storage registration with duplicate-name double-free guard (requires `duckdb-1-5`) | Yes |
 | `selection_vector` | `SelectionVector` — allocate/fill zero-copy row-index vectors (requires `duckdb-1-5`) | Yes |
 | `table_description` | `TableDescription` — query a table's column names and defaults at runtime; `column_count` and `column_type` need `duckdb-1-5` | Yes |
 | `replacement_scan` | `ReplacementScanBuilder` — `SELECT * FROM 'file.xyz'` registration | Yes |
-| `query` | `QueryResult`, `PreparedStatement`, `OwnedConnection` — RAII handles for running SQL from inside an extension | Yes |
+| `database` | `OwnedDatabase` — RAII wrapper for `duckdb_database` (`duckdb_open` / `duckdb_open_ext` / `duckdb_close`) | Yes |
+| `profiling` | `ProfilingInfo` — query profiling tree and metrics inspection | Yes |
+| `task_state` | `TaskState` — cooperative DuckDB task scheduler execution | Yes |
+| `query` | `QueryResult`, `PreparedStatement`, `PendingResult`, `OwnedConnection` — RAII handles for running SQL from inside an extension | Yes |
+| `v2` | Opt-in DuckDB 2.0 C API v2 entry point, error/string/handle wrappers, and static extension descriptor v2 (requires `capi-v2-unstable`) | Yes |
 | `data_chunk` | `DataChunk` — safe access to a `duckdb_data_chunk`'s vectors and metadata | Yes |
 | `value` | `Value` — RAII wrapper for `duckdb_value` with typed extraction (`display_string`, `time_ns`, `as_time_ns` need `duckdb-1-5`) | Yes |
 | `vector::reader` | Typed reads with correct alignment and boolean semantics | Yes |
@@ -462,9 +472,8 @@ values, renamed symbols, or a shifted unstable region.
 functions) is unchanged across all of them. The unstable region differs between
 releases and is checked at load by the ABI guard (`abi.rs`). `libduckdb-sys` numbers
 DuckDB 2.0.0 `1.20000.0` (the crate version is `1.(10000·major + 100·minor + patch).N`),
-which the range admits. That release was published on 2026-10-22 and declares
-`rust-version` 1.88, so a Rust 1.86 build stays on `1.10506.x` under MSRV-aware
-resolution.
+which the range admits. Those bindings declare `rust-version` 1.88, matching quack-rs's 1.88.0 MSRV
+(`resolver = "3"`).
 
 The upper bound was `<2` until 0.19, which did not exclude the DuckDB 2.0 bindings and
 admitted every later one. It is now `<1.20100`, the DuckDB 2.1 bindings, because the
@@ -547,5 +556,5 @@ The original reason no longer holds: `duckdb-loadable-macros` 1.20000.1 uses
 2026-10-29 against the published crate). The decision stands for other reasons.
 The macro's host crate wraps only scalar and table functions; quack-rs wraps
 more function kinds; it guards callbacks against panics and checks the C API
-layout at load; and it stays on the stable C API v1. The macros crate also has
-a `neo` feature that emits the C API v2 entry point, which quack-rs does not.
+layout at load; and it defaults to the stable C API v1 (with an opt-in C API v2 scaffold,
+`v2_entry_point!`, behind `capi-v2-unstable`).

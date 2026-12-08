@@ -17,11 +17,14 @@
 //! per row into. [`TypedScalarFunctionBuilder`] therefore exposes only
 //! operations that cannot desynchronise the two.
 //!
-//! As a second line of defence, the trampoline checks every chunk's column
+//! As a second line of defence, the trampoline checks the first chunk's column
 //! count and physical types against the closure's signature before touching a
-//! single row, and reports a mismatch as a SQL error.
+//! single row (cached per binding via an atomic flag so subsequent chunks incur
+//! zero type-inspection or allocation overhead), and reports a mismatch as a
+//! SQL error.
 
 use std::panic::AssertUnwindSafe;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use libduckdb_sys::{
     duckdb_connection, duckdb_data_chunk, duckdb_function_info, duckdb_get_type_id, duckdb_vector,
@@ -44,6 +47,9 @@ pub(super) type ChunkExec =
 struct TypedScalar {
     params: Vec<TypeId>,
     ret: TypeId,
+    /// Set once the first chunk's column count and physical types have been
+    /// verified against `params` and `ret` (`P1`).
+    verified: AtomicBool,
     exec: ChunkExec,
 }
 
@@ -91,10 +97,10 @@ impl TypedScalar {
             // SAFETY: `i` is below the column count checked above.
             let vector = unsafe { chunk.vector(i) };
             // SAFETY: `vector` is a valid column of this chunk.
-            unsafe { check_vector(vector, *expected, &format!("argument {i}"))? };
+            unsafe { check_vector(vector, *expected, Some(i))? };
         }
         // SAFETY: `output` is valid per this function's contract.
-        unsafe { check_vector(output, self.ret, "result") }
+        unsafe { check_vector(output, self.ret, None) }
     }
 }
 
@@ -106,7 +112,7 @@ impl TypedScalar {
 unsafe fn check_vector(
     vector: duckdb_vector,
     expected: TypeId,
-    what: &str,
+    arg_idx: Option<usize>,
 ) -> Result<(), ExtensionError> {
     // SAFETY: `vector` is valid per this function's contract.
     let ty = unsafe { vector_get_column_type(vector) };
@@ -115,6 +121,7 @@ unsafe fn check_vector(
     if actual == expected.to_duckdb_type() {
         return Ok(());
     }
+    let what = arg_idx.map_or_else(|| String::from("result"), |i| format!("argument {i}"));
     Err(ExtensionError::new(format!(
         "quack-rs: typed scalar function {what} is {actual_name} but the closure handles \
          {expected_name}; its signature must not be changed after construction",
@@ -151,8 +158,11 @@ unsafe extern "C" fn typed_trampoline(
         let typed = unsafe { &*raw.cast::<TypedScalar>() };
         // SAFETY: `input` and `output` are valid for this call.
         let chunk = unsafe { DataChunk::from_raw(input) };
-        // SAFETY: `output` is this invocation's result vector.
-        unsafe { typed.check_signature(&chunk, output)? };
+        if !typed.verified.load(Ordering::Acquire) {
+            // SAFETY: `output` is this invocation's result vector.
+            unsafe { typed.check_signature(&chunk, output)? };
+            typed.verified.store(true, Ordering::Release);
+        }
         // SAFETY: as above.
         let mut writer = unsafe { VectorWriter::from_vector(output) };
         (typed.exec)(&chunk, &mut writer)
@@ -231,6 +241,7 @@ impl TypedScalarFunctionBuilder {
         let typed = TypedScalar {
             params: params.to_vec(),
             ret,
+            verified: AtomicBool::new(false),
             exec,
         };
         let raw = Box::into_raw(Box::new(typed)).cast::<std::os::raw::c_void>();

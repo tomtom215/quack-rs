@@ -123,17 +123,10 @@ fn csv_field(field: &str) -> String {
 
 /// `deny.toml` for `cargo deny check`.
 ///
-/// The three ignored advisories are for `zip` before 9.0.0, which reaches a
-/// new project through `libduckdb-sys` up to 1.10506.0 — the version Cargo
-/// picks for `rust-version = 1.86` — as a build dependency of its build
-/// script. That script uses it only to unpack a `libduckdb` archive it
-/// downloads when `DUCKDB_DOWNLOAD_LIB` is set; nothing of it is linked into
-/// the extension.
-///
-/// The allowed licenses are those `cargo deny list` reports for a generated
-/// project locked against quack-rs 0.19.0 with `libduckdb-sys` 1.10506.0 and
-/// with 1.20000.1 (the same set), plus each license of the project's own
-/// expression.
+/// With MSRV 1.88.0 and `quack-rs` 0.21.0 (`libduckdb-sys >= 1.20001.0`), the
+/// old `zip < 9` advisories no longer apply and `[advisories].ignore` starts
+/// empty. The allowed licenses cover the dependency graph of a generated
+/// extension project plus every license in the project's own SPDX expression.
 pub(super) fn generate_deny_toml(config: &ScaffoldConfig) -> String {
     let mut allow: Vec<String> = DEPENDENCY_LICENSES
         .iter()
@@ -195,17 +188,7 @@ const DENY_TOML: &str = r#"# cargo-deny configuration (https://embarkstudios.git
 # graph for security advisories, licenses and sources.
 
 [advisories]
-ignore = [
-    # zip before 9.0.0. It reaches this project only as a build dependency of
-    # libduckdb-sys up to 1.10506.0, the bindings Cargo picks for
-    # rust-version 1.86; libduckdb-sys's build script uses it only to unpack a
-    # libduckdb archive it downloads when DUCKDB_DOWNLOAD_LIB is set, which
-    # building this extension does not do. No zip code is linked into the
-    # extension. Delete these entries once Cargo.lock has zip 9 or none.
-    { id = "RUSTSEC-2026-0367", reason = "zip < 9 in libduckdb-sys's build script only: extraction runs only with DUCKDB_DOWNLOAD_LIB set; not linked into the extension" },
-    { id = "RUSTSEC-2026-0368", reason = "zip < 9 in libduckdb-sys's build script only: extraction runs only with DUCKDB_DOWNLOAD_LIB set; not linked into the extension" },
-    { id = "RUSTSEC-2026-0369", reason = "zip < 9 in libduckdb-sys's build script only: extraction runs only with DUCKDB_DOWNLOAD_LIB set; not linked into the extension" },
-]
+ignore = []
 
 [licenses]
 # The licenses of quack-rs's and libduckdb-sys's dependencies (build

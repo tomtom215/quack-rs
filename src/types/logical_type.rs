@@ -568,6 +568,35 @@ impl LogicalType {
         unsafe { Self::from_raw(duckdb_array_type_child_type(self.inner)) }
     }
 
+    /// Returns the Coordinate Reference System (CRS) identifier of a `GEOMETRY`
+    /// type (e.g., `"OGC:CRS84"`), or `None` if the type is not `GEOMETRY` or
+    /// carries no CRS (`DuckDB` 1.5.2+, feature `duckdb-1-5-3`).
+    ///
+    /// # Safety
+    ///
+    /// The `DuckDB` C API dispatch table must be initialised.
+    #[cfg(feature = "duckdb-1-5-3")]
+    #[must_use]
+    pub unsafe fn geometry_crs(&self) -> Option<String> {
+        // SAFETY: `self.inner` is a live logical type owned by `self`.
+        if unsafe { self.try_get_type_id() } != Some(TypeId::Geometry) {
+            return None;
+        }
+        // SAFETY: `self.inner` is a live `GEOMETRY` logical type; DuckDB
+        // returns either null or a `duckdb_malloc`'d NUL-terminated CRS string.
+        let ptr = unsafe { libduckdb_sys::duckdb_geometry_type_get_crs(self.inner) };
+        if ptr.is_null() {
+            return None;
+        }
+        // SAFETY: `ptr` is a valid NUL-terminated string allocated by DuckDB.
+        let crs = unsafe { std::ffi::CStr::from_ptr(ptr) }
+            .to_string_lossy()
+            .into_owned();
+        // SAFETY: `duckdb.h` requires freeing the CRS string with `duckdb_free`.
+        unsafe { libduckdb_sys::duckdb_free(ptr.cast()) };
+        Some(crs)
+    }
+
     /// Registers this type in the catalog of `con`, making it usable in SQL.
     ///
     /// This is how an extension ships a named type — `CREATE TYPE` from the C

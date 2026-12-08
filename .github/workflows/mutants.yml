@@ -46,6 +46,8 @@ jobs:
         with:
           toolchain: 1.99.1
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Install cargo-mutants
         env:
@@ -67,6 +69,7 @@ jobs:
           # job passed green no matter how many mutants survived.
           set +e
           cargo mutants \
+            --package quack-rs \
             --output . \
             --timeout 120 \
             --jobs 4 2>&1 | tee /tmp/mutants-run.log
@@ -186,6 +189,8 @@ jobs:
         with:
           toolchain: 1.99.1
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Install cargo-mutants
         env:
@@ -260,7 +265,8 @@ jobs:
           # report below accepts for an incremental run.
           set +e
           cargo mutants "${ARGS[@]}" \
-            --features duckdb-1-5-4 \
+            --package quack-rs \
+            --features duckdb-2-0 \
             --cargo-arg=--lib \
             --exclude-re 'ErrorData' \
             --output . \

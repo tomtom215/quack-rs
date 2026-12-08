@@ -15,10 +15,11 @@ This directory contains all GitHub Actions workflows for the quack-rs project.
 | **Coverage** | `coverage.yml` | Push to `main`, PRs to `main` | Generate LCOV coverage report and upload to Codecov |
 | **Mutation Testing** | `mutants.yml` | Manual dispatch, PRs to `main` | Verify tests detect code changes via cargo-mutants |
 | **Benchmarks** | `benchmarks.yml` | Push to `main` (changes under `benches/` or `src/`, or to `Cargo.toml` / `Cargo.lock`), manual | Run criterion benchmarks and archive reports |
+| **ASan (source DuckDB)** | `asan-source.yml` | Weekly schedule (Sunday 05:17 UTC), manual | Run `ffi_roundtrip` under ASan + LSan against a source-built DuckDB without jemalloc (`QRS-020`) |
 
 ## Quality gates (enforced by CI)
 
-Every job in `ci.yml` must be green before merging a PR, except the four marked
+Every job in `ci.yml` must be green before merging a PR, except the three marked
 informational. This table is generated from `ci.yml`; the hand-written list it
 replaced had drifted to fewer than half the jobs.
 
@@ -29,15 +30,15 @@ replaced had drifted to fewer than half the jobs.
 | `test-bundled-prebuilt` | Test bundled-test-prebuilt (prebuilt libduckdb) | blocking |
 | `test-older-engines` | Test against DuckDB ${{ matrix.engine }} (${{ matrix.features }}) | blocking |
 | `test-duckdb-2-0` | Test against DuckDB ${{ matrix.duckdb }} (v2.0.0 on 1.20000.1, v2.0.1 on 1.20001.0) | blocking |
-| `test-bundled-duckdb-2-0` | Test bundled-test on the DuckDB 2.0 bindings (informational) | informational |
-| `test-duckdb-1-5` | Test duckdb-1-5 / duckdb-1-5-3 / duckdb-1-5-4 features | blocking |
+| `test-bundled-duckdb-2-0` | Test bundled-test on DuckDB 2.0.1 (1.20001.0) | blocking |
+| `test-duckdb-1-5` | Test feature matrix (duckdb-1-5 .. capi-v2-unstable) | blocking |
 | `wasm` | WASM (wasm32-unknown-emscripten) | blocking |
 | `clippy` | Clippy | blocking |
 | `clippy-beta` | Clippy (beta, informational) | informational |
 | `latest-stable` | Latest stable Rust (informational) | informational |
 | `fmt` | Format | blocking |
 | `doc` | Documentation | blocking |
-| `msrv` | MSRV (1.86.0) | blocking |
+| `msrv` | MSRV (1.88.0) | blocking |
 | `dependency-floor` | Dependency floor (duckdb / libduckdb-sys 1.4.4) | blocking |
 | `bench-compile` | Benchmark (compile check) | blocking |
 | `example-check` | Example (hello-ext · ${{ matrix.os }}) | blocking |

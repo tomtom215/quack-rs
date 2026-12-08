@@ -202,7 +202,6 @@ fn round_trip(con: &OwnedConnection, expr: &str) -> (TypeId, String) {
         unsafe { quack_rs::appender::Appender::new(con.as_raw(), None, c"rt") }.expect("appender");
     appender.append_chunk(&back).expect("append");
     appender.close().expect("close");
-    drop(appender);
     let mut text = con.query("SELECT v::VARCHAR FROM rt").expect("select");
     let chunk = text.next_chunk().expect("fetch").expect("one row");
     // SAFETY: one VARCHAR column, one row.
@@ -300,7 +299,7 @@ fn an_imported_chunk_reports_the_arrays_length_as_its_capacity() {
 const fn enum_expected(row: usize) -> Option<&'static str> {
     if row % 7 == 3 {
         None
-    } else if row % 2 == 0 {
+    } else if row.is_multiple_of(2) {
         Some("bb-longer-than-twelve-bytes")
     } else {
         Some("aa")
@@ -577,7 +576,7 @@ fn append_default_to_chunk_does_not_write_into_an_arrow_producers_buffer() {
     let con = unsafe { OwnedConnection::open(fx.db()) }.expect("connect");
     let mut child = int_child(4, 4);
     let producer = child.data.as_ptr();
-    let (mut chunk, appender) = import_one_int_column(&fx, &con, &raw mut *child.raw);
+    let (mut chunk, mut appender) = import_one_int_column(&fx, &con, &raw mut *child.raw);
 
     assert!(chunk.is_externally_backed());
     // SAFETY: column 0 exists.
@@ -589,7 +588,7 @@ fn append_default_to_chunk_does_not_write_into_an_arrow_producers_buffer() {
     );
 
     let err = appender
-        .append_default_to_chunk(&chunk, 0, 0)
+        .append_default_to_chunk(&mut chunk, 0, 0)
         .expect_err("an Arrow-backed chunk must be refused");
     assert!(err.to_string().contains("imported from Arrow"), "{err}");
     // SAFETY: the producer's buffer is alive (the chunk and `child` hold it).
@@ -601,7 +600,7 @@ fn append_default_to_chunk_does_not_write_into_an_arrow_producers_buffer() {
     let data = unsafe { libduckdb_sys::duckdb_vector_get_data(chunk.vector(0)) };
     assert_ne!(data.cast_const().cast::<i32>(), producer);
     appender
-        .append_default_to_chunk(&chunk, 0, 0)
+        .append_default_to_chunk(&mut chunk, 0, 0)
         .expect("a reset chunk owns its buffers");
     // SAFETY: row 0 of an INTEGER column, just written.
     assert_eq!(unsafe { chunk.reader(0).read_i32(0) }, 42);
@@ -667,9 +666,9 @@ fn append_default_to_chunk_refuses_an_arrow_chunk_over_read_only_memory() {
         release: Some(release_nothing),
         private_data: ptr::null_mut(),
     });
-    let (chunk, appender) = import_one_int_column(&fx, &con, &raw mut *child);
+    let (mut chunk, mut appender) = import_one_int_column(&fx, &con, &raw mut *child);
     let err = appender
-        .append_default_to_chunk(&chunk, 0, 0)
+        .append_default_to_chunk(&mut chunk, 0, 0)
         .expect_err("an Arrow-backed chunk must be refused");
     assert!(err.to_string().contains("imported from Arrow"), "{err}");
     drop(chunk);

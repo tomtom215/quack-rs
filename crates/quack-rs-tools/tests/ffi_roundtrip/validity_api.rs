@@ -27,7 +27,7 @@ fn word_and_vector_edges() -> Vec<usize> {
 /// Whether the model leaves row `x` NULL: `x % 3 == 0` marks it invalid, and
 /// `x % 6 == 0` marks it valid again.
 const fn is_null_after_undo(x: usize) -> bool {
-    x % 3 == 0 && x % 6 != 0
+    x.is_multiple_of(3) && !x.is_multiple_of(6)
 }
 
 // Writes `x * 10` to every row, then NULLs rows through the bitmap: invalid

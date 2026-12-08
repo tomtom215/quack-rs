@@ -140,11 +140,15 @@ impl ArrowSchema {
         unsafe { CStr::from_ptr(self.0.name) }.to_str().ok()
     }
 
-    /// The Arrow flag bits (`ARROW_FLAG_NULLABLE` and friends).
+    /// The Arrow flag bits (`ARROW_FLAG_NULLABLE` and friends). `0` once released.
     #[inline]
     #[must_use]
     pub const fn flags(&self) -> i64 {
-        self.0.flags
+        if self.is_released() {
+            0
+        } else {
+            self.0.flags
+        }
     }
 
     /// Number of child schemas — the column count, at the root of a converted

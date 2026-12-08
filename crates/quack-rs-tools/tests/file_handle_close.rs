@@ -113,7 +113,7 @@ fn a_handle_whose_close_fails_is_leaked_not_destroyed() {
     std::fs::create_dir_all(&dir).expect("scratch dir");
     let open = |name: &str| {
         let path = CString::new(dir.join(name).to_str().expect("utf-8 path")).expect("no NUL");
-        fs.open(&path, &FileOpenOptions::write_create())
+        fs.open(&path, &FileOpenOptions::write_no_truncate())
             .expect("open")
     };
     // Opened with the real functions, before the stubs go in.

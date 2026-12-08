@@ -8,7 +8,7 @@
 //! run next.
 //!
 //! ```text
-//! cargo install quack-rs --bin quack_scaffold
+//! cargo install quack-rs-tools --bin quack_scaffold
 //! quack_scaffold my_ext --description "My functions" --maintainer "Jane Doe" \
 //!     --github-repo janedoe/duckdb-my-ext
 //! ```
@@ -84,7 +84,7 @@ Next steps:
   cargo test
 
 `make release` appends the DuckDB metadata footer itself. To stamp a build without make
-(append_metadata: `cargo install quack-rs --bin append_metadata`; --platform defaults to
+(append_metadata: `cargo install quack-rs-tools --bin append_metadata`; --platform defaults to
 this machine's):
   cargo build --release
   mkdir -p build/release

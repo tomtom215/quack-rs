@@ -432,14 +432,14 @@ fn db_config_set_accepts_an_unknown_name_and_opening_rejects_it() {
 
     let _fx = Fixture::open();
     // Pinned: DuckDB stores unknown names in `unrecognized_options`.
-    let config = DbConfig::new()
+    let mut config = DbConfig::new()
         .expect("config")
         .set("vq_definitely_not_an_option", "1")
         .expect("duckdb_set_config accepts an unknown name");
     // The open is what fails.
     let cache = InstanceCache::new();
     let err = cache
-        .get_or_create(c":memory:vq_unknown_option", Some(&config))
+        .get_or_create(c":memory:vq_unknown_option", Some(&mut config))
         .expect_err("opening with an unknown option must fail");
     assert!(
         err.as_str().contains("vq_definitely_not_an_option"),

@@ -14,19 +14,22 @@ platforms, with no signal in quack-rs's own CI. This script makes that signal
 exist.
 
 Exit codes:
-    0  every pinned toolchain can build quack-rs
-    1  a pinned toolchain is older than quack-rs's MSRV, or the workflow answered
-       HTTP 4xx or holds no toolchain pin (it moved or changed shape, and this
-       script needs updating)
-    2  the workflow could not be fetched (network failure, HTTP 5xx or 429)
+    0  every gated pinned toolchain can build quack-rs
+    1  a gated pinned toolchain is older than quack-rs's MSRV, or any checked
+       workflow answered HTTP 4xx or holds no toolchain pin (it moved or changed
+       shape, and this script needs updating)
+    2  a workflow could not be fetched (network failure, HTTP 5xx or 429)
 
-By default it checks `main`, the branch the community build uses for the
-newest DuckDB release (DISTRIBUTION_REF, kept equal to
-`scaffold::DISTRIBUTION_DUCKDB_VERSION`), and the branches that build the
-DuckDB 1.x releases still in support (SUPPORTED_1X_REFS). The last are the ones
-that constrain the MSRV: `main` and `v2.0-cyanoptera` pin Rust 1.97.1, and
-`v1.5-variegata` and `v1.4-andium` still pin 1.86.0 for their WebAssembly
-build, so a default run that checked only the first two could not fail.
+By default it checks `main` and the branch the community build uses for the
+newest DuckDB release (`DISTRIBUTION_REF`, kept aligned with
+`scaffold::DISTRIBUTION_DUCKDB_VERSION`) as hard MSRV gates (`1.97.1`), plus
+still-supported legacy DuckDB 1.x branches (`LEGACY_1X_REFS`, currently
+`v1.5-variegata`; DuckDB 1.4 reached EOL in November 2026) as informational
+compatibility notes: `v1.5-variegata`'s legacy 1.x WebAssembly job still pins
+Rust `1.86.0`, which is below quack-rs's `1.88.0` MSRV (required for
+`libduckdb-sys` 1.20001.0 / DuckDB 2.0 support) and is reported clearly without
+failing the gate. Passing explicit `--ref` flags checks every requested ref as
+a hard gate.
 
 Usage:
     python3 scripts/check-msrv-vs-duckdb-ci.py
@@ -71,14 +74,21 @@ WORKFLOW_URL = (
     "{ref}/.github/workflows/_extension_distribution.yml"
 )
 
-# The branch the community build uses for the newest DuckDB release (v2.0.0:
-# duckdb/community-extensions build.yml; extension-ci-tools has no v2.0.0 branch).
+# The branch the community build uses for the newest DuckDB release (v2.0.1:
+# duckdb/community-extensions build.yml; extension-ci-tools tracks v2.0.x on
+# v2.0-cyanoptera).
 DISTRIBUTION_REF = "v2.0-cyanoptera"
 
-# The extension-ci-tools branches for the DuckDB 1.x lines still supported
-# (1.5 until March 2027, 1.4 until November 2026). Drop one when DuckDB ends
-# support for its line.
-SUPPORTED_1X_REFS = ["v1.5-variegata", "v1.4-andium"]
+# Hard MSRV gate refs: quack-rs's MSRV must not exceed any toolchain pinned on
+# these branches.
+GATE_REFS = ["main", DISTRIBUTION_REF]
+
+# Still-supported legacy DuckDB 1.x extension-ci-tools branches (1.5 until
+# March 2027; 1.4 reached EOL in November 2026 and was dropped). Checked for
+# workflow shape/fetch errors, with older legacy pins (such as 1.5's 1.86.0
+# WASM job) reported as informational compatibility notes rather than hard
+# gate failures.
+LEGACY_1X_REFS = ["v1.5-variegata"]
 
 # Three forms occur upstream, and the pattern must accept all of them: an
 # exact ref (`dtolnay/rust-toolchain@1.86.0`, how the WebAssembly job pins the
@@ -161,12 +171,18 @@ def main() -> int:
         "--ref",
         action="append",
         help=(
-            "extension-ci-tools ref to check; repeatable "
-            f"(default: main, {DISTRIBUTION_REF} and {', '.join(SUPPORTED_1X_REFS)})"
+            "extension-ci-tools ref to check as a hard gate; repeatable "
+            f"(default gates: {', '.join(GATE_REFS)}; "
+            f"informational legacy 1.x: {', '.join(LEGACY_1X_REFS)})"
         ),
     )
     args = parser.parse_args()
-    refs = args.ref or ["main", DISTRIBUTION_REF, *SUPPORTED_1X_REFS]
+    if args.ref:
+        gate_refs = list(args.ref)
+        legacy_refs: list[str] = []
+    else:
+        gate_refs = list(GATE_REFS)
+        legacy_refs = list(LEGACY_1X_REFS)
 
     for line, want in SELF_TEST.items():
         got = pins_in(line)
@@ -182,56 +198,96 @@ def main() -> int:
     ours = msrv()
     print(f"quack-rs MSRV: {render(ours)}")
 
-    pins: list[str] = []
-    for ref in refs:
+    def fetch_pins(ref: str, label: str) -> tuple[int, list[str]]:
         url = WORKFLOW_URL.format(ref=ref)
         try:
             workflow = read_with_retry(url, 60).decode("utf-8")
         except urllib.error.HTTPError as error:
             if 400 <= error.code < 500 and error.code != 429:
                 print(f"::error::{url} answered HTTP {error.code}: the workflow moved")
-                return 1
+                return 1, []
             print(f"::warning::could not fetch {url}: {error}")
-            return 2
+            return 2, []
         except Exception as error:  # noqa: BLE001 - network, DNS, TLS, timeouts: "could not check"
             print(f"::warning::could not fetch {url}: {error}")
-            return 2
+            return 2, []
         found = pins_in(workflow)
         if not found:
             print(
                 "::error::found no dtolnay/rust-toolchain pins in "
                 f"{url}: the workflow layout changed"
             )
-            return 1
-        print(f"{ref}: {', '.join(sorted(set(found)))}")
-        pins.extend(found)
+            return 1, []
+        print(f"{ref} ({label}): {', '.join(sorted(set(found)))}")
+        return 0, found
+
+    gate_pins: list[str] = []
+    for ref in gate_refs:
+        status, found = fetch_pins(ref, "gate")
+        if status != 0:
+            return status
+        gate_pins.extend(found)
+
+    legacy_pins_by_ref: list[tuple[str, list[str]]] = []
+    for ref in legacy_refs:
+        status, found = fetch_pins(ref, "legacy 1.x, informational")
+        if status != 0:
+            return status
+        legacy_pins_by_ref.append((ref, found))
 
     problems = []
-    for ref in sorted(set(pins)):
-        pinned = parse(ref)
+    for pin in sorted(set(gate_pins)):
+        pinned = parse(pin)
         if pinned is None:
             # "stable", "nightly", a branch name — tracks current Rust, so it
             # can build any reasonable MSRV.
-            print(f"  {ref:<10} floating toolchain, not a constraint")
+            print(f"  {pin:<10} floating toolchain, not a constraint")
             continue
         verdict = "ok" if pinned >= ours else "TOO OLD"
-        print(f"  {ref:<10} pinned toolchain — {verdict}")
+        print(f"  {pin:<10} pinned toolchain (gate) — {verdict}")
         if pinned < ours:
-            problems.append(ref)
+            problems.append(pin)
+
+    legacy_notes: list[tuple[str, str]] = []
+    for ref, found in legacy_pins_by_ref:
+        for pin in sorted(set(found)):
+            pinned = parse(pin)
+            if pinned is None:
+                print(f"  {pin:<10} floating toolchain ({ref}), not a constraint")
+                continue
+            if pinned >= ours:
+                print(f"  {pin:<10} pinned toolchain ({ref}) — ok")
+            else:
+                print(
+                    f"  {pin:<10} pinned toolchain ({ref}, legacy 1.x) — "
+                    f"older than MSRV {render(ours)} (informational)"
+                )
+                legacy_notes.append((ref, pin))
+
+    if legacy_notes:
+        print()
+        for ref, pin in legacy_notes:
+            print(
+                f"NOTE (legacy 1.x): extension-ci-tools {ref} pins Rust {pin} "
+                f"(legacy 1.x WASM job), which is older than quack-rs's MSRV "
+                f"{render(ours)}. Extensions targeting {ref} WebAssembly builds "
+                "must either use quack-rs < 0.21 or list wasm_* in "
+                "description.yml's excluded_platforms."
+            )
 
     if problems:
         print()
-        for ref in problems:
+        for pin in problems:
             print(
-                f"FAIL: extension-ci-tools pins Rust {ref}, but quack-rs requires "
-                f"{render(ours)}. Extensions built with quack-rs cannot be produced "
-                "for the platforms that job covers. Lower rust-version, or accept "
-                "that those platforms must be listed in description.yml's "
-                "excluded_platforms."
+                f"FAIL: gated extension-ci-tools ref pins Rust {pin}, but "
+                f"quack-rs requires {render(ours)}. Extensions built with "
+                "quack-rs cannot be produced for the platforms that job covers. "
+                "Lower rust-version, or accept that those platforms must be "
+                "listed in description.yml's excluded_platforms."
             )
         return 1
 
-    print("\nOK: every pinned toolchain can build quack-rs")
+    print("\nOK: every gated pinned toolchain can build quack-rs")
     return 0
 
 

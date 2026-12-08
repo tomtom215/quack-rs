@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MIT
 // Copyright 2026 Tom F. <https://github.com/tomtom215/>
 
-use super::*;
 use super::footer::{field_text, make_field, METADATA_SIZE, VALID_ABI_TYPES};
+use super::*;
 use std::fs;
 use std::io::Write as _;
 
@@ -336,28 +336,48 @@ fn c_api_v1_5_6_is_accepted_for_c_struct_with_a_warning() {
     assert!(args.warnings[0].contains("v1.5.5"), "{:?}", args.warnings);
 }
 
-/// A `DuckDB` 2.x release with `C_STRUCT_UNSTABLE` produces a file `DuckDB` 2.0
-/// refuses ("did not contain function <name>_`init_c_api_v2`"), so the tool
-/// refuses to write it and names the stamping that works.
+/// A `DuckDB` 2.x release with `C_STRUCT_UNSTABLE` targets `DuckDB` 2.x's
+/// unstable C API v2 (`<name>_init_c_api_v2`), so it is accepted with a clear
+/// warning reminding V1 authors to use `C_STRUCT` + `v1.5.6`.
 #[test]
-fn c_struct_unstable_for_duckdb_2_is_rejected() {
-    for v in ["v2.0.0", "v2.1.3", "v3.0.0"] {
-        let err = parse_err(&format!(
+fn c_struct_unstable_for_duckdb_2_targets_c_api_v2_with_a_warning() {
+    for v in ["v2.0.0", "v2.0.1", "v2.1.3", "v3.0.0"] {
+        let args = parse_ok(&format!(
             "in out --abi-type C_STRUCT_UNSTABLE --duckdb-version {v}"
         ));
-        assert!(err.contains("_init_c_api_v2"), "{err}");
+        assert_eq!(args.duckdb_version, v);
+        assert!(cli::uses_v2_entry_point(
+            &args.abi_type,
+            &args.duckdb_version
+        ));
         assert!(
-            err.contains("--abi-type C_STRUCT --duckdb-version v1.5.6"),
-            "{err}"
+            args.warnings
+                .iter()
+                .any(|w| w.contains("_init_c_api_v2") && w.contains("capi-v2-unstable")),
+            "{v}: {:?}",
+            args.warnings
         );
     }
-    // A 2.x C_STRUCT version is a release pasted in; the advice must not
-    // suggest pinning it with C_STRUCT_UNSTABLE, which is refused above.
-    let err = parse_err("in out --abi-type C_STRUCT --duckdb-version v2.0.0");
+    // A 2.x C_STRUCT version is still a DuckDB release pasted in by mistake.
+    let err = parse_err("in out --abi-type C_STRUCT --duckdb-version v2.0.1");
     assert!(!err.contains("C_STRUCT_UNSTABLE"), "{err}");
-    // 1.x pins and dev-build hashes are unaffected.
-    parse_ok("in out --abi-type C_STRUCT_UNSTABLE --duckdb-version v1.5.6");
+    // 1.x pins and dev-build hashes stay on V1.
+    let v1 = parse_ok("in out --abi-type C_STRUCT_UNSTABLE --duckdb-version v1.5.6");
+    assert!(!cli::uses_v2_entry_point(&v1.abi_type, &v1.duckdb_version));
     parse_ok("in out --abi-type C_STRUCT_UNSTABLE --duckdb-version d54cbbe3df");
+}
+
+#[test]
+fn double_dash_separator_accepts_leading_dash_paths() {
+    let args = parse_ok("--platform linux_amd64 -- -in.so -out.duckdb_extension");
+    assert_eq!(args.input, std::path::Path::new("-in.so"));
+    assert_eq!(args.output, std::path::Path::new("-out.duckdb_extension"));
+}
+
+#[test]
+fn windows_arm64_mingw_is_accepted_without_warning() {
+    let args = parse_ok("in out --platform windows_arm64_mingw");
+    assert!(args.warnings.is_empty(), "{:?}", args.warnings);
 }
 
 #[test]
@@ -724,4 +744,24 @@ fn the_name_is_duckdbs_lowercased_base_name_and_a_mach_o_underscore_is_not_part_
         ),
         None
     );
+
+    // Universal Mach-O binaries (FAT_CIGAM, FAT_MAGIC_64, FAT_CIGAM_64) also strip `_`.
+    for magic in [
+        [0xbe, 0xba, 0xfe, 0xca],
+        [0xca, 0xfe, 0xba, 0xbf],
+        [0xbf, 0xba, 0xfe, 0xca],
+    ] {
+        let mut fat = magic.to_vec();
+        fat.extend_from_slice(b"\0\x01_my_ext_init_c_api\0");
+        assert_eq!(entry::entry_point_note(&fat, out), None, "{magic:x?}");
+    }
+
+    // C API v2 entry point checking looks for `<name>_init_c_api_v2`.
+    assert_eq!(
+        entry::entry_point_note_for_version(&symbols(&["my_ext_init_c_api_v2"]), out, true),
+        None
+    );
+    let note = entry::entry_point_note_for_version(&symbols(&["my_ext_init_c_api"]), out, true)
+        .expect("v1 symbol does not satisfy v2");
+    assert!(note.contains("my_ext_init_c_api_v2"), "{note}");
 }

@@ -59,12 +59,12 @@ fn append_default_to_chunk_writes_the_columns_default() {
     let fx = Fixture::open();
     fx.query("CREATE TABLE defs (a INTEGER DEFAULT 42)");
     // SAFETY: `con` is open and the table exists.
-    let appender = unsafe { Appender::new(fx.con(), None, c"defs") }.expect("create");
-    let chunk = OwnedDataChunk::new(&[LogicalType::new(TypeId::Integer)]).expect("chunk");
+    let mut appender = unsafe { Appender::new(fx.con(), None, c"defs") }.expect("create");
+    let mut chunk = OwnedDataChunk::new(&[LogicalType::new(TypeId::Integer)]).expect("chunk");
     // SAFETY: the chunk has one INTEGER column and room for row 0.
     unsafe { chunk.writer(0).write_i32(0, 0) };
     appender
-        .append_default_to_chunk(&chunk, 0, 0)
+        .append_default_to_chunk(&mut chunk, 0, 0)
         .expect("default written");
     // SAFETY: row 0 of an INTEGER column.
     assert_eq!(unsafe { chunk.reader(0).read_i32(0) }, 42);
@@ -85,8 +85,8 @@ fn append_default_to_chunk_refuses_a_column_or_row_outside_the_chunk() {
     let fx = Fixture::open();
     fx.query("CREATE TABLE defs_s (s VARCHAR DEFAULT 'dflt', i INTEGER DEFAULT 7)");
     // SAFETY: `con` is open and the table exists.
-    let appender = unsafe { Appender::new(fx.con(), None, c"defs_s") }.expect("create");
-    let chunk = OwnedDataChunk::new(&[
+    let mut appender = unsafe { Appender::new(fx.con(), None, c"defs_s") }.expect("create");
+    let mut chunk = OwnedDataChunk::new(&[
         LogicalType::new(TypeId::Varchar),
         LogicalType::new(TypeId::Integer),
     ])
@@ -105,7 +105,7 @@ fn append_default_to_chunk_refuses_a_column_or_row_outside_the_chunk() {
         (u64::MAX, 0),
     ] {
         let err = appender
-            .append_default_to_chunk(&chunk, col, row)
+            .append_default_to_chunk(&mut chunk, col, row)
             .expect_err(&format!("col {col}, row {row} must be refused"));
         let text = err.to_string();
         let what = if col >= 2 { "column" } else { "row" };
@@ -117,10 +117,10 @@ fn append_default_to_chunk_refuses_a_column_or_row_outside_the_chunk() {
 
     // The last row of each column is still written.
     appender
-        .append_default_to_chunk(&chunk, 0, last)
+        .append_default_to_chunk(&mut chunk, 0, last)
         .expect("VARCHAR default in the last row");
     appender
-        .append_default_to_chunk(&chunk, 1, last)
+        .append_default_to_chunk(&mut chunk, 1, last)
         .expect("INTEGER default in the last row");
     let last = usize::try_from(last).expect("fits");
     // SAFETY: `last` is below the chunk's capacity; both columns were written.

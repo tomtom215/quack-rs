@@ -7,17 +7,18 @@
 
 | Version        | Supported                               |
 |----------------|-----------------------------------------|
+| 0.21.x         | Yes                                     |
 | 0.20.x         | Yes                                     |
-| 0.19.x         | Yes                                     |
+| 0.19.x         | No (end-of-life)                        |
 | 0.18.x         | No (end-of-life)                        |
 | 0.16.x         | No (end-of-life; 0.16.0 is yanked)       |
 | 0.3.x – 0.15.x | No (end-of-life); **do not use** (below) |
 
 The two newest minor lines are supported. quack-rs is pre-1.0, so Cargo
 treats each minor release as a new major line: a project that depends on
-`quack-rs = "0.19"` never moves to 0.20 by itself. The previous line therefore
+`quack-rs = "0.20"` never moves to 0.21 by itself. The previous line therefore
 keeps receiving security fixes, as patch releases of that line, until the next
-minor release ends its support. 0.18.x reached end-of-life with 0.20.0.
+minor release ends its support. 0.19.x reached end-of-life with 0.21.0.
 
 **Releases before 0.16.0 must not be used.** They carry the memory-safety
 defects fixed in 0.16.0 (the "Security" part of its entry in `CHANGELOG.md`).
@@ -47,8 +48,8 @@ but not released, and its changes ship in 0.18.0 (see the 0.18.0 entry in
 
 ## Known defects in supported releases
 
-Fixed on `main` after 0.20.0 and not yet in a release; each is described in the
-`[Unreleased]` section of `CHANGELOG.md` and in `AUDIT.md` sections 15 and 16.
+The defects below affect 0.20.x and are fixed in **0.21.0**; see `CHANGELOG.md`
+for the full list of security and FFI fixes.
 
 | Defect | Affects | Effect |
 |---|---|---|

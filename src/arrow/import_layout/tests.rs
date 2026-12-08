@@ -1158,3 +1158,101 @@ fn the_children_of_a_run_end_array_are_walked_with_their_own_sizes_and_route() {
     let err = check_column(5, column, with_dictionary).expect_err("dictionary values");
     assert!(err.contains("where DuckDB reads a plain one"), "{err}");
 }
+
+// ── FFI-03 / FFI-07 / FFI-10 regressions ───────────────────────────────────
+
+#[test]
+fn null_children_pointer_or_negative_n_children_is_refused() {
+    let shape = of(Kind::Struct, vec![leaf()]);
+    let mut column = Node::new(1, 0, 0, vec![vec![]]);
+    column.raw.n_children = 1;
+    column.raw.children = core::ptr::null_mut();
+    let err = check_column(1, column, shape.clone()).expect_err("null children ptr");
+    assert!(err.contains("children pointer is null"), "{err}");
+
+    let mut neg = Node::new(1, 0, 0, vec![vec![]]);
+    neg.raw.n_children = -1;
+    let err = check_column(1, neg, shape).expect_err("negative n_children");
+    assert!(err.contains("negative n_children"), "{err}");
+
+    let mut batch = Node::new(1, 0, 0, vec![vec![]]);
+    batch.raw.n_children = 1;
+    batch.raw.children = core::ptr::null_mut();
+    let err = unsafe { check(&batch.raw, &[leaf()], 2048) }.expect_err("null batch children");
+    assert!(err.contains("children pointer is null"), "{err}");
+}
+
+#[test]
+fn zero_length_dictionary_with_null_indices_buffer_is_accepted() {
+    let dict_shape = dictionary_of(leaf());
+    let empty_dict = Node::new(0, 0, 0, vec![vec![], vec![]]).with_dictionary(ints(0, 0));
+    assert_eq!(check_column(0, empty_dict, dict_shape), Ok(()));
+}
+
+#[test]
+fn sparse_union_out_of_bounds_type_id_is_refused() {
+    let shape = of(Kind::SparseUnion, vec![leaf(), leaf()]);
+    let bad = Node::new(3, 0, 0, vec![vec![0, 2, 1]]).with_children(vec![ints(3, 0), ints(3, 0)]);
+    let err = check_column(3, bad, shape.clone()).expect_err("type id 2 >= 2");
+    assert!(err.contains("sparse union type id"), "{err}");
+
+    let neg = Node::new(2, 0, 0, vec![vec![0, 0xFF]]).with_children(vec![ints(2, 0), ints(2, 0)]);
+    let err = check_column(2, neg, shape).expect_err("negative type id -1");
+    assert!(err.contains("sparse union type id"), "{err}");
+}
+
+#[test]
+fn run_end_encoding_invalid_structure_and_non_monotonic_runs_are_refused() {
+    let ree_shape = Shape {
+        kind: Kind::RunEnd,
+        children: vec![leaf(), leaf()],
+        dictionary: None,
+        indices: Some(Indices::I32),
+    };
+    // Fewer values than run ends.
+    let short_vals = Node::new(4, 0, 0, vec![]).with_children(vec![
+        Node::new(2, 0, 0, vec![vec![], i32s(&[2, 4])]),
+        Node::new(1, 0, 0, vec![vec![], i32s(&[10])]),
+    ]);
+    let err = check_column(4, short_vals, ree_shape.clone()).expect_err("short values");
+    assert!(err.contains("fewer than"), "{err}");
+
+    // Non-empty REE with zero run ends.
+    let empty_runs = Node::new(4, 0, 0, vec![]).with_children(vec![
+        Node::new(0, 0, 0, vec![vec![], vec![]]),
+        Node::new(0, 0, 0, vec![vec![], vec![]]),
+    ]);
+    let err = check_column(4, empty_runs, ree_shape.clone()).expect_err("zero runs");
+    assert!(err.contains("zero run ends"), "{err}");
+
+    // Non-monotonic run ends.
+    let non_mono = Node::new(4, 0, 0, vec![]).with_children(vec![
+        Node::new(2, 0, 0, vec![vec![], i32s(&[3, 3])]),
+        Node::new(2, 0, 0, vec![vec![], i32s(&[10, 20])]),
+    ]);
+    let err = check_column(4, non_mono, ree_shape.clone()).expect_err("non-monotonic");
+    assert!(err.contains("not strictly increasing"), "{err}");
+
+    // Last run end does not cover logical length.
+    let short_end = Node::new(5, 0, 0, vec![]).with_children(vec![
+        Node::new(2, 0, 0, vec![vec![], i32s(&[2, 4])]),
+        Node::new(2, 0, 0, vec![vec![], i32s(&[10, 20])]),
+    ]);
+    let err = check_column(5, short_end, ree_shape.clone()).expect_err("short last end");
+    assert!(err.contains("does not cover"), "{err}");
+
+    // Valid monotonic run ends covering logical length.
+    let good = Node::new(5, 0, 0, vec![]).with_children(vec![
+        Node::new(2, 0, 0, vec![vec![], i32s(&[2, 5])]),
+        Node::new(2, 0, 0, vec![vec![], i32s(&[10, 20])]),
+    ]);
+    assert_eq!(check_column(5, good, ree_shape), Ok(()));
+}
+
+#[test]
+fn node_offset_plus_size_overflow_is_refused() {
+    let shape = leaf();
+    let col = Node::new(1, i64::MAX, 0, vec![vec![], vec![]]);
+    let err = check_column(1, col, shape).expect_err("offset + size overflow");
+    assert!(err.contains("overflow"), "{err}");
+}

@@ -45,10 +45,9 @@ use quack_rs::file_system::{FileOpenOptions, FileSystem};
 
 # fn write_report(ctx: &ClientContext, bytes: &[u8]) -> Result<(), quack_rs::error_data::ErrorData> {
 let fs = FileSystem::from_client_context(ctx).expect("file system");
-let handle = fs.open(c"report.bin", &FileOpenOptions::write_create())?;
+let handle = fs.open(c"report.bin", &FileOpenOptions::write_create_new())?;
 handle.write_all(bytes)?;
-handle.sync()?;
-handle.close()?;
+handle.sync_and_close()?;
 # Ok(())
 # }
 ```
@@ -61,9 +60,12 @@ cover the common cases; use `set_flag` for anything else.
 | Constructor / method | Effect |
 |----------------------|--------|
 | `FileOpenOptions::read_only()` | Open for reading |
-| `FileOpenOptions::write_create()` | Open for writing, creating if absent |
-| `FileOpenOptions::new()` | Empty; configure with `set_flag` |
-| `set_flag(flag, value)` | Set an individual [`FileFlag`]; returns `true` on success |
+| `FileOpenOptions::write_create_new()` | Create a brand-new file for writing (fails if it exists on Unix) |
+| `FileOpenOptions::write_no_truncate()` | Open for writing, creating if absent, **without** truncating an existing file |
+| `FileOpenOptions::write_append()` | Open for appending, creating if absent |
+| `FileOpenOptions::new()` | Empty; configure with `enable_flag` |
+| `enable_flag(flag)` | Enable an individual [`FileFlag`]; returns `true` on success |
+| `set_flag(flag, value)` | Enable when `value == true`; returns `false` without calling DuckDB when `value == false` |
 
 `FileFlag` variants: `Read`, `Write`, `Create`, `CreateNew`, `Append`.
 

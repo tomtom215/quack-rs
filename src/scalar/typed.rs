@@ -284,16 +284,27 @@ impl ScalarFunctionBuilder {
                 // SAFETY: DuckDB declared one parameter, so column 0 exists and
                 // has the type `A::type_id()` named at registration.
                 let a = unsafe { chunk.reader(0) };
-                for row in 0..chunk.size() {
-                    // SAFETY: `row` is within the chunk.
-                    if unsafe { a.is_valid(row) } {
-                        // SAFETY: the column's type was declared as `A`.
+                let n = chunk.size();
+                if a.all_valid() {
+                    for row in 0..n {
+                        // SAFETY: the column's type was declared as `A`, `row < n`,
+                        // and `all_valid()` guarantees every row is non-NULL.
                         let value = f(unsafe { A::read(&a, row) });
                         // SAFETY: the result vector's type was declared as `R`.
                         unsafe { R::write(writer, row, value) };
-                    } else {
-                        // SAFETY: `row` is within the output vector.
-                        unsafe { writer.set_null(row) };
+                    }
+                } else {
+                    for row in 0..n {
+                        // SAFETY: `row` is within the chunk.
+                        if unsafe { a.is_valid(row) } {
+                            // SAFETY: the column's type was declared as `A`.
+                            let value = f(unsafe { A::read(&a, row) });
+                            // SAFETY: the result vector's type was declared as `R`.
+                            unsafe { R::write(writer, row, value) };
+                        } else {
+                            // SAFETY: `row` is within the output vector.
+                            unsafe { writer.set_null(row) };
+                        }
                     }
                 }
                 Ok(())
@@ -333,16 +344,27 @@ impl ScalarFunctionBuilder {
                 // SAFETY: two parameters were declared, so both columns exist
                 // with the types named at registration.
                 let (a, b) = unsafe { (chunk.reader(0), chunk.reader(1)) };
-                for row in 0..chunk.size() {
-                    // SAFETY: `row` is within the chunk.
-                    if unsafe { a.is_valid(row) && b.is_valid(row) } {
-                        // SAFETY: the columns' types were declared as `A` and `B`.
+                let n = chunk.size();
+                if a.all_valid() && b.all_valid() {
+                    for row in 0..n {
+                        // SAFETY: both columns were declared as `A` and `B`, `row < n`,
+                        // and both vectors have no NULLs.
                         let value = unsafe { f(A::read(&a, row), B::read(&b, row)) };
                         // SAFETY: the result vector's type was declared as `R`.
                         unsafe { R::write(writer, row, value) };
-                    } else {
-                        // SAFETY: `row` is within the output vector.
-                        unsafe { writer.set_null(row) };
+                    }
+                } else {
+                    for row in 0..n {
+                        // SAFETY: `row` is within the chunk.
+                        if unsafe { a.is_valid(row) && b.is_valid(row) } {
+                            // SAFETY: the columns' types were declared as `A` and `B`.
+                            let value = unsafe { f(A::read(&a, row), B::read(&b, row)) };
+                            // SAFETY: the result vector's type was declared as `R`.
+                            unsafe { R::write(writer, row, value) };
+                        } else {
+                            // SAFETY: `row` is within the output vector.
+                            unsafe { writer.set_null(row) };
+                        }
                     }
                 }
                 Ok(())
@@ -375,15 +397,29 @@ impl ScalarFunctionBuilder {
             Box::new(move |chunk, writer| {
                 // SAFETY: one parameter was declared, so column 0 exists.
                 let a = unsafe { chunk.reader(0) };
-                for row in 0..chunk.size() {
-                    // SAFETY: `row` is within the chunk; the column's type was
-                    // declared as `A`.
-                    let arg = unsafe { a.is_valid(row).then(|| A::read(&a, row)) };
-                    match f(arg) {
-                        // SAFETY: the result vector's type was declared as `R`.
-                        Some(value) => unsafe { R::write(writer, row, value) },
-                        // SAFETY: `row` is within the output vector.
-                        None => unsafe { writer.set_null(row) },
+                let n = chunk.size();
+                if a.all_valid() {
+                    for row in 0..n {
+                        // SAFETY: `row < n` and every row is valid; column type is `A`.
+                        let arg = Some(unsafe { A::read(&a, row) });
+                        match f(arg) {
+                            // SAFETY: the result vector's type was declared as `R`.
+                            Some(value) => unsafe { R::write(writer, row, value) },
+                            // SAFETY: `row` is within the output vector.
+                            None => unsafe { writer.set_null(row) },
+                        }
+                    }
+                } else {
+                    for row in 0..n {
+                        // SAFETY: `row` is within the chunk; the column's type was
+                        // declared as `A`.
+                        let arg = unsafe { a.is_valid(row).then(|| A::read(&a, row)) };
+                        match f(arg) {
+                            // SAFETY: the result vector's type was declared as `R`.
+                            Some(value) => unsafe { R::write(writer, row, value) },
+                            // SAFETY: `row` is within the output vector.
+                            None => unsafe { writer.set_null(row) },
+                        }
                     }
                 }
                 Ok(())
@@ -416,20 +452,35 @@ impl ScalarFunctionBuilder {
             Box::new(move |chunk, writer| {
                 // SAFETY: two parameters were declared, so both columns exist.
                 let (left, right) = unsafe { (chunk.reader(0), chunk.reader(1)) };
-                for row in 0..chunk.size() {
-                    // SAFETY: `row` is within the chunk; the columns' types were
-                    // declared as `A` and `B`.
-                    let args = unsafe {
-                        (
-                            left.is_valid(row).then(|| A::read(&left, row)),
-                            right.is_valid(row).then(|| B::read(&right, row)),
-                        )
-                    };
-                    match f(args.0, args.1) {
-                        // SAFETY: the result vector's type was declared as `R`.
-                        Some(value) => unsafe { R::write(writer, row, value) },
-                        // SAFETY: `row` is within the output vector.
-                        None => unsafe { writer.set_null(row) },
+                let n = chunk.size();
+                if left.all_valid() && right.all_valid() {
+                    for row in 0..n {
+                        // SAFETY: `row < n` and both columns have no NULLs.
+                        let args =
+                            unsafe { (Some(A::read(&left, row)), Some(B::read(&right, row))) };
+                        match f(args.0, args.1) {
+                            // SAFETY: the result vector's type was declared as `R`.
+                            Some(value) => unsafe { R::write(writer, row, value) },
+                            // SAFETY: `row` is within the output vector.
+                            None => unsafe { writer.set_null(row) },
+                        }
+                    }
+                } else {
+                    for row in 0..n {
+                        // SAFETY: `row` is within the chunk; the columns' types were
+                        // declared as `A` and `B`.
+                        let args = unsafe {
+                            (
+                                left.is_valid(row).then(|| A::read(&left, row)),
+                                right.is_valid(row).then(|| B::read(&right, row)),
+                            )
+                        };
+                        match f(args.0, args.1) {
+                            // SAFETY: the result vector's type was declared as `R`.
+                            Some(value) => unsafe { R::write(writer, row, value) },
+                            // SAFETY: `row` is within the output vector.
+                            None => unsafe { writer.set_null(row) },
+                        }
                     }
                 }
                 Ok(())
@@ -479,17 +530,28 @@ impl ScalarFunctionBuilder {
                 // SAFETY: one VARCHAR parameter was declared, so column 0 exists
                 // and holds VARCHAR.
                 let a = unsafe { chunk.reader(0) };
-                for row in 0..chunk.size() {
-                    // SAFETY: `row` is within the chunk.
-                    if unsafe { a.is_valid(row) } {
-                        // SAFETY: the column was declared VARCHAR; the borrow
-                        // ends before the chunk does.
+                let n = chunk.size();
+                if a.all_valid() {
+                    for row in 0..n {
+                        // SAFETY: the column was declared VARCHAR and every row is valid;
+                        // the borrow ends before the chunk does.
                         let value = f(unsafe { a.read_str(row) });
                         // SAFETY: the result vector's type was declared as `R`.
                         unsafe { R::write(writer, row, value) };
-                    } else {
-                        // SAFETY: `row` is within the output vector.
-                        unsafe { writer.set_null(row) };
+                    }
+                } else {
+                    for row in 0..n {
+                        // SAFETY: `row` is within the chunk.
+                        if unsafe { a.is_valid(row) } {
+                            // SAFETY: the column was declared VARCHAR; the borrow
+                            // ends before the chunk does.
+                            let value = f(unsafe { a.read_str(row) });
+                            // SAFETY: the result vector's type was declared as `R`.
+                            unsafe { R::write(writer, row, value) };
+                        } else {
+                            // SAFETY: `row` is within the output vector.
+                            unsafe { writer.set_null(row) };
+                        }
                     }
                 }
                 Ok(())
@@ -527,16 +589,127 @@ impl ScalarFunctionBuilder {
             Box::new(move |chunk, writer| {
                 // SAFETY: two VARCHAR parameters were declared.
                 let (a, b) = unsafe { (chunk.reader(0), chunk.reader(1)) };
-                for row in 0..chunk.size() {
-                    // SAFETY: `row` is within the chunk.
-                    if unsafe { a.is_valid(row) && b.is_valid(row) } {
-                        // SAFETY: both columns were declared VARCHAR.
+                let n = chunk.size();
+                if a.all_valid() && b.all_valid() {
+                    for row in 0..n {
+                        // SAFETY: both columns were declared VARCHAR and have no NULLs.
                         let value = unsafe { f(a.read_str(row), b.read_str(row)) };
                         // SAFETY: the result vector's type was declared as `R`.
                         unsafe { R::write(writer, row, value) };
-                    } else {
-                        // SAFETY: `row` is within the output vector.
-                        unsafe { writer.set_null(row) };
+                    }
+                } else {
+                    for row in 0..n {
+                        // SAFETY: `row` is within the chunk.
+                        if unsafe { a.is_valid(row) && b.is_valid(row) } {
+                            // SAFETY: both columns were declared VARCHAR.
+                            let value = unsafe { f(a.read_str(row), b.read_str(row)) };
+                            // SAFETY: the result vector's type was declared as `R`.
+                            unsafe { R::write(writer, row, value) };
+                        } else {
+                            // SAFETY: `row` is within the output vector.
+                            unsafe { writer.set_null(row) };
+                        }
+                    }
+                }
+                Ok(())
+            }),
+        )
+    }
+
+    /// A `VARCHAR -> VARCHAR` scalar function that reuses a single output
+    /// scratch buffer across all rows of a chunk (zero per-row heap allocation,
+    /// `P1`), with SQL NULL propagation.
+    ///
+    /// For each non-NULL row, `buf` is cleared before invoking `f(input, &mut buf)`,
+    /// and its contents are written straight to the output `VARCHAR` vector.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `name` is not a valid SQL identifier.
+    pub fn map1_str_into<F>(name: &str, f: F) -> Result<TypedScalarFunctionBuilder, ExtensionError>
+    where
+        F: for<'a, 'b> Fn(&'a str, &'b mut String) + Send + Sync + 'static,
+    {
+        TypedScalarFunctionBuilder::from_exec(
+            name,
+            &[TypeId::Varchar],
+            TypeId::Varchar,
+            NullHandling::DefaultNullHandling,
+            Box::new(move |chunk, writer| {
+                // SAFETY: one VARCHAR parameter was declared.
+                let a = unsafe { chunk.reader(0) };
+                let n = chunk.size();
+                let mut buf = String::new();
+                if a.all_valid() {
+                    for row in 0..n {
+                        buf.clear();
+                        // SAFETY: column 0 is VARCHAR and every row is valid.
+                        f(unsafe { a.read_str(row) }, &mut buf);
+                        // SAFETY: result column is VARCHAR and `row < n`.
+                        unsafe { writer.write_varchar(row, &buf) };
+                    }
+                } else {
+                    for row in 0..n {
+                        // SAFETY: `row < n`.
+                        if unsafe { a.is_valid(row) } {
+                            buf.clear();
+                            // SAFETY: column 0 is VARCHAR and row is valid.
+                            f(unsafe { a.read_str(row) }, &mut buf);
+                            // SAFETY: result column is VARCHAR and `row < n`.
+                            unsafe { writer.write_varchar(row, &buf) };
+                        } else {
+                            // SAFETY: `row < n`.
+                            unsafe { writer.set_null(row) };
+                        }
+                    }
+                }
+                Ok(())
+            }),
+        )
+    }
+
+    /// A `BLOB -> BLOB` scalar function that reuses a single output scratch
+    /// buffer across all rows of a chunk (zero per-row heap allocation, `P1`),
+    /// with SQL NULL propagation.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `name` is not a valid SQL identifier.
+    pub fn map1_blob_into<F>(name: &str, f: F) -> Result<TypedScalarFunctionBuilder, ExtensionError>
+    where
+        F: for<'a, 'b> Fn(&'a [u8], &'b mut Vec<u8>) + Send + Sync + 'static,
+    {
+        TypedScalarFunctionBuilder::from_exec(
+            name,
+            &[TypeId::Blob],
+            TypeId::Blob,
+            NullHandling::DefaultNullHandling,
+            Box::new(move |chunk, writer| {
+                // SAFETY: one BLOB parameter was declared.
+                let a = unsafe { chunk.reader(0) };
+                let n = chunk.size();
+                let mut buf = Vec::new();
+                if a.all_valid() {
+                    for row in 0..n {
+                        buf.clear();
+                        // SAFETY: column 0 is BLOB and every row is valid.
+                        f(unsafe { a.read_blob(row) }, &mut buf);
+                        // SAFETY: result column is BLOB and `row < n`.
+                        unsafe { writer.write_blob(row, &buf) };
+                    }
+                } else {
+                    for row in 0..n {
+                        // SAFETY: `row < n`.
+                        if unsafe { a.is_valid(row) } {
+                            buf.clear();
+                            // SAFETY: column 0 is BLOB and row is valid.
+                            f(unsafe { a.read_blob(row) }, &mut buf);
+                            // SAFETY: result column is BLOB and `row < n`.
+                            unsafe { writer.write_blob(row, &buf) };
+                        } else {
+                            // SAFETY: `row < n`.
+                            unsafe { writer.set_null(row) };
+                        }
                     }
                 }
                 Ok(())

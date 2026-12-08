@@ -116,12 +116,12 @@ fn cargo_toml_declares_the_msrv_and_resolves_for_it() {
 fn distribution_workflow_matches_the_community_build() {
     let files = generate_scaffold(&valid_config()).unwrap();
     let wf = file(&files, DISTRIBUTION);
-    // community-extensions' build.yml (2026-10-21): `_extension_distribution.yml@
-    // v2.0-cyanoptera` with `duckdb_version: v2.0.0`; extension-ci-tools has no
-    // `v2.0.0` branch, so the two are different strings now.
+    // community-extensions' build.yml: `_extension_distribution.yml@
+    // v2.0-cyanoptera` with `duckdb_version: v2.0.1`; extension-ci-tools has no
+    // `v2.0.1` branch, so the two are different strings now.
     let r = DISTRIBUTION_CI_TOOLS_REF;
     assert_eq!(r, "v2.0-cyanoptera");
-    assert_eq!(DISTRIBUTION_DUCKDB_VERSION, "v2.0.0");
+    assert_eq!(DISTRIBUTION_DUCKDB_VERSION, "v2.0.1");
     assert!(
         wf.contains(&format!(
             "uses: duckdb/extension-ci-tools/.github/workflows/_extension_distribution.yml@{r}\n"

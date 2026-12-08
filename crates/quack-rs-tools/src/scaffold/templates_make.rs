@@ -19,9 +19,10 @@ pub(super) fn generate_makefile(config: &ScaffoldConfig) -> String {
     let abi_note = if config.use_unstable_c_api {
         "# USE_UNSTABLE_C_API=1: the binary is stamped C_STRUCT_UNSTABLE and DuckDB will\n\
          # only load it into exactly TARGET_DUCKDB_VERSION, a DuckDB 1.x release. (DuckDB\n\
-         # 2.0 loads C_STRUCT_UNSTABLE only through the C API v2 entry point, which\n\
-         # quack-rs does not generate: for 2.0 use USE_UNSTABLE_C_API=0 with\n\
-         # TARGET_DUCKDB_VERSION=v1.5.6.)"
+         # 2.0 loads C_STRUCT_UNSTABLE only through the C API v2 entry point\n\
+         # `<name>_init_c_api_v2`, which the V1 scaffold does not emit; for V1 extensions\n\
+         # on 2.0 use USE_UNSTABLE_C_API=0 with TARGET_DUCKDB_VERSION=v1.5.6, or opt into\n\
+         # quack-rs's `capi-v2-unstable` feature with `v2_entry_point!`.)"
     } else if super::pins_bindings(config) {
         "# USE_UNSTABLE_C_API=0 with TARGET_DUCKDB_VERSION=v1.5.6: the binary is stamped\n\
          # C_STRUCT for C API v1.5.6, which DuckDB v1.5.6 and v2.0.0 load and older\n\

@@ -73,6 +73,54 @@ mod writer;
 
 use quack_rs::interval::DuckInterval;
 
+/// Error returned by checked read methods on [`MockVectorReader`],
+/// distinguishing out-of-bounds indices, SQL NULL rows, and type mismatches.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MockReadError {
+    /// `row` is not less than the vector's `len`.
+    OutOfBounds {
+        /// The requested row index.
+        row: usize,
+        /// The number of rows in the vector.
+        len: usize,
+    },
+    /// The value at `row` is SQL NULL.
+    Null {
+        /// The requested row index.
+        row: usize,
+    },
+    /// The value at `row` has a different variant than requested.
+    WrongType {
+        /// The requested row index.
+        row: usize,
+        /// The type the caller requested.
+        expected: &'static str,
+        /// The type actually stored in the mock vector.
+        actual: &'static str,
+    },
+}
+
+impl std::fmt::Display for MockReadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::OutOfBounds { row, len } => {
+                write!(
+                    f,
+                    "row {row} is out of bounds for mock vector of {len} row(s)"
+                )
+            }
+            Self::Null { row } => write!(f, "row {row} is SQL NULL"),
+            Self::WrongType {
+                row,
+                expected,
+                actual,
+            } => write!(f, "row {row} has type {actual}, expected {expected}"),
+        }
+    }
+}
+
+impl std::error::Error for MockReadError {}
+
 /// A `DuckDB`-compatible value variant for testing.
 ///
 /// Used by both [`MockVectorWriter`] and [`MockVectorReader`] to represent the
@@ -84,9 +132,9 @@ pub enum MockDuckValue {
     I8(i8),
     /// `SMALLINT` / `INT16`
     I16(i16),
-    /// `INTEGER` / `INT32`
+    /// `INTEGER` / `INT32` (also physical storage of `DATE`)
     I32(i32),
-    /// `BIGINT` / `INT64`
+    /// `BIGINT` / `INT64` (also physical storage of `TIME`, `TIMESTAMP`)
     I64(i64),
     /// `UTINYINT` / `UINT8`
     U8(u8),
@@ -96,13 +144,15 @@ pub enum MockDuckValue {
     U32(u32),
     /// `UBIGINT` / `UINT64`
     U64(u64),
+    /// `UHUGEINT` / `UINT128`
+    U128(u128),
     /// `FLOAT`
     F32(f32),
     /// `DOUBLE`
     F64(f64),
     /// `BOOLEAN`
     Bool(bool),
-    /// `HUGEINT`
+    /// `HUGEINT` (also physical storage of `UUID` with top bit flipped)
     I128(i128),
     /// `VARCHAR`
     Varchar(String),
@@ -110,6 +160,51 @@ pub enum MockDuckValue {
     Blob(Vec<u8>),
     /// `INTERVAL`
     Interval(DuckInterval),
+    /// `TIME_NS` (nanoseconds since midnight)
+    TimeNs(i64),
+    /// `TIMESTAMPTZ_NS` (nanoseconds since Unix epoch)
+    TimestampTzNs(i64),
+    /// `DECIMAL(width, scale)` unscaled value and declared width
+    Decimal {
+        /// Unscaled signed integer representation.
+        unscaled: i128,
+        /// Declared precision (`1..=38`).
+        width: u8,
+    },
+    /// `BIT` string raw bytes
+    Bit(Vec<u8>),
+    /// `BIGNUM` / `VARINT` raw bytes
+    Bignum(Vec<u8>),
+}
+
+impl MockDuckValue {
+    /// Returns a human-readable SQL type name for diagnostics.
+    #[must_use]
+    pub const fn type_name(&self) -> &'static str {
+        match self {
+            Self::I8(_) => "TINYINT",
+            Self::I16(_) => "SMALLINT",
+            Self::I32(_) => "INTEGER",
+            Self::I64(_) => "BIGINT",
+            Self::U8(_) => "UTINYINT",
+            Self::U16(_) => "USMALLINT",
+            Self::U32(_) => "UINTEGER",
+            Self::U64(_) => "UBIGINT",
+            Self::U128(_) => "UHUGEINT",
+            Self::F32(_) => "FLOAT",
+            Self::F64(_) => "DOUBLE",
+            Self::Bool(_) => "BOOLEAN",
+            Self::I128(_) => "HUGEINT",
+            Self::Varchar(_) => "VARCHAR",
+            Self::Blob(_) => "BLOB",
+            Self::Interval(_) => "INTERVAL",
+            Self::TimeNs(_) => "TIME_NS",
+            Self::TimestampTzNs(_) => "TIMESTAMPTZ_NS",
+            Self::Decimal { .. } => "DECIMAL",
+            Self::Bit(_) => "BIT",
+            Self::Bignum(_) => "BIGNUM",
+        }
+    }
 }
 
 /// An in-memory mock output vector for testing finalize and scan callbacks.

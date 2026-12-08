@@ -76,9 +76,9 @@ use libduckdb_sys::{
 };
 
 use crate::error::ExtensionError;
+use crate::sql_ident::validate_function_name;
 use crate::types::logical_type::SlotCheck;
 use crate::types::{LogicalType, TypeId};
-use crate::sql_ident::validate_function_name;
 
 /// The bind callback: declare output columns, read parameters, store bind data.
 pub type BindFn = unsafe extern "C" fn(info: duckdb_bind_info);
@@ -604,6 +604,12 @@ impl TableFunctionBuilder {
 
         // SAFETY: creates a new table function handle.
         let func = unsafe { duckdb_create_table_function() };
+        if func.is_null() {
+            return Err(ExtensionError::new(format!(
+                "duckdb_create_table_function returned null for '{}'",
+                self.name.to_string_lossy()
+            )));
+        }
         let mut param_types_for_copy_from: Vec<Option<TypeId>> = Vec::new();
 
         // SAFETY: func is a valid newly created handle.

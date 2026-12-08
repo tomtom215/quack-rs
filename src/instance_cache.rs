@@ -21,9 +21,10 @@
 //!
 //! # fn demo() -> Result<(), quack_rs::error::ExtensionError> {
 //! let cache = InstanceCache::new();
-//! // Returns a duckdb_database the caller owns and must close with duckdb_close.
+//! // Returns an RAII OwnedDatabase that closes itself on drop.
 //! let db = cache.get_or_create(c"my.db", None)?;
-//! # let _ = db;
+//! let con = db.connect()?;
+//! # let _ = con;
 //! # Ok(())
 //! # }
 //! ```
@@ -37,6 +38,7 @@ use libduckdb_sys::{
 };
 
 use crate::config::DbConfig;
+use crate::database::OwnedDatabase;
 use crate::error::ExtensionError;
 
 /// RAII wrapper for a `duckdb_instance_cache`.
@@ -99,8 +101,11 @@ impl InstanceCache {
     /// An empty `path` (or `:memory:`) is never cached: each call creates a new,
     /// separate in-memory database.
     ///
-    /// The returned `duckdb_database` is owned by the caller and **must** be
-    /// closed with `duckdb_close` when no longer needed.
+    /// Returns an RAII [`OwnedDatabase`] handle that closes itself on drop.
+    ///
+    /// Takes `Option<&mut DbConfig>` because `DuckDB`'s
+    /// `duckdb_get_or_create_from_cache` mutates the underlying `DBConfig`
+    /// (`ACID-I5`).
     ///
     /// # Errors
     ///
@@ -110,13 +115,13 @@ impl InstanceCache {
     pub fn get_or_create(
         &self,
         path: &CStr,
-        config: Option<&DbConfig>,
-    ) -> Result<duckdb_database, ExtensionError> {
+        config: Option<&mut DbConfig>,
+    ) -> Result<OwnedDatabase, ExtensionError> {
         let mut out_db: duckdb_database = std::ptr::null_mut();
         let mut out_err: *mut c_char = std::ptr::null_mut();
-        let cfg: duckdb_config = config.map_or(std::ptr::null_mut(), DbConfig::as_raw);
+        let cfg: duckdb_config = config.map_or(std::ptr::null_mut(), |c| c.as_raw());
         // SAFETY: self.cache and path are valid; out_db and out_err are valid
-        // out-pointers; cfg is either null or a valid duckdb_config.
+        // out-pointers; cfg is either null or a uniquely borrowed duckdb_config.
         let state = unsafe {
             duckdb_get_or_create_from_cache(
                 self.cache,
@@ -127,16 +132,24 @@ impl InstanceCache {
             )
         };
         if state == DuckDBSuccess && !out_db.is_null() {
-            return Ok(out_db);
+            if !out_err.is_null() {
+                // SAFETY: out_err was allocated by DuckDB.
+                unsafe { duckdb_free(out_err.cast()) };
+            }
+            // SAFETY: out_db is a newly obtained owned handle from the cache.
+            return Ok(unsafe { OwnedDatabase::from_raw(out_db) });
+        }
+        if !out_db.is_null() {
+            // SAFETY: clean up any partially initialized database handle on error.
+            unsafe { libduckdb_sys::duckdb_close(&raw mut out_db) };
         }
         let message = if out_err.is_null() {
             "failed to open database from instance cache".to_owned()
         } else {
             // SAFETY: out_err is a valid null-terminated string allocated by DuckDB.
             let msg = unsafe { CStr::from_ptr(out_err) }
-                .to_str()
-                .unwrap_or("failed to open database from instance cache")
-                .to_owned();
+                .to_string_lossy()
+                .into_owned();
             // SAFETY: out_err was allocated by DuckDB and must be freed.
             unsafe { duckdb_free(out_err.cast()) };
             msg

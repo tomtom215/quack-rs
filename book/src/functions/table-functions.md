@@ -303,7 +303,7 @@ quack_rs::table_scan_callback!(gs_scan, |info, output| {
     unsafe { chunk.set_size(batch) };
     state.pos += batch as i64;
 });
-# std::mem::forget(quack_rs::testing::InMemoryDb::open().unwrap());
+# std::mem::forget(quack_rs_tools::testing::InMemoryDb::open().unwrap());
 # let (mut db, mut con) = (std::ptr::null_mut(), std::ptr::null_mut());
 # unsafe {
 #     assert_eq!(libduckdb_sys::duckdb_open(std::ptr::null(), &mut db), DuckDBSuccess);

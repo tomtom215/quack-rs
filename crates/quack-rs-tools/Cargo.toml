@@ -17,7 +17,6 @@ include = [
     "/tests/**",
     "/examples/**",
     "/build.rs",
-    "/README.md",
 ]
 
 [lib]

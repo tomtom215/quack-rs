@@ -16,9 +16,9 @@
 
 #![cfg(feature = "_duckdb-testing")]
 
-use quack_rs_tools::testing::InMemoryDb;
 use quack_rs::types::{LogicalType, TypeId};
 use quack_rs::value::Value;
+use quack_rs_tools::testing::InMemoryDb;
 
 #[test]
 fn a_handle_leaked_on_request_is_what_leaksanitizer_reports() {

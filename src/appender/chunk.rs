@@ -84,11 +84,12 @@ impl Appender {
     /// if `DuckDB` cannot write the default. Nothing is written on error.
     #[cfg(feature = "duckdb-1-5")]
     pub fn append_default_to_chunk(
-        &self,
-        chunk: &OwnedDataChunk,
+        &mut self,
+        chunk: &mut OwnedDataChunk,
         col: u64,
         row: u64,
     ) -> Result<(), AppendError> {
+        self.usable()?;
         let columns = chunk.column_count();
         if usize::try_from(col).map_or(true, |c| c >= columns) {
             return Err(append_error(&format!(

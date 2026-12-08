@@ -19,9 +19,9 @@ use libduckdb_sys::{duckdb_scalar_function_set_bind, duckdb_scalar_function_set_
 
 use crate::error::ExtensionError;
 use crate::scalar::TypedScalarFunctionBuilder;
+use crate::sql_ident::validate_function_name;
 use crate::types::logical_type::SlotCheck;
 use crate::types::{LogicalType, NullHandling, TypeId};
-use crate::sql_ident::validate_function_name;
 
 use super::overload::{ScalarOverloadBuilder, ScalarOverloadSpec};
 use super::signature::{merged_params, reject_duplicate_overloads};
@@ -217,7 +217,7 @@ impl ScalarFunctionSetBuilder {
 
     /// Returns the number of overloads currently added to this set.
     #[must_use]
-    pub fn overload_count(&self) -> usize {
+    pub const fn overload_count(&self) -> usize {
         self.overloads.len()
     }
 
@@ -334,10 +334,15 @@ impl ScalarFunctionSetBuilder {
 
         // SAFETY: Creates a new scalar function set handle.
         let mut set = unsafe { duckdb_create_scalar_function_set(self.name.as_ptr()) };
+        if set.is_null() {
+            return Err(ExtensionError::new(format!(
+                "duckdb_create_scalar_function_set returned null for '{name}'"
+            )));
+        }
 
         let mut register_error: Option<ExtensionError> = None;
 
-        for overload in &self.overloads {
+        for (i, overload) in self.overloads.iter().enumerate() {
             // Resolve return type: prefer explicit LogicalType over TypeId.
             // `_ret_lt_owner` keeps the LogicalType alive when created from TypeId.
             // The two `else` arms below cannot run: every overload was checked
@@ -360,6 +365,12 @@ impl ScalarFunctionSetBuilder {
 
             // SAFETY: Creates a new scalar function handle for this overload.
             let mut func = unsafe { duckdb_create_scalar_function() };
+            if func.is_null() {
+                register_error = Some(ExtensionError::new(format!(
+                    "duckdb_create_scalar_function returned null for '{name}' overload {i}"
+                )));
+                break;
+            }
 
             // PITFALL L6: Must call this on EACH function, not just the set.
             // SAFETY: `func` is the handle `duckdb_create_scalar_function` returned above
@@ -481,25 +492,21 @@ impl ScalarFunctionSetBuilder {
             }
 
             // Add to set
-            // SAFETY: `func` is the handle `duckdb_create_scalar_function` returned above
-            // (a fresh `new ScalarFunction`, scalar_function-c.cpp), destroyed only at the
-            // end of this iteration. `set` came from `duckdb_create_scalar_function_set`,
-            // which returns null only for an empty name, and this call null-checks both
-            // handles (returning `DuckDBError`). `AddFunction(T function)` takes the
-            // function by value (function_set.hpp), so the set keeps its own copy, not
-            // `func`.
-            unsafe {
-                duckdb_add_scalar_function_to_set(set, func);
-            }
+            // SAFETY: `func` and `set` are valid non-null handles.
+            let add_rc = unsafe { duckdb_add_scalar_function_to_set(set, func) };
 
-            // Destroy individual function (ownership transferred to set)
-            // SAFETY: `func` is the handle `duckdb_create_scalar_function` returned above
-            // (a fresh `new ScalarFunction`, scalar_function-c.cpp), destroyed only at the
-            // end of this iteration. The set holds its own copy of the function (and shares
-            // the extra info through its `shared_ptr`), so this single destroy of `func`
-            // frees nothing the set uses; it also nulls `func`.
+            // Destroy individual function (ownership transferred to set, or
+            // cleaned up on add failure).
+            // SAFETY: `func` is non-null and created above.
             unsafe {
                 duckdb_destroy_scalar_function(&raw mut func);
+            }
+
+            if add_rc != DuckDBSuccess {
+                register_error = Some(ExtensionError::new(format!(
+                    "duckdb_add_scalar_function_to_set failed for '{name}' overload {i}"
+                )));
+                break;
             }
         }
 

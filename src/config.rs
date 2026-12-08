@@ -62,9 +62,14 @@ impl DbConfig {
         let mut config: duckdb_config = std::ptr::null_mut();
         // SAFETY: out_config is a valid pointer to a null duckdb_config.
         let state = unsafe { duckdb_create_config(&raw mut config) };
-        if state == DuckDBSuccess {
+        if state == DuckDBSuccess && !config.is_null() {
             Ok(Self { config })
         } else {
+            if !config.is_null() {
+                // SAFETY: duckdb.h requires destroying the config even if creation fails
+                // with a non-null handle (`ACID-I5`).
+                unsafe { duckdb_destroy_config(&raw mut config) };
+            }
             Err(ExtensionError::new("duckdb_create_config failed"))
         }
     }
@@ -94,8 +99,12 @@ impl DbConfig {
         let c_name = CString::new(name).map_err(|_| {
             ExtensionError::new(format!("config name '{name}' contains a null byte"))
         })?;
+        // Redact `value` in error messages so credentials / tokens passed via
+        // configuration options are never echoed into logs (`SEC-04`).
         let c_value = CString::new(value).map_err(|_| {
-            ExtensionError::new(format!("config value '{value}' contains a null byte"))
+            ExtensionError::new(format!(
+                "config value for option '{name}' contains a null byte"
+            ))
         })?;
         // SAFETY: self.config is a valid handle; c_name and c_value are NUL-terminated.
         let state = unsafe { duckdb_set_config(self.config, c_name.as_ptr(), c_value.as_ptr()) };
@@ -103,7 +112,7 @@ impl DbConfig {
             Ok(self)
         } else {
             Err(ExtensionError::new(format!(
-                "duckdb_set_config failed for option '{name}' = '{value}'"
+                "duckdb_set_config failed for option '{name}' (value redacted)"
             )))
         }
     }

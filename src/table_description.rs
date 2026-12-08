@@ -113,11 +113,9 @@ impl TableDescription {
             if !err_ptr.is_null() {
                 // SAFETY: err_ptr is a NUL-terminated string owned by the
                 // description; it stays valid until the destroy below.
-                let detail = unsafe { CStr::from_ptr(err_ptr) }
-                    .to_str()
-                    .unwrap_or("unknown error");
+                let detail = unsafe { CStr::from_ptr(err_ptr) }.to_string_lossy();
                 message.push_str(": ");
-                message.push_str(detail);
+                message.push_str(&detail);
             }
             // SAFETY: desc is a non-null handle we own and have not returned.
             unsafe { duckdb_table_description_destroy(&raw mut desc) };

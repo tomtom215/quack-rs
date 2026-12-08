@@ -5,6 +5,8 @@
 # Deliberately a separate, unpublished crate rather than a workspace member:
 # `cargo-fuzz` requires nightly and libFuzzer, and the root crate's MSRV job
 # must stay able to build the whole workspace on stable.
+[workspace]
+
 [package]
 name = "quack-rs-fuzz"
 version = "0.0.0"

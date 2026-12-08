@@ -213,6 +213,35 @@ impl<S: AggregateState> AggregateTestHarness<S> {
         }
         harness.finalize()
     }
+
+    /// Runs `inputs` across two independent partial states and merges both into
+    /// a freshly initialized `S::default()` target via `combine_fn`.
+    ///
+    /// Unlike [`aggregate`][Self::aggregate], this exercises `DuckDB`'s real
+    /// parallel-aggregation lifecycle (`init -> update` on worker threads ->
+    /// `combine` into a brand-new default-initialized target -> `finalize`),
+    /// catching Pitfall L1 bugs where `combine` forgets to propagate
+    /// configuration fields into an untouched target state.
+    pub fn aggregate_with_combine<I, T, U, C>(inputs: I, update_fn: U, combine_fn: C) -> S
+    where
+        I: IntoIterator<Item = T>,
+        U: Fn(&mut S, T),
+        C: Fn(&S, &mut S),
+    {
+        let mut left = Self::new();
+        let mut right = Self::new();
+        for (i, input) in inputs.into_iter().enumerate() {
+            if i % 2 == 0 {
+                left.update(|s| update_fn(s, input));
+            } else {
+                right.update(|s| update_fn(s, input));
+            }
+        }
+        let mut target = Self::new();
+        target.combine(&left, &combine_fn);
+        target.combine(&right, &combine_fn);
+        target.finalize()
+    }
 }
 
 impl<S: AggregateState> Default for AggregateTestHarness<S> {
@@ -446,5 +475,38 @@ mod tests {
                 prop_assert_eq!(h.finalize().total, v);
             }
         }
+    }
+
+    #[test]
+    fn aggregate_with_combine_exercises_fresh_target_combine() {
+        let ok = AggregateTestHarness::<CountConfig>::aggregate_with_combine(
+            [1_u64, 2, 3, 4, 5],
+            |s, v| {
+                s.window_size = 3600;
+                s.count += v;
+            },
+            |src, tgt| {
+                if src.window_size != 0 {
+                    tgt.window_size = src.window_size;
+                }
+                tgt.count += src.count;
+            },
+        );
+        assert_eq!(ok.window_size, 3600);
+        assert_eq!(ok.count, 15);
+
+        // Pitfall L1: forgetting to propagate `window_size` in `combine` is caught immediately.
+        let buggy = AggregateTestHarness::<CountConfig>::aggregate_with_combine(
+            [1_u64, 2, 3],
+            |s, v| {
+                s.window_size = 3600;
+                s.count += v;
+            },
+            |src, tgt| {
+                tgt.count += src.count;
+            },
+        );
+        assert_eq!(buggy.window_size, 0);
+        assert_eq!(buggy.count, 6);
     }
 }

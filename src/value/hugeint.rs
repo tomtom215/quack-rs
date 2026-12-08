@@ -22,9 +22,13 @@
 #[inline]
 pub const fn hugeint_from_i128(value: i128) -> libduckdb_sys::duckdb_hugeint {
     libduckdb_sys::duckdb_hugeint {
-        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        #[allow(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "low 64 bits of i128"
+        )]
         lower: value as u64,
-        #[allow(clippy::cast_possible_truncation)]
+        #[allow(clippy::cast_possible_truncation, reason = "high 64 bits of i128")]
         upper: (value >> 64) as i64,
     }
 }
@@ -33,9 +37,9 @@ pub const fn hugeint_from_i128(value: i128) -> libduckdb_sys::duckdb_hugeint {
 #[inline]
 pub const fn uhugeint_from_u128(value: u128) -> libduckdb_sys::duckdb_uhugeint {
     libduckdb_sys::duckdb_uhugeint {
-        #[allow(clippy::cast_possible_truncation)]
+        #[allow(clippy::cast_possible_truncation, reason = "low 64 bits of u128")]
         lower: value as u64,
-        #[allow(clippy::cast_possible_truncation)]
+        #[allow(clippy::cast_possible_truncation, reason = "high 64 bits of u128")]
         upper: (value >> 64) as u64,
     }
 }

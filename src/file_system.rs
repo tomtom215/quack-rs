@@ -117,17 +117,76 @@ impl FileOpenOptions {
     #[must_use]
     pub fn read_only() -> Self {
         let opts = Self::new();
-        opts.set_flag(FileFlag::Read, true);
+        opts.enable_flag(FileFlag::Read);
         opts
     }
 
-    /// Creates options configured for writing, creating the file if needed.
+    /// Creates options configured for writing, creating the file if it does not
+    /// exist and opening an existing file **without truncating it**.
+    ///
+    /// # Warning: no truncation (`O_TRUNC` is not in `DuckDB`'s C API v1)
+    ///
+    /// `DuckDB`'s C API v1 `duckdb_file_flag` does not expose a truncate flag
+    /// (`FILE_FLAGS_FILE_CREATE_NEW` / `O_TRUNC`), nor a file-truncate call.
+    /// Opening an existing file with `write_no_truncate()` positions the handle
+    /// at offset 0 while keeping the existing file length: writing fewer bytes
+    /// than the previous contents leaves stale trailing bytes intact.
+    ///
+    /// Prefer [`write_create_new`][Self::write_create_new] when creating a
+    /// fresh output file (refuses existing files on Unix) or
+    /// [`write_append`][Self::write_append] when appending. If you must
+    /// overwrite a local file cleanly, remove or write to a temporary file and
+    /// rename it.
     #[must_use]
-    pub fn write_create() -> Self {
+    pub fn write_no_truncate() -> Self {
         let opts = Self::new();
-        opts.set_flag(FileFlag::Write, true);
-        opts.set_flag(FileFlag::Create, true);
+        opts.enable_flag(FileFlag::Write);
+        opts.enable_flag(FileFlag::Create);
         opts
+    }
+
+    /// Creates options configured for writing to a brand-new file, failing if
+    /// the file already exists (on Unix).
+    ///
+    /// Enables [`FileFlag::Write`] and [`FileFlag::CreateNew`] (which also
+    /// enables [`FileFlag::Create`]). See [`FileFlag::CreateNew`] for the
+    /// Windows `OPEN_ALWAYS` caveat.
+    #[must_use]
+    pub fn write_create_new() -> Self {
+        let opts = Self::new();
+        opts.enable_flag(FileFlag::Write);
+        opts.enable_flag(FileFlag::CreateNew);
+        opts
+    }
+
+    /// Creates options configured for appending to a file, creating it if it
+    /// does not exist.
+    ///
+    /// Enables [`FileFlag::Write`], [`FileFlag::Create`], and
+    /// [`FileFlag::Append`].
+    #[must_use]
+    pub fn write_append() -> Self {
+        let opts = Self::new();
+        opts.enable_flag(FileFlag::Write);
+        opts.enable_flag(FileFlag::Create);
+        opts.enable_flag(FileFlag::Append);
+        opts
+    }
+
+    /// Enables a file-open flag, returning `true` on success.
+    ///
+    /// Enabling [`FileFlag::CreateNew`] also enables [`FileFlag::Create`]; see
+    /// [`FileFlag::CreateNew`].
+    pub fn enable_flag(&self, flag: FileFlag) -> bool {
+        if self.options.is_null() {
+            return false;
+        }
+        if flag == FileFlag::CreateNew && !self.enable_flag(FileFlag::Create) {
+            return false;
+        }
+        // SAFETY: self.options is a valid duckdb_file_open_options.
+        let state = unsafe { duckdb_file_open_options_set_flag(self.options, flag.to_raw(), true) };
+        state == DuckDBSuccess
     }
 
     /// Sets a file-open flag, returning `true` on success.
@@ -135,22 +194,19 @@ impl FileOpenOptions {
     /// Setting [`FileFlag::CreateNew`] also sets [`FileFlag::Create`]; see
     /// there.
     ///
-    /// # `value == false` does not clear a flag
+    /// # `value == false` is rejected without calling `DuckDB`
     ///
-    /// `duckdb_file_open_options_set_flag` ORs the flag in and ignores
-    /// `value` (`src/main/capi/file_system-c.cpp`), so a flag cannot be
-    /// unset once set. To change your mind, build a fresh `FileOpenOptions`.
+    /// `duckdb_file_open_options_set_flag` ignores its `bool` parameter and
+    /// unconditionally ORs the flag in (`src/main/capi/file_system-c.cpp`).
+    /// Passing `value == false` therefore returns `false` immediately without
+    /// invoking the C API, so it can never accidentally *enable* `flag`. Prefer
+    /// [`enable_flag`][Self::enable_flag] in new code, and build a fresh
+    /// `FileOpenOptions` if you need a different set of flags.
     pub fn set_flag(&self, flag: FileFlag, value: bool) -> bool {
-        if self.options.is_null() {
+        if !value {
             return false;
         }
-        if flag == FileFlag::CreateNew && value && !self.set_flag(FileFlag::Create, true) {
-            return false;
-        }
-        // SAFETY: self.options is a valid duckdb_file_open_options.
-        let state =
-            unsafe { duckdb_file_open_options_set_flag(self.options, flag.to_raw(), value) };
-        state == DuckDBSuccess
+        self.enable_flag(flag)
     }
 
     /// Returns the raw handle without consuming the options.
@@ -351,11 +407,11 @@ const CHUNK: usize = 64 * 1024;
 ///
 /// ```rust,no_run
 /// use std::sync::Mutex;
-/// use quack_rs::copy_function::CopyGlobalInitInfo;
+/// use quack_rs::copy_function::{CopyFinalizeInfo, CopyGlobalInitInfo};
 /// use quack_rs::file_system::{FileHandle, FileOpenOptions, FileSystem};
 ///
 /// struct Writer {
-///     file: Mutex<FileHandle<'static>>,
+///     file: Mutex<Option<FileHandle<'static>>>,
 /// }
 ///
 /// # fn global_init(info: &CopyGlobalInitInfo) -> Result<(), String> {
@@ -365,18 +421,34 @@ const CHUNK: usize = 64 * 1024;
 /// // SAFETY: DuckDB copies the path out before the callback returns.
 /// let path = unsafe { info.get_file_path() }.map_err(|e| e.to_string())?;
 /// let path = std::ffi::CString::new(path).map_err(|e| e.to_string())?;
-/// let file = fs.open(&path, &FileOpenOptions::write_create()).map_err(|e| e.to_string())?;
+/// let file = fs
+///     .open(&path, &FileOpenOptions::write_create_new())
+///     .map_err(|e| e.to_string())?;
 /// // SAFETY: the handle ends up in this statement's global state, which
 /// // DuckDB destroys before the statement finishes, while the connection and
 /// // the database it was opened against are still open.
 /// let file: FileHandle<'static> = unsafe { FileHandle::from_raw(file.into_raw()) };
-/// info.set_global_state_typed(Writer { file: Mutex::new(file) });
+/// info.set_global_state_typed(Writer { file: Mutex::new(Some(file)) });
 /// # Ok(())
+/// # }
+///
+/// # fn finalize(info: &CopyFinalizeInfo) {
+/// // SAFETY: global state was set with `set_global_state_typed::<Writer>`.
+/// if let Some(writer) = unsafe { info.global_state_ref::<Writer>() } {
+///     if let Some(file) = writer.file.lock().unwrap_or_else(|e| e.into_inner()).take() {
+///         if let Err(e) = file.sync_and_close() {
+///             info.set_error(&e.to_string());
+///         }
+///     }
+/// }
 /// # }
 /// ```
 ///
-/// `sink` then reads it with `global_state_ref::<Writer>()` and locks the
-/// mutex to write; dropping the state closes the file.
+/// `sink` reads the handle with `global_state_ref::<Writer>()` and locks the
+/// mutex to write; `finalize` takes the handle out and calls
+/// [`sync_and_close`][Self::sync_and_close] so sync/close errors are reported
+/// to `DuckDB` instead of being discarded by `Drop`.
+#[must_use = "dropping a FileHandle silently discards close errors; call sync_and_close() or close()"]
 pub struct FileHandle<'fs> {
     handle: duckdb_file_handle,
     _file_system: PhantomData<&'fs ()>,
@@ -408,7 +480,6 @@ impl FileHandle<'_> {
     /// longer manages, and the database it was opened against must stay open
     /// for the whole of the lifetime the caller picks for the result.
     #[inline]
-    #[must_use]
     pub const unsafe fn from_raw(handle: duckdb_file_handle) -> Self {
         Self {
             handle,
@@ -622,18 +693,55 @@ impl FileHandle<'_> {
         self.check(state)
     }
 
-    /// Closes the file. The handle is still destroyed on drop.
+    /// Flushes buffered writes to durable storage and closes the file.
+    ///
+    /// Always closes the handle even if [`sync`][Self::sync] fails, returning
+    /// the sync error first if both fail.
     ///
     /// # Errors
     ///
-    /// Returns the structured [`ErrorData`] if the close fails. Dropping the
-    /// handle then tries to close it once more, and leaks it if that fails
-    /// too: destroying it would retry the close where an exception aborts the
-    /// process.
-    pub fn close(&self) -> Result<(), ErrorData> {
-        // SAFETY: self.handle is valid.
+    /// Returns the structured [`ErrorData`] if either sync or close fails.
+    pub fn sync_and_close(self) -> Result<(), ErrorData> {
+        let sync_res = self.sync();
+        let close_res = self.close();
+        sync_res.and(close_res)
+    }
+
+    /// Closes and destroys the file handle, consuming `self`.
+    ///
+    /// Consuming the handle prevents both double-closing and use-after-close:
+    ///
+    /// ```rust,compile_fail,E0382
+    /// use quack_rs::file_system::FileHandle;
+    ///
+    /// fn demo(handle: FileHandle<'_>) {
+    ///     let _ = handle.close();
+    ///     let _ = handle.write(b"after close"); // error[E0382]: use of moved value
+    /// }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Returns the structured [`ErrorData`] if the close fails. On error, the
+    /// internal handle is cleared so `Drop` does not retry the failed close
+    /// (and does not call `duckdb_destroy_file_handle`, which would retry
+    /// `Close()` outside any `try`/`catch` and abort the process).
+    pub fn close(mut self) -> Result<(), ErrorData> {
+        if self.handle.is_null() {
+            return Ok(());
+        }
+        // SAFETY: self.handle is a valid handle that we own.
         let state = unsafe { duckdb_file_handle_close(self.handle) };
-        self.check(state)
+        if state == DuckDBSuccess {
+            // SAFETY: close succeeded; destroy frees the wrapper and nulls self.handle.
+            unsafe { duckdb_destroy_file_handle(&raw mut self.handle) };
+            Ok(())
+        } else {
+            let err = self.error_data();
+            // Clear the handle so Drop does not retry a throwing close.
+            self.handle = std::ptr::null_mut();
+            Err(err)
+        }
     }
 
     /// Returns the structured error from the most recent failed operation.
@@ -750,5 +858,15 @@ mod tests {
                 assert_ne!(a.to_raw(), b.to_raw(), "{a:?} and {b:?} share a raw value");
             }
         }
+    }
+
+    #[test]
+    fn set_flag_false_never_calls_ffi() {
+        let opts = FileOpenOptions {
+            options: std::ptr::null_mut(),
+        };
+        assert!(!opts.set_flag(FileFlag::Write, false));
+        assert!(!opts.set_flag(FileFlag::CreateNew, false));
+        assert!(!opts.enable_flag(FileFlag::Write));
     }
 }

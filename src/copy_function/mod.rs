@@ -452,6 +452,11 @@ impl CopyFunctionBuilder {
 
         // SAFETY: duckdb_create_copy_function allocates a new handle.
         let func = unsafe { duckdb_create_copy_function() };
+        if func.is_null() {
+            return Err(ExtensionError::new(format!(
+                "duckdb_create_copy_function returned null for '{name}'"
+            )));
+        }
 
         // SAFETY: func is a valid newly created handle.
         unsafe {

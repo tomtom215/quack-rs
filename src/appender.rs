@@ -79,9 +79,9 @@
 //! acceptable, [`flush`][Appender::flush] at the points you can afford to
 //! lose work back to.
 //!
-//! After a successful [`close`][Appender::close] the appender refuses further
-//! work; `DuckDB` itself would accept appends and write them at the next
-//! flush.
+//! [`close`][Appender::close] consumes `self` so an appender cannot be reused
+//! after closing (`DuckDB` itself would otherwise accept appends and write them
+//! at the next flush).
 //!
 //! ## A streaming result open on the same connection
 //!
@@ -121,6 +121,8 @@ mod lifecycle;
 mod rows;
 mod scalars;
 
+pub use rows::RowWriter;
+
 use std::cell::Cell;
 use std::ffi::CStr;
 
@@ -158,10 +160,11 @@ pub type AppendError = crate::error::ExtensionError;
 ///
 /// The appender is closed and destroyed automatically on drop. To surface any
 /// error from the final flush, call [`close`][Appender::close] explicitly
-/// beforehand.
+/// (consuming the appender) rather than relying on `Drop`.
 ///
 /// See the [module docs][crate::appender] for the two append styles and the
 /// buffering rules that decide when an error appears.
+#[must_use = "an Appender buffers rows until `close()` is called; dropping it silently discards flush errors"]
 pub struct Appender {
     handle: duckdb_appender,
     /// Values appended to the current row: a mirror of `DuckDB`'s
@@ -171,6 +174,10 @@ pub struct Appender {
     /// performed — what a poisoned appender loses.
     buffered: Cell<u64>,
     lifecycle: Cell<Lifecycle>,
+    /// Whether the most recent C API call on `self.handle` failed. Cleared on
+    /// successful operations (`flush`, `clear`, appends) so stale `error_data`
+    /// from an earlier recovered error is not reported afterwards.
+    has_error: Cell<bool>,
 }
 
 /// Where an [`Appender`] is in its life, as far as quack-rs can tell.
@@ -188,9 +195,21 @@ impl Appender {
     // ── Errors ──────────────────────────────────────────────────────────
 
     /// Returns the structured error from the most recent failed operation.
+    ///
+    /// Returns an empty [`ErrorData`] (`has_error() == false`) once a
+    /// subsequent operation (such as `flush` or `clear`) succeeds.
     #[cfg(feature = "duckdb-1-5")]
     #[must_use]
     pub fn error_data(&self) -> ErrorData {
+        if !self.has_error.get() {
+            // SAFETY: null handle represents an empty `ErrorData` (`has_error() == false`).
+            return unsafe { ErrorData::from_raw(std::ptr::null_mut()) };
+        }
+        self.raw_error_data()
+    }
+
+    #[cfg(feature = "duckdb-1-5")]
+    fn raw_error_data(&self) -> ErrorData {
         // SAFETY: self.handle may be null (a failed create); DuckDB handles
         // that and returns an owned, empty error data handle.
         let raw = unsafe { libduckdb_sys::duckdb_appender_error_data(self.handle) };
@@ -204,6 +223,13 @@ impl Appender {
     /// `error_data` (`duckdb-1-5`), which also carries the error category.
     #[must_use]
     pub fn error_message(&self) -> Option<String> {
+        if !self.has_error.get() {
+            return None;
+        }
+        self.raw_error_message()
+    }
+
+    fn raw_error_message(&self) -> Option<String> {
         if self.handle.is_null() {
             return None;
         }
@@ -229,15 +255,15 @@ impl Appender {
         self.handle
     }
 
-    /// Reads whichever error channel this build has.
+    /// Reads whichever error channel this build has directly from the C handle.
     fn last_error(&self) -> AppendError {
         #[cfg(feature = "duckdb-1-5")]
         {
-            self.error_data()
+            self.raw_error_data()
         }
         #[cfg(not(feature = "duckdb-1-5"))]
         {
-            self.error_message().map_or_else(
+            self.raw_error_message().map_or_else(
                 || append_error("appender operation failed"),
                 crate::error::ExtensionError::new,
             )
@@ -245,11 +271,13 @@ impl Appender {
     }
 
     /// Converts a `duckdb_state` into a `Result`, reading the appender's error
-    /// on failure.
+    /// on failure and clearing stale error tracking on success.
     fn check(&self, state: duckdb_state) -> Result<(), AppendError> {
         if state == DuckDBSuccess {
+            self.has_error.set(false);
             Ok(())
         } else {
+            self.has_error.set(true);
             Err(self.last_error())
         }
     }
@@ -263,6 +291,18 @@ impl Appender {
             column: Cell::new(0),
             buffered: Cell::new(0),
             lifecycle: Cell::new(Lifecycle::Open),
+            has_error: Cell::new(false),
+        }
+    }
+
+    /// Wraps an externally created raw handle whose error state is unknown.
+    const fn wrap_raw(handle: duckdb_appender) -> Self {
+        Self {
+            handle,
+            column: Cell::new(0),
+            buffered: Cell::new(0),
+            lifecycle: Cell::new(Lifecycle::Open),
+            has_error: Cell::new(true),
         }
     }
 

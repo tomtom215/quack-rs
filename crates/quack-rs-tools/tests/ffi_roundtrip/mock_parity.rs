@@ -21,8 +21,8 @@ use quack_rs::connection::Registrar;
 use quack_rs::error::ExtensionError;
 use quack_rs::scalar::{ScalarFunctionBuilder, ScalarFunctionSetBuilder, ScalarOverloadBuilder};
 use quack_rs::table::TableFunctionBuilder;
-use quack_rs_tools::testing::MockRegistrar;
 use quack_rs::types::TypeId;
+use quack_rs_tools::testing::MockRegistrar;
 
 use super::Fixture;
 

@@ -118,7 +118,7 @@ more forgiving mock would hide:
 - writing past the capacity given to `MockVectorWriter::new` panics.
 
 ```rust
-use quack_rs::testing::{MockVectorReader, MockVectorWriter};
+use quack_rs_tools::testing::{MockVectorReader, MockVectorWriter};
 
 let reader = MockVectorReader::from_strs([Some("hello"), None, Some("world")]);
 let mut writer = MockVectorWriter::new(3);
@@ -143,7 +143,7 @@ Use it to verify your registration function registers the right set of functions
 
 ```rust,test_harness
 use quack_rs::connection::Registrar;
-use quack_rs::testing::MockRegistrar;
+use quack_rs_tools::testing::MockRegistrar;
 use quack_rs::scalar::ScalarFunctionBuilder;
 use quack_rs::types::TypeId;
 use quack_rs::error::ExtensionError;
@@ -206,7 +206,7 @@ Two features expose `InMemoryDb`; pick the one that fits your build-time budget:
 ```toml
 # Zero-config but slow: compile libduckdb from C++ source (~5–10 min cold).
 [dev-dependencies]
-quack-rs = { version = "0.20", features = ["bundled-test"] }
+quack-rs-tools = { version = "0.21", features = ["bundled-test"] }
 ```
 
 ```toml
@@ -218,7 +218,7 @@ quack-rs = { version = "0.20", features = ["bundled-test"] }
 # or duckdb.hpp. Header discovery needs libduckdb-sys >= 1.10503; with an older
 # one, also set DUCKDB_INCLUDE_DIR.
 [dev-dependencies]
-quack-rs = { version = "0.20", features = ["bundled-test-prebuilt"] }
+quack-rs-tools = { version = "0.21", features = ["bundled-test-prebuilt"] }
 ```
 
 Both keep `duckdb` out of a plain `cargo test` and out of your published
@@ -230,7 +230,7 @@ file, use `InMemoryDb::open_unsigned` instead of `open()`: the
 after the database is running.
 
 ```rust,test_harness
-use quack_rs::testing::InMemoryDb;
+use quack_rs_tools::testing::InMemoryDb;
 use quack_rs::sql_macro::SqlMacro;
 
 #[test]
@@ -261,7 +261,7 @@ use libduckdb_sys::{duckdb_connection, DuckDBSuccess};
 use quack_rs::data_chunk::DataChunk;
 use quack_rs::query::query;
 use quack_rs::scalar::ScalarFunctionBuilder;
-use quack_rs::testing::InMemoryDb;
+use quack_rs_tools::testing::InMemoryDb;
 use quack_rs::types::TypeId;
 use quack_rs::vector::VectorWriter;
 
@@ -346,7 +346,7 @@ flowchart LR
 ### Basic usage
 
 ```rust,test_harness
-use quack_rs::testing::AggregateTestHarness;
+use quack_rs_tools::testing::AggregateTestHarness;
 use quack_rs::aggregate::AggregateState;
 
 #[derive(Default, Debug, PartialEq)]
@@ -369,7 +369,7 @@ For testing over a collection of inputs:
 
 ```rust,test_harness
 # use quack_rs::aggregate::AggregateState;
-# use quack_rs::testing::AggregateTestHarness;
+# use quack_rs_tools::testing::AggregateTestHarness;
 # #[derive(Default)] struct WordCountState { count: usize }
 # impl AggregateState for WordCountState {}
 # fn count_words(s: &str) -> usize { s.split_whitespace().count() }
@@ -392,7 +392,7 @@ just accumulated data. Test this explicitly:
 
 ```rust,test_harness
 # use quack_rs::aggregate::AggregateState;
-# use quack_rs::testing::AggregateTestHarness;
+# use quack_rs_tools::testing::AggregateTestHarness;
 # #[derive(Default)] struct MyState { window_size: i64, count: i64 }
 # impl AggregateState for MyState {}
 #[test]
@@ -421,7 +421,7 @@ fn combine_propagates_config() {
 
 ```rust
 # use quack_rs::aggregate::AggregateState;
-# use quack_rs::testing::AggregateTestHarness;
+# use quack_rs_tools::testing::AggregateTestHarness;
 # #[derive(Default)] struct SumState { total: i64 }
 # impl AggregateState for SumState {}
 let mut h = AggregateTestHarness::<SumState>::new();
@@ -435,7 +435,7 @@ assert_eq!(h.state().total, 8);
 
 ```rust
 # use quack_rs::aggregate::AggregateState;
-# use quack_rs::testing::AggregateTestHarness;
+# use quack_rs_tools::testing::AggregateTestHarness;
 # #[derive(Default)] struct SumState { total: i64 }
 # impl AggregateState for SumState {}
 let mut h = AggregateTestHarness::<SumState>::new();
@@ -448,7 +448,7 @@ assert_eq!(h.state().total, 0);  // back to S::default()
 
 ```rust
 # use quack_rs::aggregate::AggregateState;
-# use quack_rs::testing::AggregateTestHarness;
+# use quack_rs_tools::testing::AggregateTestHarness;
 # #[derive(Default)] struct MyState { window_size: i64, count: i64 }
 # impl AggregateState for MyState {}
 let initial = MyState { window_size: 3600, count: 0 };
@@ -589,7 +589,7 @@ Windows, use `windows-amd64` and unzip to a directory on `%PATH%`.
 cargo build --release
 
 # Append the metadata footer DuckDB's loader requires. append_metadata ships
-# with quack-rs: cargo install quack-rs --bin append_metadata
+# with quack-rs-tools: cargo install quack-rs-tools --bin append_metadata
 append_metadata \
     target/release/libmy_extension.so \
     /tmp/my_extension.duckdb_extension \
@@ -687,12 +687,12 @@ quack-rs's own test suite uses proptest for interval conversion and
 
 ```toml
 [dependencies]
-quack-rs = "0.20"
+quack-rs = "0.21"
 
 [dev-dependencies]
 proptest = "1"
 # Only for InMemoryDb; enables the feature for test builds alone.
-quack-rs = { version = "0.20", features = ["bundled-test"] }
+quack-rs-tools = { version = "0.21", features = ["bundled-test"] }
 ```
 
 The `testing` module is compiled unconditionally (not `#[cfg(test)]`), so crates

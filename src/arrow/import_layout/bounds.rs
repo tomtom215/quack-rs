@@ -206,6 +206,9 @@ pub(super) unsafe fn dictionary_indices(
     values: i64,
     skip_nulls: bool,
 ) -> Result<(), String> {
+    if size == 0 {
+        return Ok(());
+    }
     let buffer = |i: usize| {
         if node.buffers.is_null() || usize::try_from(node.n_buffers).ok()? <= i {
             return None;
@@ -216,9 +219,12 @@ pub(super) unsafe fn dictionary_indices(
     };
     let start = usize::try_from(start).map_err(|_| "dictionary index row out of range")?;
     let size = usize::try_from(size).map_err(|_| "row count out of range")?;
+    let end = start
+        .checked_add(size)
+        .ok_or("dictionary index range overflows usize")?;
     let data = buffer(1).ok_or("a dictionary-encoded array with no indices buffer")?;
     let validity = if skip_nulls { buffer(0) } else { None };
-    for row in start..start.saturating_add(size) {
+    for row in start..end {
         if let Some(bits) = validity {
             // SAFETY: the bitmap covers `row`, per the caller's contract.
             if (unsafe { *bits.cast::<u8>().add(row / 8) } >> (row % 8)) & 1 == 0 {
@@ -233,6 +239,96 @@ pub(super) unsafe fn dictionary_indices(
                  value(s), which DuckDB would read out of bounds"
             ));
         }
+    }
+    Ok(())
+}
+
+/// Validates that every type ID in a sparse union's `buffers[0]` over
+/// `start..start + size` is in `0..member_count`.
+///
+/// # Safety
+///
+/// `node` must be a valid Arrow sparse union array whose `buffers[0]` covers
+/// `start..start + size`.
+pub(super) unsafe fn sparse_union_type_ids(
+    node: &RawArrowArray,
+    start: i64,
+    size: u64,
+    member_count: usize,
+) -> Result<(), String> {
+    if size == 0 {
+        return Ok(());
+    }
+    let start = usize::try_from(start).map_err(|_| "sparse union start row out of range")?;
+    let size = usize::try_from(size).map_err(|_| "sparse union row count out of range")?;
+    let end = start
+        .checked_add(size)
+        .ok_or("sparse union row range overflows usize")?;
+    if node.buffers.is_null() || node.n_buffers <= 0 {
+        return Err("sparse union array has no type-id buffer".to_owned());
+    }
+    // SAFETY: `n_buffers > 0` and `node.buffers` is non-null.
+    let buf = unsafe { *node.buffers };
+    if buf.is_null() {
+        return Err("sparse union array has a null type-id buffer".to_owned());
+    }
+    let type_ids = buf.cast::<i8>();
+    for row in start..end {
+        // SAFETY: `row < start + size`, covered by the caller's contract.
+        let id = unsafe { *type_ids.add(row) };
+        let ok = usize::try_from(id).is_ok_and(|u| u < member_count);
+        if !ok {
+            return Err(format!(
+                "sparse union type id {id} at row {row} is outside 0..{member_count}"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Validates that a run-end-encoded array's `run_ends` child buffer holds
+/// strictly increasing positive integers covering at least `required_end`.
+///
+/// # Safety
+///
+/// `run_ends` must be a valid Arrow integer array with `length > 0` and
+/// `offset >= 0`.
+pub(super) unsafe fn run_ends_monotonic(
+    run_ends: &RawArrowArray,
+    indices: Indices,
+    required_end: i64,
+) -> Result<(), String> {
+    if run_ends.offset < 0 || run_ends.length <= 0 {
+        return Err("run-end-encoded run_ends child has invalid offset or length".to_owned());
+    }
+    let start = usize::try_from(run_ends.offset).map_err(|_| "run_ends offset out of range")?;
+    let len = usize::try_from(run_ends.length).map_err(|_| "run_ends length out of range")?;
+    let end = start
+        .checked_add(len)
+        .ok_or("run_ends buffer range overflows usize")?;
+    if run_ends.buffers.is_null() || run_ends.n_buffers < 2 {
+        return Err("run_ends child array has no data buffer".to_owned());
+    }
+    // SAFETY: `n_buffers >= 2` and `run_ends.buffers` is non-null.
+    let data = unsafe { *run_ends.buffers.add(1) };
+    if data.is_null() {
+        return Err("run_ends child array has a null data buffer".to_owned());
+    }
+    let mut prev: i128 = 0;
+    for i in start..end {
+        // SAFETY: `i < start + len`, covered by `run_ends`'s validity contract.
+        let val = unsafe { indices.read(data, i) };
+        if val <= prev {
+            return Err(format!(
+                "run_ends values are not strictly increasing positive integers (got {val} after {prev})"
+            ));
+        }
+        prev = val;
+    }
+    if prev < i128::from(required_end) {
+        return Err(format!(
+            "last run end {prev} does not cover logical end row {required_end}"
+        ));
     }
     Ok(())
 }

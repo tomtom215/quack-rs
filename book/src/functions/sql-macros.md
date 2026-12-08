@@ -24,7 +24,7 @@ A scalar macro wraps a SQL expression. Think of it as a parameterized SQL alias:
 # use libduckdb_sys::{duckdb_connection, DuckDBSuccess};
 # use quack_rs::error::ExtensionError;
 # fn live_connection() -> duckdb_connection {
-#     std::mem::forget(quack_rs::testing::InMemoryDb::open().unwrap());
+#     std::mem::forget(quack_rs_tools::testing::InMemoryDb::open().unwrap());
 #     let (mut db, mut con) = (std::ptr::null_mut(), std::ptr::null_mut());
 #     unsafe {
 #         assert_eq!(libduckdb_sys::duckdb_open(std::ptr::null(), &mut db), DuckDBSuccess);
@@ -85,7 +85,7 @@ A table macro wraps a SQL query that returns rows:
 # use quack_rs::error::ExtensionError;
 # use quack_rs::sql_macro::SqlMacro;
 # fn live_connection() -> duckdb_connection {
-#     std::mem::forget(quack_rs::testing::InMemoryDb::open().unwrap());
+#     std::mem::forget(quack_rs_tools::testing::InMemoryDb::open().unwrap());
 #     let (mut db, mut con) = (std::ptr::null_mut(), std::ptr::null_mut());
 #     unsafe {
 #         assert_eq!(libduckdb_sys::duckdb_open(std::ptr::null(), &mut db), DuckDBSuccess);
@@ -166,9 +166,9 @@ assert_eq!(
 ## Name and parameter validation
 
 Macro names are validated with
-[`validate_function_name`](https://docs.rs/quack-rs/latest/quack_rs/validate/function_name/fn.validate_function_name.html),
+[`validate_function_name`](https://docs.rs/quack-rs-tools/latest/quack_rs_tools/validate/function_name/fn.validate_function_name.html),
 the same rules as function names, and parameter names with
-[`validate_parameter_name`](https://docs.rs/quack-rs/latest/quack_rs/validate/function_name/fn.validate_parameter_name.html).
+[`validate_parameter_name`](https://docs.rs/quack-rs-tools/latest/quack_rs_tools/validate/function_name/fn.validate_parameter_name.html).
 A name must:
 
 - start with an ASCII letter or underscore, followed by ASCII letters, digits or

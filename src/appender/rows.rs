@@ -27,6 +27,61 @@ const fn fits_append_length(len: usize) -> bool {
     len <= MAX_VARCHAR_LEN
 }
 
+/// Restricted column-append handle passed into [`Appender::row`] (`ACID-A5`).
+///
+/// Exposes only column-append methods (`append_*`) so a `row` closure cannot
+/// call `end_row`, `flush`, `close`, `clear`, or nested `row` on the parent
+/// [`Appender`].
+#[derive(Debug)]
+pub struct RowWriter<'a>(pub(super) &'a Appender);
+
+impl RowWriter<'_> {
+    /// Appends SQL `NULL` to the current row.
+    pub fn append_null(&mut self) -> Result<(), AppendError> {
+        self.0.append_null()
+    }
+
+    /// Appends the column's `DEFAULT` value to the current row.
+    pub fn append_default(&mut self) -> Result<(), AppendError> {
+        self.0.append_default()
+    }
+
+    /// Appends a `VARCHAR` value to the current row.
+    pub fn append_str(&mut self, value: &str) -> Result<(), AppendError> {
+        self.0.append_str(value)
+    }
+
+    /// Appends a `BLOB` value to the current row.
+    pub fn append_bytes(&mut self, value: &[u8]) -> Result<(), AppendError> {
+        self.0.append_bytes(value)
+    }
+
+    /// Appends a `DATE` (days since 1970-01-01) to the current row.
+    pub fn append_date(&mut self, days: i32) -> Result<(), AppendError> {
+        self.0.append_date(days)
+    }
+
+    /// Appends a `TIME` (microseconds since midnight) to the current row.
+    pub fn append_time(&mut self, micros: i64) -> Result<(), AppendError> {
+        self.0.append_time(micros)
+    }
+
+    /// Appends a `TIMESTAMP` (microseconds since Unix epoch) to the current row.
+    pub fn append_timestamp(&mut self, micros: i64) -> Result<(), AppendError> {
+        self.0.append_timestamp(micros)
+    }
+
+    /// Appends an `INTERVAL` to the current row.
+    pub fn append_interval(&mut self, value: DuckInterval) -> Result<(), AppendError> {
+        self.0.append_interval(value)
+    }
+
+    /// Appends an arbitrary [`Value`] to the current row.
+    pub fn append_value(&mut self, value: &Value) -> Result<(), AppendError> {
+        self.0.append_value(value)
+    }
+}
+
 impl Appender {
     // ── Row-at-a-time appends ───────────────────────────────────────────
 
@@ -51,7 +106,7 @@ impl Appender {
     /// is closed or poisoned, or when a row appended by hand is still open.
     pub fn row<F>(&self, append: F) -> Result<(), AppendError>
     where
-        F: FnOnce(&Self) -> Result<(), AppendError>,
+        F: FnOnce(&mut RowWriter<'_>) -> Result<(), AppendError>,
     {
         self.usable()?;
         if self.column.get() != 0 {
@@ -62,7 +117,8 @@ impl Appender {
             )));
         }
         let unwinding = PoisonOnUnwind(self);
-        let result = append(self).and_then(|()| self.end_row());
+        let mut writer = RowWriter(self);
+        let result = append(&mut writer).and_then(|()| self.end_row());
         core::mem::forget(unwinding);
         if result.is_err() && self.column.get() != 0 {
             self.lifecycle.set(Lifecycle::Poisoned);

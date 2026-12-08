@@ -82,6 +82,12 @@ impl AggregateFunctionBuilder {
 
         // SAFETY: duckdb_create_aggregate_function allocates a new function handle.
         let mut func = unsafe { duckdb_create_aggregate_function() };
+        if func.is_null() {
+            return Err(ExtensionError::new(format!(
+                "duckdb_create_aggregate_function returned null for '{}'",
+                self.name.to_string_lossy()
+            )));
+        }
 
         // SAFETY: func is a valid newly created function handle.
         unsafe {

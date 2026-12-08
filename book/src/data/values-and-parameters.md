@@ -120,7 +120,7 @@ The integer (except `as_u128`), float, bool and string getters have an
 #     duckdb_data_chunk, duckdb_function_info, duckdb_init_info, duckdb_vector, idx_t};
 # use quack_rs::prelude::*;
 # // Values are DuckDB objects: fill the dispatch table first.
-# std::mem::forget(quack_rs::testing::InMemoryDb::open().unwrap());
+# std::mem::forget(quack_rs_tools::testing::InMemoryDb::open().unwrap());
 # let val = Value::null_value();
 let timeout = val.as_i64_or(30);       // 30 if NULL, absent, or not a number
 let host = val.as_str_or("localhost");  // "localhost" if NULL or absent
@@ -186,7 +186,7 @@ other scalar constructors are infallible, with two exceptions that return
 #     duckdb_data_chunk, duckdb_function_info, duckdb_init_info, duckdb_vector, idx_t};
 # use quack_rs::prelude::*;
 # // Values are DuckDB objects: fill the dispatch table first.
-# std::mem::forget(quack_rs::testing::InMemoryDb::open().unwrap());
+# std::mem::forget(quack_rs_tools::testing::InMemoryDb::open().unwrap());
 let noon = Value::time(12 * 3_600 * 1_000_000)?;
 assert!(Value::time(-1).is_err());
 # assert_eq!(noon.as_time(), Some(12 * 3_600 * 1_000_000));

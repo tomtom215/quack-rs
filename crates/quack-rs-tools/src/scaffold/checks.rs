@@ -6,12 +6,12 @@
 //! What [`generate_scaffold`][super::generate_scaffold] checks before it
 //! writes anything, and the warnings it gives about values it accepts.
 
-use quack_rs::error::ExtensionError;
 use crate::validate::platform::{
     platforms_in_group, DUCKDB_CI_PLATFORMS, DUCKDB_OPT_IN_PLATFORMS, DUCKDB_PLATFORM_GROUPS,
 };
 use crate::validate::spdx::check_spdx_expression;
 use crate::validate::{validate_community_extension_name, validate_semver};
+use quack_rs::error::ExtensionError;
 
 use super::{pins_bindings, ScaffoldConfig};
 
@@ -207,9 +207,10 @@ fn validate_target_duckdb_version(config: &ScaffoldConfig) -> Result<(), Extensi
         return Err(ExtensionError::new(format!(
             "with use_unstable_c_api = true the extension is stamped C_STRUCT_UNSTABLE, and \
              DuckDB {version} loads such a binary only through the C API v2 entry point \
-             (<name>_init_c_api_v2), which quack-rs does not generate. Set \
+             (<name>_init_c_api_v2), which the V1 scaffold template does not emit (quack-rs \
+             provides `v2_entry_point!` only behind the opt-in `capi-v2-unstable` feature). Set \
              use_unstable_c_api = false and target_duckdb_version = {api_1_5_6:?}: DuckDB \
-             v1.5.6 and v2.0.0 load that, duckdb-1-5 features included."
+             v1.5.6 and v2.0.x load that, duckdb-1-5 features included."
         )));
     }
 
@@ -301,7 +302,7 @@ fn validate_git_ref(git_ref: &str) -> Result<(), ExtensionError> {
 /// The `libduckdb-sys` version requirement that compiles against exactly the
 /// `DuckDB` release `target` (`vX.Y.Z`), for a build that [pins its
 /// bindings](pins_bindings). Only 1.x targets reach it: a 2.x one is refused
-/// before (`C_STRUCT_UNSTABLE` cannot load into 2.x, and C API v1.5.6 maps to
+/// before (the V1 scaffold refuses `C_STRUCT_UNSTABLE` on 2.x, and C API v1.5.6 maps to
 /// the v1.5.6 bindings).
 ///
 /// `libduckdb-sys` numbers its releases after the `DuckDB` release whose

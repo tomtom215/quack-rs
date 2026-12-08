@@ -52,9 +52,9 @@ use quack_rs::data_chunk::DataChunk;
 use quack_rs::datetime;
 use quack_rs::query::{query, QueryResult};
 use quack_rs::scalar::{ScalarFn, ScalarFunctionBuilder};
-use quack_rs_tools::testing::InMemoryDb;
 use quack_rs::types::{LogicalType, NullHandling, TypeId};
 use quack_rs::vector::{VectorReader, VectorWriter};
+use quack_rs_tools::testing::InMemoryDb;
 
 /// Installs the extensions the tests need, once per process, before any other
 /// fixture goes on.
@@ -127,7 +127,7 @@ impl Fixture {
         self.db
     }
 
-    fn query(&self, sql: &str) -> QueryResult {
+    fn query(&self, sql: &str) -> QueryResult<'static> {
         // SAFETY: `self.con` is open for this fixture's lifetime.
         unsafe { query(self.con, sql) }.unwrap_or_else(|e| panic!("{sql}: {e}"))
     }
@@ -2098,11 +2098,10 @@ fn the_virtual_file_system_round_trips_a_file() {
 
     {
         let handle = fs
-            .open(&c_path, &FileOpenOptions::write_create())
+            .open(&c_path, &FileOpenOptions::write_create_new())
             .expect("open for write");
         handle.write_all(&payload).expect("write_all");
-        handle.sync().expect("sync");
-        handle.close().expect("close");
+        handle.sync_and_close().expect("sync_and_close");
     }
 
     // Whole-file read.
@@ -3741,40 +3740,19 @@ fn the_instance_cache_shares_one_database() {
     let c_path = std::ffi::CString::new(path.to_str().expect("utf-8")).expect("no interior NUL");
 
     let cache = InstanceCache::new();
-    // `get_or_create` is safe — it takes a `&CStr` and an `Option<&DbConfig>`,
-    // so there is no raw pointer for the caller to get wrong.
+    // `get_or_create` returns an RAII `OwnedDatabase` that closes on drop.
     let first = cache.get_or_create(&c_path, None).expect("open");
     let second = cache.get_or_create(&c_path, None).expect("reopen");
 
     // Written through one handle, visible through the other — that is what
     // "same instance" means, and comparing raw pointers would not prove it.
-    let mut con: duckdb_connection = std::ptr::null_mut();
-    // SAFETY: `first` is an open database.
-    unsafe {
-        assert_eq!(
-            libduckdb_sys::duckdb_connect(first, &raw mut con),
-            DuckDBSuccess
-        );
-    }
-    // SAFETY: `con` is open.
-    unsafe {
-        quack_rs::query::query(
-            con,
-            "CREATE TABLE shared (n INTEGER); INSERT INTO shared VALUES (7)",
-        )
-    }
-    .expect("write through the first handle");
+    let con = first.connect().expect("connect first");
+    con.query("CREATE TABLE shared (n INTEGER); INSERT INTO shared VALUES (7)")
+        .expect("write through the first handle");
 
-    let mut con2: duckdb_connection = std::ptr::null_mut();
-    // SAFETY: `second` is an open database.
-    unsafe {
-        assert_eq!(
-            libduckdb_sys::duckdb_connect(second, &raw mut con2),
-            DuckDBSuccess
-        );
-    }
-    // SAFETY: `con2` is open.
-    let mut result = unsafe { quack_rs::query::query(con2, "SELECT n FROM shared") }
+    let con2 = second.connect().expect("connect second");
+    let mut result = con2
+        .query("SELECT n FROM shared")
         .expect("read through the second handle");
     let chunk = result.next_chunk().expect("fetch").expect("one chunk");
     // SAFETY: INTEGER column, row 0.
@@ -3782,15 +3760,10 @@ fn the_instance_cache_shares_one_database() {
 
     drop(chunk);
     drop(result);
-    // SAFETY: both connections and databases are live and closed in order.
-    unsafe {
-        libduckdb_sys::duckdb_disconnect(&raw mut con);
-        libduckdb_sys::duckdb_disconnect(&raw mut con2);
-        let mut a = first;
-        let mut b = second;
-        libduckdb_sys::duckdb_close(&raw mut a);
-        libduckdb_sys::duckdb_close(&raw mut b);
-    }
+    drop(con);
+    drop(con2);
+    drop(first);
+    drop(second);
 }
 
 // ---------------------------------------------------------------------------
@@ -4308,7 +4281,7 @@ fn every_typed_bind_reaches_duckdb_with_the_right_width() {
         fx: &Fixture,
         expected: &str,
         bind: impl Fn(
-            &quack_rs::query::PreparedStatement,
+            &quack_rs::query::PreparedStatement<'_>,
         ) -> Result<(), quack_rs::error::ExtensionError>,
     ) {
         // SAFETY: `con` is open.
@@ -5403,7 +5376,7 @@ mod arrow_interop {
     use std::ffi::CString;
 
     /// Every column of a result, as `(name, logical type)`, in order.
-    fn columns(result: &QueryResult) -> Vec<(String, LogicalType)> {
+    fn columns(result: &QueryResult<'_>) -> Vec<(String, LogicalType)> {
         (0..result.column_count())
             .map(|i| {
                 (
@@ -6350,3 +6323,10 @@ mod lifecycle_gaps;
 
 #[path = "ffi_roundtrip/connection_registrar.rs"]
 mod connection_registrar;
+
+#[path = "ffi_roundtrip/database_task_profiling.rs"]
+mod database_task_profiling;
+
+#[cfg(feature = "duckdb-1-5")]
+#[path = "ffi_roundtrip/log_storage_and_config_logical.rs"]
+mod log_storage_and_config_logical;

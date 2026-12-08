@@ -1,6 +1,6 @@
 # Project Scaffold
 
-`quack_rs::scaffold::generate_scaffold` generates every file of a new DuckDB community
+`quack_rs_tools::scaffold::generate_scaffold` generates every file of a new DuckDB community
 extension project in Rust — `Cargo.toml`, `Makefile`, CI workflows, `description.yml`, an
 example function and its tests, a README, the license text and a `cargo-deny` configuration
 — from a single function call, and the `quack_scaffold` command does the same from the
@@ -46,7 +46,7 @@ project should live in — writing them relative to the current directory would
 overwrite whatever `Cargo.toml` and `src/lib.rs` are already there.
 
 ```rust,no_run
-use quack_rs::scaffold::{ScaffoldConfig, generate_scaffold};
+use quack_rs_tools::scaffold::{ScaffoldConfig, generate_scaffold};
 use std::path::Path;
 
 fn main() {
@@ -88,7 +88,7 @@ warnings.
 ### The `quack_scaffold` command
 
 ```bash
-cargo install quack-rs --bin quack_scaffold     # once (0.20.0 or later)
+cargo install quack-rs-tools --bin quack_scaffold     # once (0.21.0 or later)
 quack_scaffold my_extension \
     --description "What the extension does" \
     --maintainer "Your Name" \
@@ -142,7 +142,7 @@ there.
 | `excluded_platforms` | `Vec<String>` | Platforms the community build skips, written to `description.yml` and the distribution workflow alike. Defaults to `DEFAULT_EXCLUDED_PLATFORMS` (Wasm and MinGW). An entry that excludes nothing is refused: the community build compares exact names, so a platform group such as `wasm` (the error lists its platforms), a retired platform or a name it does not build is an error |
 | `git_ref` | `String` | `repo.ref` — **a commit hash** (or tag), not a branch. Defaults to `REF_PLACEHOLDER` so it cannot be submitted unset |
 | `target_duckdb_version` | `String` | Written as `TARGET_DUCKDB_VERSION` in the Makefile. Without `use_unstable_c_api`, the C API version: `DUCKDB_API_VERSION` (`v1.2.0`, the default) or `DUCKDB_API_VERSION_1_5_6` (`v1.5.6`) for an extension that enables `duckdb-1-5` / `duckdb-1-5-3` / `duckdb-1-5-4`; `v1.5.6` pins `libduckdb-sys` to `~1.10506.0` and loads into DuckDB 1.5.6 and 2.0.0. With `use_unstable_c_api`, an exact DuckDB 1.x release such as `v1.5.5` |
-| `use_unstable_c_api` | `bool` | Stamps `C_STRUCT_UNSTABLE`, pinning the binary to the one DuckDB 1.x release in `target_duckdb_version`. DuckDB 2.0 cannot load such a binary, and 2.x releases are refused. Defaults to `false` |
+| `use_unstable_c_api` | `bool` | Stamps `C_STRUCT_UNSTABLE`, pinning the binary to the one DuckDB 1.x release in `target_duckdb_version`. DuckDB 2.0 routes `C_STRUCT_UNSTABLE` to C API v2 (`<name>_init_c_api_v2`, behind `capi-v2-unstable` / `v2_entry_point!`) rather than V1's `<name>_init_c_api`, so the V1 scaffold refuses 2.x releases. Defaults to `false` |
 
 ---
 
@@ -216,7 +216,7 @@ the Cargo package version (`v0.1.0`). `make EXTENSION_VERSION=v0.1.0 configure`
 sets one explicitly. The value is cached, so run `make clean_all configure` after
 committing or tagging.
 
-The project declares `rust-version` (quack-rs's MSRV, 1.86.0; for DuckDB 2.0,
+The project declares `rust-version` (quack-rs's MSRV, 1.88.0; for DuckDB 2.0,
 extension-ci-tools pins Rust 1.97.1 on Windows and WebAssembly and uses the current
 stable on Linux and macOS) and uses `resolver = "3"`, so
 `cargo` resolves dependencies that build on that release; the generated CI's
@@ -251,11 +251,9 @@ places, and push to GitHub — CI runs automatically.
   BSD-2-Clause, BSD-3-Clause, ISC, 0BSD, MIT-0 and Unlicense. An expression gets one
   `LICENSE-<name>` file per license (`MIT OR Apache-2.0` gives `LICENSE-MIT` and
   `LICENSE-APACHE`); any other license gets a `LICENSE.TODO` that names the text to add.
-- **`deny.toml`** configures `cargo deny check`. It ignores RUSTSEC-2026-0367, -0368 and -0369,
-  each with a reason: they concern the `zip` crate before 9, which is only a build-script
-  dependency of `libduckdb-sys` up to 1.10506.0, the release Cargo resolves for
-  `rust-version = 1.86`. It also allows the licenses of the dependency graph and the
-  project's own.
+- **`deny.toml`** configures `cargo deny check`. With MSRV `1.88.0` and `libduckdb-sys`
+  `>= 1.20001.0`, `[advisories].ignore` starts empty. It also allows the licenses of the
+  dependency graph and the project's own.
 - **`extension-ci.yml`** sets `permissions: contents: read`, checks out with
   `persist-credentials: false`, and pins `Swatinem/rust-cache` and `dtolnay/rust-toolchain`
   to commit hashes.
@@ -289,7 +287,7 @@ everything), or in a generated project remove the platform from both
 it builds:
 
 ```rust
-use quack_rs::scaffold::ScaffoldConfig;
+use quack_rs_tools::scaffold::ScaffoldConfig;
 
 // Build Wasm too; keep only MinGW excluded.
 let config = ScaffoldConfig {
@@ -298,6 +296,6 @@ let config = ScaffoldConfig {
 };
 ```
 
-Validate individual platform names with `quack_rs::validate::validate_platform`, or a
+Validate individual platform names with `quack_rs_tools::validate::validate_platform`, or a
 semicolon-delimited string (as used in `description.yml`) with
-`quack_rs::validate::validate_excluded_platforms_str`.
+`quack_rs_tools::validate::validate_excluded_platforms_str`.

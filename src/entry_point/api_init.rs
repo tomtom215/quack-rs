@@ -87,6 +87,7 @@ use core::cell::{Cell, RefCell};
 use core::ffi::{c_char, c_void, CStr};
 use core::mem::{offset_of, size_of, transmute};
 use core::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
 
 use libduckdb_sys::{
     duckdb_ext_api_v1, duckdb_extension_access, duckdb_extension_info, duckdb_rs_extension_api_init,
@@ -123,7 +124,7 @@ fn guaranteed_slots_for(api_version: &str) -> usize {
 // otherwise read the wrong memory without a diagnostic.
 const _: () = {
     assert!(size_of::<Slot>() == size_of::<*const c_void>());
-    assert!(size_of::<duckdb_ext_api_v1>() % size_of::<Slot>() == 0);
+    assert!(size_of::<duckdb_ext_api_v1>().is_multiple_of(size_of::<Slot>()));
     assert!(
         offset_of!(duckdb_ext_api_v1, duckdb_library_version)
             == LIBRARY_VERSION_SLOT * size_of::<Slot>()
@@ -156,6 +157,10 @@ thread_local! {
     /// to report once the bindings return.
     static REFUSAL: RefCell<Option<String>> = const { RefCell::new(None) };
 }
+
+/// Serializes concurrent calls to `duckdb_rs_extension_api_init`, which writes
+/// `libduckdb-sys`'s process-wide `static mut` dispatch table (`FFI-06`).
+static INIT_LOCK: Mutex<()> = Mutex::new(());
 
 /// The engine image whose function pointers `libduckdb-sys`'s process-wide
 /// dispatch table holds: the address of its `duckdb_open` (slot 0), recorded
@@ -239,6 +244,9 @@ pub(super) unsafe fn init_dispatch_table(
     api_version: &str,
     policy: AbiPolicy,
 ) -> Result<bool, String> {
+    let _guard = INIT_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let unknown_slots = if policy == AbiPolicy::Strict {
         guaranteed_slots_for(api_version)
     } else {
@@ -304,9 +312,38 @@ unsafe extern "C" fn bounded_get_api(
     // Decide before publishing: a null table makes the bindings return
     // `Ok(false)` without storing a pointer, so a refused engine leaves the
     // process's dispatch table as it was.
+    let engine_slots = engine_table_slots(version.as_deref(), context.unknown_slots);
+    let compiled = abi::compiled_slot_count();
+    let copied = engine_slots.min(compiled);
+    let required = abi::min_required_slots(compiled);
+
     let refused = context
         .policy
         .and_then(|policy| refusal(policy, version.as_deref()))
+        .or_else(|| {
+            if context.policy == Some(AbiPolicy::Strict)
+                && abi::uses_unstable_api()
+                && copied < required
+            {
+                let advice = if required > 546 {
+                    "This build enables `duckdb-2-0`, which requires DuckDB 2.0.0+ (548 slots); \
+                     disable `duckdb-2-0` to load on DuckDB 1.5.6 (546 slots), or upgrade \
+                     quack-rs so this engine release is verified."
+                } else {
+                    "Request C API version `v1.5.6` via `EntryPointOptions::api_version(\"v1.5.6\")` \
+                     (or `DUCKDB_API_VERSION_1_5_6`), or upgrade quack-rs so this engine release \
+                     is verified."
+                };
+                Some(format!(
+                    "DuckDB C extension API table truncated: only {copied} of {required} \
+                     required slots are guaranteed for the requested C API version (engine \
+                     reports '{}'). {advice}",
+                    version.as_deref().unwrap_or("<unavailable>")
+                ))
+            } else {
+                None
+            }
+        })
         .or_else(|| {
             // SAFETY: slot 0 (`duckdb_open`) is inside the stable prefix.
             let open = unsafe { table.read() };
@@ -318,9 +355,7 @@ unsafe extern "C" fn bounded_get_api(
         return core::ptr::null();
     }
 
-    let engine_slots = engine_table_slots(version.as_deref(), context.unknown_slots);
-    let compiled = abi::compiled_slot_count();
-    let copied = engine_slots.min(compiled);
+    abi::record_cached_engine_version(version.as_deref());
 
     PADDED
         .try_with(|padded| {

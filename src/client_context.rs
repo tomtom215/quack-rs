@@ -25,6 +25,7 @@ use libduckdb_sys::{
 };
 
 use crate::catalog::Catalog;
+use crate::config_option::ConfigOptionScope;
 use crate::error::ExtensionError;
 use crate::value::Value;
 
@@ -44,29 +45,26 @@ use crate::value::Value;
 ///
 /// # Threads
 ///
-/// A `ClientContext` is [`Send`]: it may be moved to, used on and dropped on
-/// another thread — into a table function's bind data, for one, to open
-/// files in `init` or `scan`, where the C API has no client context of its
-/// own. It is not [`Sync`]; data that several scan threads read at once
-/// needs it behind a [`Mutex`](std::sync::Mutex).
+/// A `ClientContext` is **neither [`Send`] nor [`Sync`]**: it wraps a
+/// non-owning reference to the connection's `duckdb::ClientContext`, and
+/// `from_connection` does not require exclusive access to the connection.
+/// Moving a context to another thread while the connection is still used on
+/// the original thread can race on mutable connection state (such as
+/// `ClientConfig::set_variables`). Keep each `ClientContext` on the thread
+/// that obtained it:
+///
+/// ```rust,compile_fail
+/// fn assert_send<T: Send>() {}
+/// assert_send::<quack_rs::client_context::ClientContext>();
+/// ```
+///
+/// ```rust,compile_fail
+/// fn assert_sync<T: Sync>() {}
+/// assert_sync::<quack_rs::client_context::ClientContext>();
+/// ```
 pub struct ClientContext {
     ctx: duckdb_client_context,
 }
-
-// SAFETY: a `duckdb_client_context` is a heap `CClientContextWrapper {
-// ClientContext &context; }` (`capi_internal.hpp`, 1.5.6 and 2.0.0): one
-// reference, no thread-bound state, and `duckdb_destroy_client_context` only
-// deletes the wrapper. The `ClientContext` it refers to is the connection's,
-// which `DuckDB`'s executor threads all use while a query runs; the calls this
-// type makes (`get_catalog`, `get_config_option`, `get_connection_id`, and
-// `get_file_system` from `FileSystem::from_client_context`) read through it.
-// The only thread-local state on those paths is the per-thread settings
-// cache (1.5.5+), which is keyed by the settings' owner and version and so
-// answers correctly on any thread — the argument `OwnedConnection`'s `Send`
-// rests on too. The lifetime rule above is unchanged by a move. `Sync` is not implemented: this type does not
-// claim those calls are safe from two threads at the same moment. The live
-// test `a_client_context_is_used_and_dropped_on_another_thread` moves one.
-unsafe impl Send for ClientContext {}
 
 impl ClientContext {
     /// Obtain a client context from a `duckdb_connection`.
@@ -137,10 +135,44 @@ impl ClientContext {
         }
     }
 
+    /// Retrieves a configuration option's typed [`Value`] and effective
+    /// [`ConfigOptionScope`] by name.
+    ///
+    /// Unlike [`config_option`][Self::config_option], this preserves the
+    /// option's native `DuckDB` type (including SQL `NULL` values, which are
+    /// returned as `Some((val, scope))` where `val.is_sql_null()` is `true`)
+    /// and reports which scope the setting was resolved from.
+    ///
+    /// Returns `None` if `DuckDB` reports no value for `name` or an invalid
+    /// scope.
+    ///
+    /// **Same missing-setting caveat as [`config_option`][Self::config_option]:**
+    /// do not call this on an option name that may not exist against a
+    /// debug-assertion build of `DuckDB`.
+    #[must_use]
+    pub fn config_option_value(&self, name: &CStr) -> Option<(Value, ConfigOptionScope)> {
+        let mut scope: duckdb_config_option_scope = 0;
+        // SAFETY: self.ctx is valid.
+        let raw = unsafe {
+            duckdb_client_context_get_config_option(self.ctx, name.as_ptr(), &raw mut scope)
+        };
+        if raw.is_null() {
+            return None;
+        }
+        // SAFETY: `duckdb_client_context_get_config_option` returns an owned
+        // `duckdb_value`; `Value` destroys it on drop.
+        let value = unsafe { Value::from_raw(raw) };
+        let parsed_scope = ConfigOptionScope::from_raw(scope)?;
+        Some((value, parsed_scope))
+    }
+
     /// Retrieves a configuration option value by name, rendered as text.
     ///
     /// Returns `None` when the option does not exist **or its value is SQL
-    /// `NULL`** — the two are not distinguished. Several built-in settings are
+    /// `NULL`** — the two are not distinguished. Use
+    /// [`config_option_value`][Self::config_option_value] if you need to
+    /// distinguish SQL `NULL`, preserve the typed [`Value`], or inspect the
+    /// [`ConfigOptionScope`]. Several built-in settings are
     /// `NULL` until set (`enable_profiling`, for one), and so is an extension
     /// option after `SET my_option = NULL`. `DuckDB`'s `duckdb_get_varchar`
     /// throws on a `NULL` value from inside the C API, which used to abort the
@@ -208,9 +240,11 @@ impl ClientContext {
 
 impl Drop for ClientContext {
     fn drop(&mut self) {
-        // SAFETY: self.ctx was obtained from a valid `DuckDB` API call.
-        unsafe {
-            duckdb_destroy_client_context(&raw mut self.ctx);
+        if !self.ctx.is_null() {
+            // SAFETY: self.ctx was obtained from a valid `DuckDB` API call.
+            unsafe {
+                duckdb_destroy_client_context(&raw mut self.ctx);
+            }
         }
     }
 }

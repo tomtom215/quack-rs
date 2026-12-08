@@ -411,12 +411,14 @@ Functions](../functions/copy-functions.md#options)).
 
 ### DuckDB 2.0's C API v2 offers what v1 cannot
 
-DuckDB 2.0.0 ships a second C API, `duckdb_extension_v2.h` / `duckdb_v2.h`, with
+DuckDB 2.0.x ships a second C API, `duckdb_extension_v2.h` / `duckdb_v2.h`, with
 no stable surface yet: a binary built against it loads only into the exact
 DuckDB release it was built for, and DuckDB 2.0 sends every
-`C_STRUCT_UNSTABLE` binary to its `<name>_init_c_api_v2` entry point. quack-rs
-does not generate that entry point, so none of the following is available
-through it. Every name below exists in the 2.0.0 `duckdb_v2.h` /
+`C_STRUCT_UNSTABLE` binary to its `<name>_init_c_api_v2` entry point. Since 0.21.0,
+quack-rs provides an opt-in minimal C API v2 entry-point and handle scaffold
+(`quack_rs::v2` / `v2_entry_point!`) behind the `capi-v2-unstable` feature, but it
+does not wrap the ~860 `duckdb_v2_*` function APIs, so none of the following has
+safe quack-rs builders yet. Every name below exists in the 2.0.0 `duckdb_v2.h` /
 `duckdb_extension_v2.h` and none exists in the v1 headers (checked by `grep`
 against the headers of the 2.0.0 release archive); the v2 API has about 860
 `duckdb_v2_*` declarations, and this list is the part an author of the extension kinds
@@ -658,7 +660,7 @@ is gated with it so that one feature covers both values. Keeping them out of
 
 ```toml
 [dependencies]
-quack-rs = { version = "0.20", features = ["duckdb-1-5-3"] }
+quack-rs = { version = "0.21", features = ["duckdb-1-5-3"] }
 ```
 
 Neither type yet has dedicated `VectorReader`/`VectorWriter` helpers; access

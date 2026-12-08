@@ -96,7 +96,7 @@ does not). On an idle connection outside a query, there is none:
 # use quack_rs::catalog::CatalogEntryType;
 # use quack_rs::client_context::ClientContext;
 # use quack_rs::query::OwnedConnection;
-# std::mem::forget(quack_rs::testing::InMemoryDb::open().unwrap());
+# std::mem::forget(quack_rs_tools::testing::InMemoryDb::open().unwrap());
 # let mut db = std::ptr::null_mut();
 # unsafe { assert_eq!(libduckdb_sys::duckdb_open(std::ptr::null(), &mut db), libduckdb_sys::DuckDBSuccess); }
 # let con = unsafe { OwnedConnection::open(db) }.unwrap();
@@ -153,7 +153,7 @@ exception cross into Rust and abort the process. `get_entry` (and the underlying
 # use quack_rs::catalog::CatalogEntryType;
 # use quack_rs::client_context::ClientContext;
 # use quack_rs::query::OwnedConnection;
-# std::mem::forget(quack_rs::testing::InMemoryDb::open().unwrap());
+# std::mem::forget(quack_rs_tools::testing::InMemoryDb::open().unwrap());
 # let mut db = std::ptr::null_mut();
 # unsafe { assert_eq!(libduckdb_sys::duckdb_open(std::ptr::null(), &mut db), libduckdb_sys::DuckDBSuccess); }
 # let con = unsafe { OwnedConnection::open(db) }.unwrap();

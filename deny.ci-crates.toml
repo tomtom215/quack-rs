@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: MIT
 #
-# cargo-deny configuration for the repository's other dependency graphs:
-# examples/hello-ext, fuzz, book/doctest (and benches/engine, which has no
-# committed lockfile). `deny.toml` is written for the published crate and is
+# cargo-deny configuration for the repository's auxiliary dependency graphs:
+# examples/hello-ext, fuzz, book/doctest, and benches/engine (all four carry
+# committed Cargo.lock files). `deny.toml` is written for the workspace crates and is
 # deliberately strict (`unused-allowed-license = "deny"`), which cannot hold for
 # graphs with a different set of licenses. Differences, and why:
 #
@@ -11,7 +11,7 @@
 # - An unused allowed license is not an error here.
 # - Crates marked `publish = false` need no license field (doctest, bench).
 #
-#   for m in examples/hello-ext fuzz book/doctest; do
+#   for m in examples/hello-ext fuzz book/doctest benches/engine; do
 #     cargo deny --manifest-path $m/Cargo.toml --config deny.ci-crates.toml check
 #   done
 #

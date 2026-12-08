@@ -168,6 +168,10 @@ on:
   pull_request:
   workflow_dispatch:
 
+# Minimal read-only default permissions; the reusable workflow requests only what it needs.
+permissions:
+  contents: read
+
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}-${{ github.head_ref || '' }}-${{ github.base_ref || '' }}-${{ github.ref != 'refs/heads/main' || github.sha }}
   cancel-in-progress: true
@@ -175,6 +179,8 @@ concurrency:
 jobs:
   duckdb-stable-build:
     name: Build extension binaries
+    # Tracks DuckDB's extension-ci-tools release branch (matching duckdb/community-extensions);
+    # for hardened release repositories, pin `@<commit-sha> # @@CI_TOOLS_REF@@` instead.
     uses: duckdb/extension-ci-tools/.github/workflows/_extension_distribution.yml@@@CI_TOOLS_REF@@
     with:
       duckdb_version: @@DUCKDB_VERSION@@

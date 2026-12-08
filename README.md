@@ -9,7 +9,7 @@
     <a href="https://crates.io/crates/quack-rs"><img src="https://img.shields.io/crates/v/quack-rs.svg" alt="Crates.io"></a>
     <a href="https://quack-rs.com/"><img src="https://img.shields.io/badge/docs-book-blue.svg" alt="Documentation"></a>
     <a href="https://opensource.org/licenses/MIT"><img src="https://img.shields.io/badge/License-MIT-yellow.svg" alt="License: MIT"></a>
-    <a href="https://blog.rust-lang.org/2025/04/03/Rust-1.86.0/"><img src="https://img.shields.io/badge/MSRV-1.86.0-blue.svg" alt="MSRV: 1.86.0"></a>
+    <a href="https://blog.rust-lang.org/2025/06/26/Rust-1.88.0/"><img src="https://img.shields.io/badge/MSRV-1.88.0-blue.svg" alt="MSRV: 1.88.0"></a>
   </p>
   <p>
     <a href="https://quack-rs.com/">Book</a> &nbsp;·&nbsp;
@@ -52,9 +52,11 @@ has the list).
 - **A load-time ABI check.** The extension compares the C API layout it was
   built against with the one the running DuckDB hands it and, by default,
   refuses to load on a mismatch.
-- **Community-extension tooling.** A project scaffold, runtime validators for
-  `description.yml`, names, versions and platforms, and an `append_metadata`
-  binary that writes the footer DuckDB requires.
+- **Community-extension tooling (`quack-rs-tools`).** Companion workspace crate
+  shipping the project scaffold (`quack_scaffold`), `description.yml` / name /
+  SPDX / platform validators, `append_metadata`, `AggregateTestHarness`, mock
+  vectors, and `InMemoryDb` — keeping production extension builds pure Rust with
+  zero tooling bloat.
 
 ## Quick Start
 
@@ -67,7 +69,7 @@ name = "my_extension"
 version = "0.1.0"
 edition = "2021"
 # With resolver 3, Cargo picks versions that build on this.
-rust-version = "1.86"
+rust-version = "1.88"
 resolver = "3"
 
 [lib]
@@ -76,7 +78,7 @@ name = "my_extension"
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-quack-rs = "0.20"
+quack-rs = "0.21"
 
 [dependencies.libduckdb-sys]
 version = ">=1.4.4, <1.20100"
@@ -132,14 +134,12 @@ entry_point!(my_extension_init_c_api, |con| register(con));
 
 **3. Build, stamp and load.** DuckDB refuses to `LOAD` a bare shared library,
 so append the metadata footer first. `--duckdb-version` is the C API version
-(`v1.2.0`), not a DuckDB release (Pitfall P2). Installing `append_metadata`
-needs Rust 1.88 or newer, because `cargo install` resolves the newest
-`libduckdb-sys`, which requires it; use `cargo +stable install` if your
-project pins an older toolchain. Your extension itself still builds on 1.86.
+(`v1.2.0`), not a DuckDB release (Pitfall P2). `append_metadata` ships in the
+companion `quack-rs-tools` crate (MSRV 1.88.0).
 
 ```shell
 cargo build --release
-cargo install quack-rs --bin append_metadata
+cargo install quack-rs-tools --bin append_metadata
 append_metadata target/release/libmy_extension.so \
     my_extension.duckdb_extension \
     --abi-type C_STRUCT --extension-version v0.1.0 \
@@ -174,17 +174,17 @@ line. Checked against the published sources of `duckdb` and
 
 | | quack-rs | `duckdb` + macros | template + `duckdb-neo` |
 |---|---|---|---|
-| C API | v1, stable | v1 by default; v2 behind the macros' `neo` feature | v2, unstable |
-| Binary loads in | every DuckDB 1.4.4 to 2.0.x (default features; tested to 2.0.0) | as quack-rs: set by the C API v1 stamp | the one DuckDB release it was built for (the template's `Makefile` says so) |
-| Wraps | scalar, aggregate, table, cast, copy, replacement scan; macros | scalar and table functions | scalar, aggregate, table, cast, copy, macro and pragma functions; scans, types, options, log sinks |
+| C API | v1 (100% v2.0.1 parity, stable); opt-in v2 scaffold (`capi-v2-unstable`) | v1 by default; v2 behind the macros' `neo` feature | v2, unstable |
+| Binary loads in | every DuckDB 1.4.4 to 2.0.x (default features; tested through 2.0.1 LTS) | as quack-rs: set by the C API v1 stamp | the one DuckDB release it was built for (the template's `Makefile` says so) |
+| Wraps | scalar, aggregate, table, cast, copy, replacement scan; macros; profiling, log storage, task state, pending results | scalar and table functions | scalar, aggregate, table, cast, copy, macro and pragma functions; scans, types, options, log sinks |
 | Status | pre-1.0 (see Status) | the `duckdb` crate | `duckdb-neo` calls itself experimental |
 
 Use `duckdb-neo` if you target DuckDB 2.0 and later only and want upstream's
-wrapper, or need what only the v2 API offers (pragma functions, for one).
+wrapper, or need what only the full v2 API offers (pragma functions, for one).
 Use quack-rs if one binary has to load across DuckDB releases, or if you need
-aggregate, cast, copy or replacement-scan functions on the stable API.
-quack-rs does not generate the C API v2 entry point, and will not until DuckDB
-declares part of that API stable.
+aggregate, cast, copy or replacement-scan functions on the stable API; enable
+the opt-in `capi-v2-unstable` feature (`quack_rs::v2`) if you want a minimal
+entry-point and handle scaffold on DuckDB 2.0's unstable v2 ABI (`C_STRUCT_UNSTABLE`).
 
 ## Status
 
@@ -209,30 +209,28 @@ far:
   document or work around are listed under
   [Known Limitations](https://quack-rs.com/reference/known-limitations.html).
 - **What CI checks.** Every pull request runs the full test suite against a real
-  DuckDB (1.5.6) on Linux, macOS and Windows; the suite again against DuckDB
-  1.4.4, 1.4.5, 1.5.0, 1.5.3, 1.5.4 and 1.5.5; the unit tests on wasm32;
-  the suite against DuckDB 2.0.0 with the DuckDB 2.0 bindings;
-  AddressSanitizer; and a load test of a built extension into DuckDB 1.4.4,
-  1.5.0, 1.5.5, 1.5.6, 2.0.0 and the latest release.
+  DuckDB (2.0.1 LTS) on Linux, macOS and Windows; the suite again against DuckDB
+  1.4.4, 1.4.5, 1.5.0, 1.5.3, 1.5.4, 1.5.5, 1.5.6 and 2.0.0; the unit tests on
+  wasm32; AddressSanitizer + LeakSanitizer; a live `capi-v2-unstable` load probe
+  into DuckDB 2.0.1; and a load test of a built extension into DuckDB 1.4.4,
+  1.5.0, 1.5.5, 1.5.6, 2.0.0, 2.0.1 and the latest release.
 
 If you ship an extension built on it, test it end to end against every DuckDB
 release you support.
 
 ## Supported versions
 
-- **DuckDB:** with the default features, 1.4.4 through 2.0.x (the tests ran
-  against 2.0.0, the newest release when 0.20.0 was published). With a
-  `duckdb-1-5*` feature, only the releases whose C API layout quack-rs has
-  verified: 1.5.6, 2.0.0 and 2.0.1. Any other release, a future 2.0.2 included, is
-  refused at `LOAD` (see below).
+- **DuckDB:** with the default features, 1.4.4 through 2.0.x (tested through
+  2.0.1 LTS). With a `duckdb-1-5*` feature, only the releases whose C API layout
+  quack-rs has verified: 1.5.6, 2.0.0 and 2.0.1. With `duckdb-2-0`, DuckDB
+  2.0.0 and 2.0.1 (548-slot layout). Any other release, a future 2.0.2 included,
+  is refused at `LOAD` under `AbiPolicy::Strict` (see below).
 - **`libduckdb-sys`:** `>=1.4.4, <1.20100`. That covers the bindings for every
-  DuckDB release above, 1.4.4 through 1.20000.x (the DuckDB 2.0 bindings, first
-  published 2026-10-22). 1.20000.x needs Rust 1.88; on 1.88 or newer
-  `cargo update` selects it, and an older toolchain with MSRV-aware resolution
-  stays on 1.10506.x (DuckDB 1.5.6). The upper bound keeps out the DuckDB 2.1
-  bindings (1.20100.x) until a quack-rs release has been tested against them
+  DuckDB release above, 1.4.4 through 1.20001.x (DuckDB 2.0.1 LTS). The upper
+  bound keeps out the DuckDB 2.1 bindings (1.20100.x) until a quack-rs release
+  has been tested against them
   ([why](https://quack-rs.com/getting-started/installation.html#adding-quack-rs-to-an-existing-extension)).
-- **Rust (MSRV):** 1.86.0.
+- **Rust (MSRV):** 1.88.0 (`resolver = "3"`).
 
 DuckDB 2.0.0 (2026-10-21) is a long-term support release, supported until at
 least October 2027; DuckDB supports 1.4 until late November 2026 and 1.5 until
@@ -262,23 +260,23 @@ All features are off by default. The default build uses only the stable C API.
 
 | Feature | Requires | Enables |
 |---------|----------|---------|
-| `duckdb-1-5` | `libduckdb-sys >= 1.10500.0` (DuckDB 1.5.0) | Wrappers for the C API added in DuckDB 1.5, among them scalar bind/init and local state, config options, copy functions, catalog, client context, structured errors, bound expressions, the virtual file system, selection vectors and the instance cache |
-| `duckdb-1-5-3` | `libduckdb-sys >= 1.10503.0` (DuckDB 1.5.3); implies `duckdb-1-5` | `TypeId::Variant` and `TypeId::Geometry` |
+| `duckdb-1-5` | `libduckdb-sys >= 1.10500.0` (DuckDB 1.5.0+) | Wrappers for the C API added in DuckDB 1.5, among them scalar bind/init and local state, config options, copy functions, catalog, client context, structured errors, bound expressions, the virtual file system, selection vectors, instance cache, and log storage |
+| `duckdb-1-5-3` | `libduckdb-sys >= 1.10503.0` (DuckDB 1.5.3); implies `duckdb-1-5` | `TypeId::Variant`, `TypeId::Geometry`, and `LogicalType::geometry_crs` |
 | `duckdb-1-5-4` | `libduckdb-sys >= 1.10504.0`; implies `duckdb-1-5-3`; a DuckDB 1.5.0+ engine at run time | The `arrow` module (Arrow C Data Interface bridge, no `arrow` crate dependency) |
-| `bundled-test` | A C++ toolchain (compiles DuckDB from source, about 5–10 minutes cold) | `testing::InMemoryDb`, a real in-memory DuckDB for SQL-level tests in `cargo test` |
-| `bundled-test-prebuilt` | A pre-built libduckdb: `DUCKDB_DOWNLOAD_LIB=1` or `DUCKDB_LIB_DIR` (an extracted 1.x `libduckdb-<platform>.zip` or 2.0 `duckdb-shared-libs-<platform>.tar.gz`); header discovery needs `libduckdb-sys >= 1.10503` (older: set `DUCKDB_INCLUDE_DIR`) | The same `InMemoryDb`, linked against the pre-built library |
+| `duckdb-2-0` | `libduckdb-sys >= 1.20000.0`; implies `duckdb-1-5-4` | Native `TIMESTAMPTZ_NS` value constructors/getters (slots 546–547) and 548-slot layout enforcement |
+| `capi-v2-unstable` | `libduckdb-sys >= 1.20001.0`; implies `duckdb-2-0` | Opt-in `quack_rs::v2` C API v2 entry-point (`v2_entry_point!`), handles, errors, and static extension descriptor scaffold (`C_STRUCT_UNSTABLE`, pinned to the exact DuckDB 2.x release) |
 
-Enable the two test features as dev-dependency features only. The
-`duckdb-1-5-4` floor comes from the bindings: `libduckdb-sys` shipped the Arrow
-struct layouts first in 1.10504.0, although the DuckDB functions exist from
-1.4.4.
+Testing utilities (`InMemoryDb` via `bundled-test` / `bundled-test-prebuilt`,
+`AggregateTestHarness`, `MockVectorReader`/`MockVectorWriter`, `MockRegistrar`),
+validators, project scaffolding (`quack_scaffold`), and `append_metadata` live
+in companion crate **`quack-rs-tools`** (`[dev-dependencies]`).
 
 ## Documentation
 
 - **The book**, [quack-rs.com](https://quack-rs.com/): guides from the
   first extension to community submission. The site root is the latest
   release; `https://quack-rs.com/vX.Y/` is each release line (for example
-  [/v0.19/](https://quack-rs.com/v0.19/)), and [/dev/](https://quack-rs.com/dev/)
+  [/v0.20/](https://quack-rs.com/v0.20/)), and [/dev/](https://quack-rs.com/dev/)
   is the `main` branch.
 - **API reference**: [docs.rs/quack-rs](https://docs.rs/quack-rs). The crate
   root lists every module.
@@ -296,7 +294,7 @@ struct layouts first in 1.10504.0, although the DuckDB functions exist from
 - [`docs/architecture.md`](./docs/architecture.md): module layout, design
   principles and the architecture decision records.
 - [`CHANGELOG.md`](./CHANGELOG.md): every release, with breaking changes and
-  migration notes. The latest is 0.20.0 (2026-10-30).
+  migration notes. The latest is 0.21.0 (2026-12-08).
 - [`CONTRIBUTING.md`](./CONTRIBUTING.md): development setup, quality gates and
   the test strategy.
 - [`SECURITY.md`](./SECURITY.md): supported versions and how to report a

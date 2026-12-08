@@ -78,7 +78,7 @@ fn is_valid_agrees_with_the_c_api_at_every_row() {
 /// Whether the callback below nulls chunk-local `row`: a third of the rows plus
 /// the last bit of every word, so each word of the mask is written both ways.
 const fn nulled(row: usize) -> bool {
-    row % 3 == 0 || row % 64 == 63 || row == 64
+    row.is_multiple_of(3) || row % 64 == 63 || row == 64
 }
 
 // Writes `row` or NULL per `nulled`, then reads the output mask back through

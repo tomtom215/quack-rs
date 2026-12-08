@@ -5,6 +5,7 @@
 
 //! `ArrowOptions` — the Arrow production settings of a connection or a result.
 
+use std::cell::OnceCell;
 use std::marker::PhantomData;
 use std::ptr;
 
@@ -63,6 +64,7 @@ impl<'conn> ArrowOptions<'conn> {
         }
         Ok(Self {
             raw,
+            cached_rules: OnceCell::new(),
             _conn: PhantomData,
         })
     }
@@ -86,7 +88,7 @@ impl<'conn> ArrowOptions<'conn> {
     /// connection, so nothing checks this. See the type-level
     /// [lifetime](Self#lifetime) docs.
     #[cfg_attr(test, mutants::skip)] // FFI wrapper — needs a live DuckDB result
-    pub unsafe fn from_result(result: &QueryResult) -> Result<Self, ExtensionError> {
+    pub unsafe fn from_result(result: &QueryResult<'_>) -> Result<Self, ExtensionError> {
         // `duckdb_result_get_arrow_options` takes a `duckdb_result *` but only
         // reads `internal_data`, so a copy of the POD struct is enough — the
         // same pattern every accessor in `crate::query` uses.
@@ -101,6 +103,7 @@ impl<'conn> ArrowOptions<'conn> {
         }
         Ok(Self {
             raw,
+            cached_rules: OnceCell::new(),
             _conn: PhantomData,
         })
     }
@@ -117,8 +120,22 @@ impl<'conn> ArrowOptions<'conn> {
     pub const unsafe fn from_raw(raw: duckdb_arrow_options) -> Self {
         Self {
             raw,
+            cached_rules: OnceCell::new(),
             _conn: PhantomData,
         }
+    }
+
+    /// Returns the cached lossy-export check [`Rules`][super::export_check::Rules]
+    /// for these options, probing `DuckDB` at most once per `ArrowOptions` (`P5`).
+    pub(super) fn export_rules(
+        &self,
+    ) -> Result<super::export_check::Rules, crate::error_data::ErrorData> {
+        if let Some(&rules) = self.cached_rules.get() {
+            return Ok(rules);
+        }
+        let rules = super::export_check::Rules::of(self)?;
+        let _ = self.cached_rules.set(rules);
+        Ok(rules)
     }
 
     /// The raw handle, still owned by this value.

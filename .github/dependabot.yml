@@ -19,10 +19,9 @@ updates:
       - "dependencies"
     commit-message:
       prefix: "chore(deps)"
-    # The lockfile deliberately stays on the DuckDB 1.5.6 bindings: the 2.0
-    # bindings need Rust 1.88 (above the MSRV), and CI's `test-duckdb-2-0` job
-    # tests them separately. Bumping them here goes red in six jobs. Move the
-    # lockfile by hand when DuckDB 1.5 support ends.
+    # Root Cargo.lock targets DuckDB 2.0.1 LTS (`1.20001.0`, MSRV 1.88.0).
+    # Keep `duckdb` / `libduckdb-sys` bumps manual so a new DuckDB release is
+    # paired with ABI-table verification and `scripts/fetch-duckdb.sh` hashes.
     ignore:
       - dependency-name: "duckdb"
         update-types: ["version-update:semver-minor", "version-update:semver-major"]
@@ -38,14 +37,11 @@ updates:
           - "minor"
 
   # ── Cargo dependencies for the hello-ext example ─────────────────────────────
-  # No duckdb / libduckdb-sys ignore here, on purpose. The root lockfile is held
-  # on the DuckDB 1.5.6 bindings for the 1.86 MSRV (above); the example is not
-  # bound by that and tracks the newest bindings (DuckDB 2.0's, 1.20000.x, as
-  # of 0.20.0). It is the one place CI builds them into a real cdylib and loads
-  # it into every pinned DuckDB (example-check, symbol-check, extension-load),
-  # so a bindings PR here is the first signal of a new DuckDB release, tested
-  # by those jobs on the PR itself. Its committed lockfile needs Rust 1.88
-  # (examples/hello-ext/README.md says so).
+  # No duckdb / libduckdb-sys ignore here, on purpose: the example tracks the
+  # newest bindings and is the one place CI builds them into a real cdylib and
+  # loads it into every pinned DuckDB (example-check, symbol-check,
+  # extension-load), so a bindings PR here is the first signal of a new DuckDB
+  # release, tested by those jobs on the PR itself.
   - package-ecosystem: cargo
     directory: "/examples/hello-ext"
     schedule:
@@ -81,6 +77,14 @@ updates:
       - "dependencies"
     commit-message:
       prefix: "chore(deps/ci)"
+    # Keep `duckdb` / `libduckdb-sys` pinned manually alongside root Cargo.lock
+    # and `scripts/fetch-duckdb.sh` checksums so Dependabot never bumps
+    # book/doctest or fuzz ahead of a verified prebuilt libduckdb (INDEP-I).
+    ignore:
+      - dependency-name: "duckdb"
+        update-types: ["version-update:semver-minor", "version-update:semver-major"]
+      - dependency-name: "libduckdb-sys"
+        update-types: ["version-update:semver-minor", "version-update:semver-major"]
     groups:
       ci-crates:
         patterns:
@@ -88,9 +92,8 @@ updates:
 
   # ── Cargo dependencies of the engine benchmark extension ────────────────────
   # benches/engine/Cargo.lock is committed and scanned by osv-scan and security,
-  # so an advisory there needs an update PR too. Like the root, it stays on the
-  # DuckDB 1.5.6 bindings (its rust-version is the 1.86 MSRV), so the same
-  # duckdb / libduckdb-sys ignore applies.
+  # so an advisory there needs an update PR too. Keep `duckdb` / `libduckdb-sys`
+  # aligned with root Cargo.lock via manual bumps.
   - package-ecosystem: cargo
     directory: "/benches/engine"
     schedule:

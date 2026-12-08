@@ -7,8 +7,48 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.21.0] - 2026-12-08
+
+### Summary & Breaking-Changes Migration Guide
+
+`quack-rs` **0.21.0** targets **DuckDB v2.0.1 LTS** (*Cyanoptera*, `libduckdb-sys 1.20001.0`), bumps MSRV to **Rust 1.88.0** (`resolver = "3"`), splits non-SDK tooling into companion crate **`quack-rs-tools`**, closes 10 FFI/UB bugs, 15 ACID/resource-safety defects, and 5 precision/temporal issues, achieves **100% DuckDB v2.0.1 C API v1 coverage**, adds an opt-in **`quack_rs::v2`** C API v2 scaffold behind `capi-v2-unstable`, and ships 7 hot-path performance optimizations.
+
+**Breaking changes and how to migrate:**
+1. **Workspace split (`quack-rs-tools`):** `validate`, `scaffold`, `testing` (including `InMemoryDb`, `bundled-test`, `bundled-test-prebuilt`), and binaries `append_metadata` / `quack_scaffold` moved to companion crate `quack-rs-tools = "0.21"`. Production extension `cdylib` crates now depend only on pure-Rust `quack-rs` (zero `cc`, `duckdb`, `ureq`, `rustls`, `ring`, or Windows `rstrtmgr.lib`). Move `bundled-test*` and `testing` imports to `[dev-dependencies] quack-rs-tools = "0.21"` and install CLIs via `cargo install quack-rs-tools --bin append_metadata`.
+2. **MSRV `1.88.0`:** Set `rust-version = "1.88.0"` and `resolver = "3"` in `[package]`.
+3. **RAII lifetime & closing contracts:**
+   - `PreparedStatement<'con>` and `QueryResult<'con>` now borrow `&'con OwnedConnection` (raw `unsafe fn` constructors return `'static`).
+   - `Appender::close(self)` and `FileHandle::close(self)` now consume `self` and are `#[must_use]`.
+   - `Appender::append_default_to_chunk` takes `&mut OwnedDataChunk` and refuses closed appenders and externally backed Arrow chunks.
+   - `Appender::row` passes a restricted `&mut RowWriter<'_>` instead of `&Appender`.
+   - `FileOpenOptions::write_create()` was removed because DuckDB C API v1 `DUCKDB_FILE_FLAG_CREATE_NEW` is `O_EXCL` (exclusive create, not `O_TRUNC`); migrate to `write_no_truncate()`, `write_create_new()`, or `write_append()`.
+   - `ClientContext` is no longer `Send` (matches DuckDB's non-thread-safe `ClientContext`).
+   - `InstanceCache::get_or_create` now takes `Option<&mut DbConfig>` and returns RAII `OwnedDatabase`.
+   - `ConfigOptionBuilder` now defaults to `ConfigOptionScope::Session` (was `Global`).
+4. **Secret hardening:** `DuckDbSecretInfo` zeroizes `secret_string` on `Drop` and no longer implements `PartialEq`/`Eq`; `SecretEntry` redacts `provider` in `Debug`/`Display` and supports multi-scope `with_scopes`/`scopes`/`matches_scope`.
+5. **Typed scalar & value APIs:** `Value::varchar`/`Value::blob` panic past `u32::MAX` bytes (use `try_varchar`/`try_blob`); `OwnedDataChunk::from_raw` requires full `capacity()` vector buffers; `DuckDB` 2.0 `duckdb-2-0` feature requires 548-slot layout under `AbiPolicy::Strict`.
+
 ### Added
 
+- **Companion crate `quack-rs-tools`:** Houses `validate`, `scaffold`, `testing` (`InMemoryDb`, `AggregateTestHarness`, `MockVector*`, `MockRegistrar`), `append_metadata`, and `quack_scaffold`. Adds shared `VectorRead`/`VectorWrite` traits (`quack_rs::vector`), `MockReadError` distinguishing OOB/NULL/WrongType, `AggregateTestHarness::aggregate_with_combine`, collision-checking `MockRegistrar` with signature inspection, `append_metadata` support for `C_STRUCT_UNSTABLE` + DuckDB 2.x (`_init_c_api_v2`), `windows_arm64_mingw`, `--` separator, and universal Mach-O magic bytes, `"test"` in `DUCKDB_CORE_EXTENSION_NAMES`, and `DISTRIBUTION_DUCKDB_VERSION = "v2.0.1"`.
+- **100% DuckDB v2.0.1 C API v1 parity (all 34 remaining non-deprecated/non-superseded slots):**
+  - `database::OwnedDatabase` (`duckdb_open`, `duckdb_open_ext`, `duckdb_close`)
+  - `query::execute_one` / `query::query_one` (`duckdb_prepare_extracted_statement`)
+  - `query::pending::PendingResult` (`duckdb_pending_*` / `duckdb_execute_pending`)
+  - `profiling::ProfilingInfo` (`duckdb_get_profiling_info`, `duckdb_profiling_info_*`)
+  - `task_state::TaskState` (`duckdb_execute_tasks*`, `duckdb_*_task_state*`)
+  - `log_storage::LogStorageBuilder` (`duckdb-1-5`, with live-pointer destructor guard defeating DuckDB's duplicate-name double-free)
+  - Native `TIMESTAMPTZ_NS` (`duckdb-2-0`, slots 546–547), `LogicalType::geometry_crs` (`duckdb-1-5-3`, slot 493), `duckdb_unsafe_vector_assign_string_element_len` (`duckdb-1-5`, slot 545)
+  - Vector helpers: `read_time_ns`/`write_time_ns`, `WKB`/`BIT`/`BIGNUM`/`ENUM`/`UNION`, `DecimalReader` (`VectorReader::decimal`), `VectorReader::try_read_str`, `StructReader::is_row_valid` + `u128`/decimal/temporal getters, `ConfigOptionBuilder::logical_type`/`default_value_typed`, `ClientContext::config_option_value`, `SecretEntry` multi-scope strict host/path-boundary matching, and `SecretsManager::list_secret_metadata`.
+- **Opt-in `pub mod v2` (`capi-v2-unstable` feature):** Minimal DuckDB 2.0 C API v2 scaffold (`V2Error`, `ErrorInfo`, `v2_str`, `ExtensionHandle`, `ContextHandle`, `FactoryHandle`, `init_extension_v2`, `v2_entry_point!`, `DuckDbExtensionDescriptor` v2 + `static_extension_descriptor!`).
+- **Hot-path performance optimizations (`P1`–`P7`):**
+  - `TypedScalar` verifies signatures once per binding (`AtomicBool`), eliminates per-chunk `format!`/`LogicalType` allocations, uses `all_valid()` auto-vectorizable tight loops, and adds zero-alloc `map1_str_into`, `map1_blob_into`, and `try_map1_str_into`.
+  - `VectorWriter::write_varchar`/`write_blob` write `<= 12`-byte strings inline directly into `duckdb_string_t` (zero FFI, big-endian safe) and use `duckdb_unsafe_vector_assign_string_element_len` for `> 12` bytes under `duckdb-1-5`.
+  - `DataChunk::propagate_nulls` uses a zero-alloc stack array + word-level `u64` bitwise AND preserving tail bits.
+  - `cast_callback!` eliminates pre-emptive `duckdb_cast_function_set_error` per chunk via a re-entrancy-safe TLS guard; added `cast_callback_result!`.
+  - `ArrowOptions` caches `export_check::Rules` (`OnceCell`), inlines validity bit checks, and skips `check_layout` on DuckDB `>= 1.5.5` or chunks without `BIGNUM`/`GEOMETRY`.
+  - `VectorWriter` packs flat/nested null tracking into a single strict-provenance tagged pointer (zero `Box` on primitives); word-level pure-Rust `bitmap_clear_range`/`bitmap_set_range`.
+  - `ListBuilder` caches `MAP` child writers across rows; added bulk `VectorReader::{as_slice, validity_words, all_valid}` and `VectorWriter::{as_mut_slice, validity_words_mut}`.
 - **DuckDB v2.0.1 is listed in the C API layout table and the autoload tables.** Its
   `duckdb_ext_api_v1` is v2.0.0's (548 slots, same declarations), so a `duckdb-1-5*`
   build that loads into 2.0.0 now loads into 2.0.1 under `AbiPolicy::Strict` instead of
@@ -122,6 +162,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
+- **FFI & Memory Safety (`FFI-01`–`FFI-10`):** Fixed `datetime::timestamp_to_micros` `i64::MIN` signed-overflow UB and out-of-range time checks; fixed `value::render_guard` `DECIMAL(38)` scale checks; fixed `arrow::import_layout` negative-length/NULL-buffer/union/REE checks; fixed `abi` version parsing & dispatch-table identity guard (`init_dispatch_table` process-wide `Mutex` + slot-0 check); fixed `FfiState` alignment/tag safety; checked `duckdb_add_*_function_to_set` return codes; fixed `ListBuilder` `u32` overflow and `duckdb_string_t` length guards; fixed `info` extra-info null checks; hardened `DbConfig::set` to redact option values in errors; added `compiler_fence(SeqCst)` in `zeroize_string`, `Drop` zeroization on `DuckDbSecretInfo`, provider redaction on `SecretEntry`, interior-NUL rejection and SQL-aware balanced-parenthesis guard against overload smuggling in `SqlMacro`.
+- **ACID & Precision (`ACID-A1..I5`, `PREC-01..05`):** Detected aborted DuckDB 2.0 registration transactions before `COMMIT` (replacing thread-local `SCOPE` with connection-keyed `Mutex<HashMap>`); fixed lossy UTF-8 error decoding across `query`, `error_data`, `table_description`, and `instance_cache`; fixed `Appender` `add_column` flush-before-fail and `RowWriter` encapsulation; fixed `FileOpenOptions::set_flag(_, false)` no-op; added `WarningCollector::drain_with_dropped` and high-severity eviction; lifted DuckDB 2.0 `TIMESTAMP_NS`/`TIMESTAMPTZ_NS` (`1677-09-21`) and `TIMESTAMP_MS(±inf) -> DATE` restrictions; removed `TIME_NS` cfg asymmetry; added `TypeId::Varint` cast support, `DuckInterval::sql_eq`/`sql_cmp`, and duplicate `""` rejection in `try_union_type`.
 - **A `QUACK_RS_TARGET_DUCKDB_VERSION` declaration no longer widens what `LOAD`
   reads from the engine's table (QRS-007).** For a release the layout table does
   not list, a declaration naming that release made `AbiPolicy::Strict` take the
@@ -5382,7 +5424,8 @@ crates.io release are 0.3.0, so these two headings have no compare link.
 - CI pipeline: check, test, clippy, fmt, doc, MSRV, bench-compile
 - `SECURITY.md` vulnerability disclosure policy
 
-[Unreleased]: https://github.com/tomtom215/quack-rs/compare/v0.20.0...HEAD
+[Unreleased]: https://github.com/tomtom215/quack-rs/compare/v0.21.0...HEAD
+[0.21.0]: https://github.com/tomtom215/quack-rs/compare/v0.20.0...v0.21.0
 [0.20.0]: https://github.com/tomtom215/quack-rs/compare/v0.19.0...v0.20.0
 [0.19.0]: https://github.com/tomtom215/quack-rs/compare/v0.18.0...v0.19.0
 [0.18.0]: https://github.com/tomtom215/quack-rs/compare/v0.16.0...v0.18.0

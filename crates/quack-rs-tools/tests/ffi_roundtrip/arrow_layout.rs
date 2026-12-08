@@ -254,7 +254,6 @@ fn render(con: &OwnedConnection, chunk: &OwnedDataChunk, sql_type: &str) -> Vec<
         .expect("appender");
     appender.append_chunk(chunk).expect("append");
     appender.close().expect("close");
-    drop(appender);
     let mut result = con
         .query("SELECT COALESCE(v::VARCHAR, 'NULL') FROM layout ORDER BY rowid")
         .expect("select");

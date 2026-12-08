@@ -756,8 +756,9 @@ This holds only for the `C_STRUCT` ABI type. For `C_STRUCT_UNSTABLE` and `CPP`,
 `-dv` is the *exact DuckDB release*: with `USE_UNSTABLE_C_API=1`,
 `TARGET_DUCKDB_VERSION` must be a real release such as `v1.5.5`, and `v1.2.0`
 would pin the binary to DuckDB v1.2.0. `ScaffoldConfig` validates this pairing.
-`C_STRUCT_UNSTABLE` pins a binary to one DuckDB 1.x release; DuckDB 2.0 cannot
-load it (see [P10](#p10)).
+`C_STRUCT_UNSTABLE` pins a V1 binary to one DuckDB 1.x release; DuckDB 2.0
+routes `C_STRUCT_UNSTABLE` to the C API v2 entry point (`<name>_init_c_api_v2`)
+and cannot load a V1 binary stamped that way (see [P10](#p10)).
 
 ---
 
@@ -989,11 +990,13 @@ mismatch. If you enable a `duckdb-1-5*` feature, also build against the v1.5.6
 bindings (`libduckdb-sys` `~1.10506.0`) and stamp the binary `C_STRUCT` with C API
 `v1.5.6` (`TARGET_DUCKDB_VERSION=v1.5.6` without `USE_UNSTABLE_C_API`, or
 `append_metadata --abi-type C_STRUCT --duckdb-version v1.5.6`), so that DuckDB
-before 1.5.6 refuses it; 1.5.6 and 2.0.0 load it. Do not stamp it
+before 1.5.6 refuses it; 1.5.6 and 2.0.0 load it. Do not stamp a V1 extension
 `C_STRUCT_UNSTABLE`: on DuckDB 1.x that pins it to one release, but DuckDB 2.0
 routes every such binary to the C API v2 entry point `<name>_init_c_api_v2`,
-which quack-rs does not generate, and refuses it with `did not contain function
-"<name>_init_c_api_v2"`. Two knobs matter:
+which V1 entry points (`entry_point!` / `entry_point_v2!`) do not export, and
+refuses it with `did not contain function "<name>_init_c_api_v2"` (to target
+C API v2 on DuckDB 2.0+, opt into `capi-v2-unstable` and use `v2_entry_point!`).
+Two knobs matter:
 
 - `QUACK_RS_TARGET_DUCKDB_VERSION` at build time stamps the release you built
   against, so a `DuckDB` newer than quack-rs's table is still accepted when your

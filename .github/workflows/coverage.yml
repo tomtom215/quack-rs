@@ -62,7 +62,7 @@ jobs:
           # `:(glob)` so `*` does not cross `/`: only the crate's own
           # examples/*.rs, not examples/hello-ext (a separate workspace).
           changed=$(git diff --name-only "origin/${BASE_REF}...HEAD" -- \
-            src tests benches ':(glob)examples/*.rs' build.rs Cargo.toml Cargo.lock \
+            src crates tests benches ':(glob)examples/*.rs' build.rs Cargo.toml Cargo.lock \
             .cargo rust-toolchain.toml codecov.yml .github/workflows/coverage.yml)
           if [ -n "$changed" ]; then
             echo "relevant=true" >> "$GITHUB_OUTPUT"
@@ -107,7 +107,7 @@ jobs:
         run: cargo install cargo-llvm-cov --locked --version "0.9.1"
 
       - name: Generate coverage report
-        run: cargo llvm-cov --all-targets --all-features --lcov --output-path lcov.info
+        run: cargo llvm-cov --workspace --all-targets --all-features --lcov --output-path lcov.info
 
       - name: Upload to Codecov
         uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1

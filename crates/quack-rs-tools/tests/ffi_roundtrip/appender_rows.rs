@@ -63,7 +63,6 @@ fn a_value_failing_mid_row_makes_close_report_the_lost_rows() {
         .expect_err("close must not report success for rows it did not write");
     let text = err.to_string();
     assert!(text.contains("100 row"), "names the lost rows: {text}");
-    drop(appender);
     assert_eq!(count(&fx, "ap_mid"), 0, "DuckDB wrote none of them");
 }
 
@@ -94,7 +93,6 @@ fn a_value_failing_first_in_its_row_loses_nothing() {
         })
         .expect("the appender is still usable");
     appender.close().expect("both good rows are written");
-    drop(appender);
     assert_eq!(count(&fx, "ap_first"), 2);
 }
 
@@ -116,7 +114,6 @@ fn closing_with_an_unfinished_row_is_an_error() {
     appender.append_i32(9).expect("first value of a fourth row");
     let err = appender.close().expect_err("the fourth row is unfinished");
     assert!(err.to_string().contains("3 row"), "{err}");
-    drop(appender);
     assert_eq!(count(&fx, "ap_open_row"), 0);
 }
 
@@ -149,15 +146,15 @@ fn clear_recovers_a_poisoned_appender() {
         })
         .expect("usable after clear");
     appender.close().expect("close");
-    drop(appender);
     let got = fx.scalar("SELECT sum(a) + sum(b) FROM ap_clear", |r, i| unsafe {
         r.read_i128(i)
     });
     assert_eq!(got, Some(30), "only the row appended after clear");
 }
 
-/// The audit's F-V10: `close` documented that no further rows may be
-/// appended, but `append_i32` after it returned `Ok`.
+/// `close(self)` consumes the appender (`ACID-D1`), so use-after-close is now
+/// prevented at compile time (see the `compile_fail` doctest on
+/// `Appender::close`) and closing commits the buffered rows once.
 #[test]
 fn the_appender_refuses_work_after_close() {
     let fx = Fixture::open();
@@ -166,14 +163,6 @@ fn the_appender_refuses_work_after_close() {
     let appender = unsafe { Appender::new(fx.con(), None, c"ap_closed") }.expect("create");
     appender.row(|row| row.append_i32(1)).expect("row");
     appender.close().expect("close");
-    assert!(appender.append_i32(2).is_err(), "append after close");
-    assert!(appender.end_row().is_err(), "end_row after close");
-    assert!(appender.row(|row| row.append_i32(3)).is_err());
-    assert!(appender.flush().is_err(), "flush after close");
-    let err = appender.append_null().expect_err("closed");
-    assert!(err.to_string().contains("closed"), "{err}");
-    appender.close().expect("closing twice is harmless");
-    drop(appender);
     assert_eq!(count(&fx, "ap_closed"), 1);
 }
 
@@ -204,7 +193,6 @@ fn buffered_rows_are_written_by_position_at_flush_time() {
         .execute("ALTER TABLE ap_alter ADD COLUMN z VARCHAR")
         .expect("add");
     let closed = appender.close();
-    drop(appender);
     let rows = fx.scalar(
         "SELECT string_agg(a::VARCHAR || '|' || coalesce(z, 'NULL'), ',') FROM ap_alter",
         |r, i| unsafe { r.read_str(i).to_owned() },
@@ -238,7 +226,6 @@ fn append_chunk_in_the_middle_of_a_row_is_refused() {
     appender.end_row().expect("and ended");
     appender.append_chunk(&chunk).expect("between rows is fine");
     appender.close().expect("close");
-    drop(appender);
     let order = fx.scalar(
         "SELECT string_agg(a::VARCHAR, ',' ORDER BY rowid) FROM ap_chunk",
         |r, i| unsafe { r.read_str(i).to_owned() },
@@ -297,7 +284,6 @@ fn append_default_fills_null_without_a_default_and_fails_for_a_non_constant_one(
     );
     appender.clear().expect("clear the half-written row");
     appender.close().expect("close");
-    drop(appender);
     assert_eq!(
         fx.scalar(
             "SELECT (a IS NULL AND b = 7)::BIGINT FROM ap_defaults",
@@ -349,7 +335,6 @@ fn a_failing_automatic_flush_does_not_poison_the_appender() {
         appender
             .close()
             .expect("the failed flush discarded the NULL row with the rest");
-        drop(appender);
         assert_eq!(count(&fx, "ap_autoflush"), 1);
         assert_eq!(
             fx.scalar("SELECT max(x)::BIGINT FROM ap_autoflush", |r, i| unsafe {
@@ -390,7 +375,6 @@ fn rows_buffered_after_the_connection_closes_are_lost_with_an_error() {
         .expect("appends still succeed: the rows are only buffered");
     let err = appender.close().expect_err("the rows cannot be written");
     assert!(err.to_string().contains("closed connection"), "{err}");
-    drop(appender);
     assert_eq!(count(&fx, "ap_closed_con"), 0);
 }
 
@@ -416,7 +400,6 @@ fn a_row_closure_that_panics_mid_row_poisons_the_appender() {
     let err = finish.expect_err("a poisoned appender refuses the rest of the row");
     assert!(err.to_string().contains("poisoned"), "{err}");
     assert!(appender.close().is_err(), "close reports the abandoned row");
-    drop(appender);
     assert_eq!(
         count(&fx, "ap_panic"),
         0,

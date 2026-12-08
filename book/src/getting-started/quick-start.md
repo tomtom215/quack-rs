@@ -7,7 +7,7 @@ loaded into the DuckDB CLI, in three steps.
 
 ## Prerequisites
 
-- Rust ≥ 1.86.0 (MSRV) — install via [rustup](https://rustup.rs/)
+- Rust ≥ 1.88.0 (MSRV) — install via [rustup](https://rustup.rs/)
 - DuckDB CLI (for testing the built extension) — [download](https://duckdb.org/docs/installation/)
 
 ---
@@ -22,11 +22,11 @@ name = "my_extension"
 version = "0.1.0"
 edition = "2021"
 # With resolver 3, Cargo picks dependency versions that build on this.
-rust-version = "1.86"
+rust-version = "1.88"
 resolver = "3"
 
 [dependencies]
-quack-rs = "0.20"
+quack-rs = "0.21"
 
 [dependencies.libduckdb-sys]
 version = ">=1.4.4, <1.20100"
@@ -103,7 +103,7 @@ cargo build --release
 # Rust 1.88 or newer, because `cargo install` resolves the newest libduckdb-sys,
 # which requires it; use `cargo +stable install` if this project pins an older
 # toolchain.
-cargo install quack-rs --bin append_metadata
+cargo install quack-rs-tools --bin append_metadata
 append_metadata target/release/libmy_extension.so my_extension.duckdb_extension \
     --abi-type C_STRUCT --extension-version v0.1.0 \
     --duckdb-version v1.2.0 --platform linux_amd64

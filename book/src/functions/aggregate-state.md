@@ -211,7 +211,7 @@ no longer matches, the slot is skipped, and `with_state` returns `None`.
 # use quack_rs::aggregate::AggregateState;
 # #[derive(Default, Debug)] struct MyState { config: usize, total: i64 }
 # impl AggregateState for MyState {}
-use quack_rs::testing::AggregateTestHarness;
+use quack_rs_tools::testing::AggregateTestHarness;
 
 #[test]
 fn combine_propagates_config() {

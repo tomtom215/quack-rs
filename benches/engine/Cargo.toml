@@ -4,6 +4,8 @@
 # quack-rs (`q_*`) and by hand against libduckdb-sys (`r_*`). `compare.py` builds
 # it against two quack-rs trees and runs both inside a real DuckDB; see README.md.
 # Not part of the published crate (`cargo package` skips nested packages).
+[workspace]
+
 [package]
 name = "quack-rs-engine-bench"
 version = "0.0.0"

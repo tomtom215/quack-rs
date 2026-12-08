@@ -177,9 +177,11 @@ impl DataChunk {
     ///     let reader = unsafe { chunk.reader(0) };
     ///     let mut writer = unsafe { VectorWriter::from_vector(output) };
     ///     for row in 0..chunk.size() {
-    ///         unsafe { writer.write_i64(row, reader.read_i64(row) * 2) };
+    ///         if unsafe { reader.is_valid(row) } {
+    ///             unsafe { writer.write_i64(row, reader.read_i64(row).wrapping_mul(2)) };
+    ///         }
     ///     }
-    ///     // Without this, `double_it(NULL)` is 0, not NULL.
+    ///     // Without this, `double_it(NULL)` would leave the output row non-NULL.
     ///     unsafe { chunk.propagate_nulls(&mut writer) };
     /// });
     /// ```
@@ -190,22 +192,75 @@ impl DataChunk {
     ///   rows — the output vector of the callback this chunk was passed to.
     /// - The chunk must be a valid input chunk for the current callback.
     pub unsafe fn propagate_nulls(&self, output: &mut VectorWriter) {
+        const STACK_COLS: usize = 16;
         let rows = self.size();
         if rows == 0 {
             return;
         }
-        // Resolve every column's validity pointer once. A column with no
-        // validity mask has no NULLs at all and is skipped entirely, which is
-        // the common case and costs nothing.
-        let readers: Vec<VectorReader> = (0..self.column_count())
-            // SAFETY: `col` is in range by construction.
-            .map(|col| unsafe { self.reader(col) })
-            .collect();
-        for row in 0..rows {
-            // SAFETY: `row < rows`, and each reader covers the same chunk.
-            if readers.iter().any(|r| !unsafe { r.is_valid(row) }) {
-                // SAFETY: `row < rows <= output vector length` per contract.
-                unsafe { output.set_null(row) };
+        // Collect ONLY non-null input validity mask pointers into a small stack
+        // buffer (spilling to a Vec only when > 16 columns simultaneously carry
+        // NULLs). When zero input columns have validity masks (the common case),
+        // this returns immediately in O(cols) with zero heap allocations (`P3`).
+        let col_count = self.column_count();
+        let mut stack_masks: [*const u64; STACK_COLS] = [core::ptr::null(); STACK_COLS];
+        let mut stack_len = 0usize;
+        let mut heap_masks: Vec<*const u64> = Vec::new();
+
+        for col in 0..col_count {
+            // SAFETY: `col < col_count` and `self.raw` is a valid chunk.
+            let vec = unsafe { self.vector(col) };
+            // SAFETY: `vec` is a valid vector from `self`.
+            let mask = unsafe { libduckdb_sys::duckdb_vector_get_validity(vec) }.cast_const();
+            if !mask.is_null() {
+                if heap_masks.is_empty() && stack_len < STACK_COLS {
+                    stack_masks[stack_len] = mask;
+                    stack_len += 1;
+                } else {
+                    if heap_masks.is_empty() {
+                        heap_masks.reserve(col_count);
+                        heap_masks.extend_from_slice(&stack_masks[..stack_len]);
+                    }
+                    heap_masks.push(mask);
+                }
+            }
+        }
+
+        let masks: &[*const u64] = if heap_masks.is_empty() {
+            &stack_masks[..stack_len]
+        } else {
+            &heap_masks
+        };
+        if masks.is_empty() {
+            return;
+        }
+
+        // Word-level bitwise AND across all nullable input masks (64 rows per
+        // iteration), preserving any tail bits past `rows` untouched.
+        let full_words = rows >> 6;
+        let rem_bits = rows & 63;
+        for word in 0..full_words {
+            let mut valid = u64::MAX;
+            for &mask in masks {
+                // SAFETY: `word < rows / 64`, so `mask.add(word)` is in bounds.
+                valid &= unsafe { *mask.add(word) };
+            }
+            if valid != u64::MAX {
+                // SAFETY: `word` is in bounds and all 64 bits correspond to rows < `rows`.
+                unsafe { output.propagate_null_word(word, valid) };
+            }
+        }
+        if rem_bits != 0 {
+            let mut valid = u64::MAX;
+            for &mask in masks {
+                // SAFETY: `full_words` holds the remaining `rem_bits` rows.
+                valid &= unsafe { *mask.add(full_words) };
+            }
+            // Keep tail bits `rem_bits..64` set to 1 so rows >= `rows` are untouched.
+            let tail_preserve = u64::MAX << rem_bits;
+            valid |= tail_preserve;
+            if valid != u64::MAX {
+                // SAFETY: every cleared bit lies strictly below `rows`.
+                unsafe { output.propagate_null_word(full_words, valid) };
             }
         }
     }

@@ -23,9 +23,9 @@ use libduckdb_sys::{
 };
 
 use crate::error::ExtensionError;
+use crate::sql_ident::validate_function_name;
 use crate::types::logical_type::SlotCheck;
 use crate::types::{LogicalType, NullHandling, TypeId};
-use crate::sql_ident::validate_function_name;
 
 /// The scalar function bind callback signature (`DuckDB` 1.5.0+).
 ///
@@ -552,6 +552,11 @@ impl ScalarFunctionBuilder {
 
         // SAFETY: duckdb_create_scalar_function allocates a new function handle.
         let mut func = unsafe { duckdb_create_scalar_function() };
+        if func.is_null() {
+            return Err(ExtensionError::new(format!(
+                "duckdb_create_scalar_function returned null for '{name}'"
+            )));
+        }
 
         // SAFETY: func is a valid newly created function handle.
         unsafe {

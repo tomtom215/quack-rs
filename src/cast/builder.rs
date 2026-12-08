@@ -138,6 +138,7 @@ impl CastFunctionInfo {
     /// [`EMPTY_ERROR_PLACEHOLDER`][Self::EMPTY_ERROR_PLACEHOLDER].
     #[cfg_attr(test, mutants::skip)]
     pub fn set_error(&self, message: &str) {
+        crate::callback::cast_error_flag::mark();
         let c_msg = error_cstring(message, Self::EMPTY_ERROR_PLACEHOLDER);
         // SAFETY: self.info is valid per constructor contract.
         unsafe {
@@ -166,6 +167,7 @@ impl CastFunctionInfo {
     ///   (`src/include/duckdb/common/types/validity_mask.hpp`), so an
     ///   out-of-range `row` writes past the end of the validity mask.
     pub unsafe fn set_row_error(&self, message: &str, row: idx_t, output: duckdb_vector) {
+        crate::callback::cast_error_flag::mark();
         let c_msg = error_cstring(message, Self::EMPTY_ERROR_PLACEHOLDER);
         // SAFETY: self.info is valid; output and row are caller-supplied.
         unsafe {
@@ -280,6 +282,10 @@ pub struct CastFunctionBuilder {
     extra_info: Option<crate::extra_info::ExtraInfo>,
 }
 
+#[allow(
+    clippy::non_send_fields_in_send_ty,
+    reason = "LogicalType handles are uniquely owned and ExtraInfo's unsafe constructor requires Send + Sync pointees"
+)]
 // SAFETY: moving a builder to another thread moves ownership of three kinds of
 // raw handle, and none of them has thread affinity:
 // - `LogicalType` owns a heap-allocated C++ `duckdb::LogicalType`; its type info
@@ -291,7 +297,6 @@ pub struct CastFunctionBuilder {
 //   is `Send`, and `extra_info` is an `unsafe fn` whose contract requires exactly
 //   that (`Send + Sync`, because DuckDB reads it from every thread that casts).
 // The builder is not `Sync`: nothing here is shared, only moved.
-#[allow(clippy::non_send_fields_in_send_ty)]
 unsafe impl Send for CastFunctionBuilder {}
 
 impl CastFunctionBuilder {
@@ -528,6 +533,11 @@ impl CastFunctionBuilder {
 
         // SAFETY: allocates a new cast function handle.
         let mut cast = unsafe { duckdb_create_cast_function() };
+        if cast.is_null() {
+            return Err(ExtensionError::new(
+                "duckdb_create_cast_function returned null",
+            ));
+        }
 
         // SAFETY: cast and both type handles are valid; DuckDB copies the types.
         unsafe {

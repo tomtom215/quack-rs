@@ -62,7 +62,7 @@ impl StructReader {
     #[cfg_attr(test, mutants::skip)]
     #[must_use]
     #[inline]
-    pub fn field_count(&self) -> usize {
+    pub const fn field_count(&self) -> usize {
         self.fields.len()
     }
 
@@ -97,6 +97,29 @@ impl StructReader {
         // STRUCT vector with `field_count` fields for this reader's lifetime, and
         // this function's `# Safety` clause requires `field_idx < field_count`.
         unsafe { StructVector::get_child(self.vector, field_idx) }
+    }
+
+    /// Returns `true` if the STRUCT value itself at `row` is not NULL
+    /// (checking the parent STRUCT vector's validity bitmap).
+    ///
+    /// Note that a non-NULL STRUCT row can still contain individual NULL fields
+    /// (checked via [`is_valid`][Self::is_valid]).
+    ///
+    /// # Safety
+    ///
+    /// `row` must be less than the row count.
+    #[inline]
+    pub unsafe fn is_row_valid(&self, row: usize) -> bool {
+        if self.vector.is_null() {
+            return true;
+        }
+        // SAFETY: `self.vector` is a valid STRUCT vector per `new`'s contract.
+        let validity = unsafe { libduckdb_sys::duckdb_vector_get_validity(self.vector) };
+        if validity.is_null() {
+            return true;
+        }
+        // SAFETY: `row` is below `row_count` per caller's contract.
+        unsafe { (*validity.add(row >> 6) >> (row & 63)) & 1 != 0 }
     }
 
     /// Returns `true` if the value at `row` in field `field_idx` is not NULL.
@@ -424,6 +447,112 @@ impl StructReader {
         // `# Safety` contract (`read_bool`'s, for the field's own type) gives
         // `row` below that count and a UUID field.
         unsafe { self.fields[field_idx].read_uuid(row) }
+    }
+
+    /// Reads a `u128` (`UHUGEINT`) value from field `field_idx` at row `row`.
+    ///
+    /// # Safety
+    ///
+    /// See [`read_bool`][Self::read_bool].
+    #[inline]
+    pub unsafe fn read_u128(&self, row: usize, field_idx: usize) -> u128 {
+        // SAFETY: forwarded to `VectorReader::read_u128` under the same contract.
+        unsafe { self.fields[field_idx].read_u128(row) }
+    }
+
+    /// Reads an unscaled `DECIMAL` integer from field `field_idx` at row `row`,
+    /// given the field's declared `width`.
+    ///
+    /// # Safety
+    ///
+    /// See [`VectorReader::read_decimal`].
+    #[inline]
+    pub unsafe fn read_decimal(&self, row: usize, field_idx: usize, width: u8) -> i128 {
+        // SAFETY: forwarded to `VectorReader::read_decimal` under the same contract.
+        unsafe { self.fields[field_idx].read_decimal(row, width) }
+    }
+
+    /// Reads a `TIME_NS` value (nanoseconds since midnight) from field
+    /// `field_idx` at row `row`.
+    ///
+    /// # Safety
+    ///
+    /// See [`read_bool`][Self::read_bool].
+    #[inline]
+    pub unsafe fn read_time_ns(&self, row: usize, field_idx: usize) -> i64 {
+        // SAFETY: forwarded to `VectorReader::read_time_ns` under the same contract.
+        unsafe { self.fields[field_idx].read_time_ns(row) }
+    }
+
+    /// Reads a packed `TIMETZ` value from field `field_idx` at row `row`.
+    ///
+    /// # Safety
+    ///
+    /// See [`read_bool`][Self::read_bool].
+    #[inline]
+    pub unsafe fn read_time_tz(&self, row: usize, field_idx: usize) -> u64 {
+        // SAFETY: forwarded to `VectorReader::read_time_tz` under the same contract.
+        unsafe { self.fields[field_idx].read_time_tz(row) }
+    }
+
+    /// Reads a `TIMESTAMP_S` value (seconds since epoch) from field `field_idx`
+    /// at row `row`.
+    ///
+    /// # Safety
+    ///
+    /// See [`read_bool`][Self::read_bool].
+    #[inline]
+    pub unsafe fn read_timestamp_s(&self, row: usize, field_idx: usize) -> i64 {
+        // SAFETY: forwarded to `VectorReader::read_timestamp_s` under the same contract.
+        unsafe { self.fields[field_idx].read_timestamp_s(row) }
+    }
+
+    /// Reads a `TIMESTAMP_MS` value (milliseconds since epoch) from field
+    /// `field_idx` at row `row`.
+    ///
+    /// # Safety
+    ///
+    /// See [`read_bool`][Self::read_bool].
+    #[inline]
+    pub unsafe fn read_timestamp_ms(&self, row: usize, field_idx: usize) -> i64 {
+        // SAFETY: forwarded to `VectorReader::read_timestamp_ms` under the same contract.
+        unsafe { self.fields[field_idx].read_timestamp_ms(row) }
+    }
+
+    /// Reads a `TIMESTAMP_NS` value (nanoseconds since epoch) from field
+    /// `field_idx` at row `row`.
+    ///
+    /// # Safety
+    ///
+    /// See [`read_bool`][Self::read_bool].
+    #[inline]
+    pub unsafe fn read_timestamp_ns(&self, row: usize, field_idx: usize) -> i64 {
+        // SAFETY: forwarded to `VectorReader::read_timestamp_ns` under the same contract.
+        unsafe { self.fields[field_idx].read_timestamp_ns(row) }
+    }
+
+    /// Reads a `TIMESTAMPTZ` value (microseconds since epoch in UTC) from field
+    /// `field_idx` at row `row`.
+    ///
+    /// # Safety
+    ///
+    /// See [`read_bool`][Self::read_bool].
+    #[inline]
+    pub unsafe fn read_timestamp_tz(&self, row: usize, field_idx: usize) -> i64 {
+        // SAFETY: forwarded to `VectorReader::read_timestamp_tz` under the same contract.
+        unsafe { self.fields[field_idx].read_timestamp_tz(row) }
+    }
+
+    /// Reads a `TIMESTAMPTZ_NS` value (nanoseconds since epoch in UTC) from
+    /// field `field_idx` at row `row`.
+    ///
+    /// # Safety
+    ///
+    /// See [`read_bool`][Self::read_bool].
+    #[inline]
+    pub unsafe fn read_timestamp_tz_ns(&self, row: usize, field_idx: usize) -> i64 {
+        // SAFETY: forwarded to `VectorReader::read_timestamp_tz_ns` under the same contract.
+        unsafe { self.fields[field_idx].read_timestamp_tz_ns(row) }
     }
 }
 

@@ -51,7 +51,7 @@ impl Drop for Bind {
 
 /// Global state: the open file, written by every sink call.
 struct Writer {
-    file: Mutex<FileHandle<'static>>,
+    file: Mutex<Option<FileHandle<'static>>>,
     lines: AtomicUsize,
     fail_sink: bool,
     drops: &'static AtomicUsize,
@@ -104,7 +104,7 @@ quack_rs::copy_global_init_callback!(typed_init, |info| {
     let Ok(path) = CString::new(path) else {
         return init.set_error("NUL in path");
     };
-    let file = match fs.open(&path, &FileOpenOptions::write_create()) {
+    let file = match fs.open(&path, &FileOpenOptions::write_no_truncate()) {
         Ok(file) => file,
         Err(e) => return init.set_error(&e.to_string()),
     };
@@ -114,7 +114,7 @@ quack_rs::copy_global_init_callback!(typed_init, |info| {
     // dropped at the end of this callback; the handle does not use them.
     let file: FileHandle<'static> = unsafe { FileHandle::from_raw(file.into_raw()) };
     init.set_global_state_typed(Writer {
-        file: Mutex::new(file),
+        file: Mutex::new(Some(file)),
         lines: AtomicUsize::new(0),
         fail_sink: config.fail_sink,
         drops: config.global_drops,
@@ -152,11 +152,16 @@ quack_rs::copy_sink_callback!(typed_sink, |info, chunk| {
         let value = unsafe { reader.read_i64(row) };
         let _ = writeln!(text, "{}{value}", bind.prefix);
     }
-    let written = writer
+    let guard = writer
         .file
         .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .write_all(text.as_bytes());
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(ref file) = *guard else {
+        sink.set_error("file already closed");
+        return;
+    };
+    let written = file.write_all(text.as_bytes());
+    drop(guard);
     if let Err(e) = written {
         sink.set_error(&e.to_string());
         return;
@@ -182,9 +187,12 @@ quack_rs::copy_finalize_callback!(typed_finalize, |info| {
     let file = writer
         .file
         .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Err(e) = file.sync().and_then(|()| file.close()) {
-        finalize.set_error(&e.to_string());
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take();
+    if let Some(file) = file {
+        if let Err(e) = file.sync_and_close() {
+            finalize.set_error(&e.to_string());
+        }
     }
 });
 
@@ -297,7 +305,7 @@ fn a_file_handle_is_used_and_dropped_on_another_thread() {
     let opener = std::thread::current().id();
 
     let handle = fs
-        .open(&c_path, &FileOpenOptions::write_create())
+        .open(&c_path, &FileOpenOptions::write_create_new())
         .expect("open");
     std::thread::scope(|scope| {
         scope
@@ -306,9 +314,7 @@ fn a_file_handle_is_used_and_dropped_on_another_thread() {
                 handle
                     .write_all(b"written on another thread")
                     .expect("write");
-                handle.sync().expect("sync");
-                handle.close().expect("close");
-                drop(handle);
+                handle.sync_and_close().expect("sync_and_close");
             })
             .join()
             .expect("writer thread");
@@ -334,21 +340,19 @@ fn a_file_handle_is_used_and_dropped_on_another_thread() {
     assert_eq!(read, b"written on another thread");
 }
 
-/// AUTHT-2: a `ClientContext` is `Send`; one moved to another thread reads
-/// the same connection there, and is destroyed there.
+/// `ClientContext` is `!Send` and `!Sync` (ACID-I3) because it wraps a
+/// non-owning reference to the connection's `ClientContext`; read its
+/// connection ID and typed config option with scope on the owning thread.
 #[test]
-fn a_client_context_is_used_and_dropped_on_another_thread() {
+fn a_client_context_reads_connection_id_and_typed_config_option() {
     let fx = Fixture::open();
-    // SAFETY: the fixture's connection outlives the thread, which is joined.
+    // SAFETY: the fixture's connection outlives `ctx`.
     let ctx = unsafe { ClientContext::from_connection(fx.con()) }.expect("context");
-    let id = ctx.connection_id();
-    let (moved_id, threads) = std::thread::spawn(move || {
-        let seen = (ctx.connection_id(), ctx.config_option(c"threads"));
-        drop(ctx);
-        seen
-    })
-    .join()
-    .expect("context thread");
-    assert_eq!(moved_id, id);
+    let _id = ctx.connection_id();
+    let threads = ctx.config_option(c"threads");
     assert!(threads.is_some_and(|t| t.parse::<u64>().is_ok()));
+    let (val, _scope) = ctx
+        .config_option_value(c"threads")
+        .expect("threads config option value");
+    assert!(val.as_i64().is_some_and(|n| n > 0));
 }

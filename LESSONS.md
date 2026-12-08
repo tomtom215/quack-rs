@@ -724,8 +724,9 @@ version string with `append_extension_metadata.py -dv v1.2.0`.
 `C_STRUCT`, but the *exact DuckDB release* for `C_STRUCT_UNSTABLE` and `CPP`. If you set
 `USE_UNSTABLE_C_API=1`, `TARGET_DUCKDB_VERSION` must be a real release like `v1.5.5`, and
 `v1.2.0` would pin the binary to DuckDB v1.2.0. `ScaffoldConfig` validates this pairing. Until
-DuckDB 2.0 this was how quack-rs advised stamping a `duckdb-1-5` build; DuckDB 2.0 cannot load a
-`C_STRUCT_UNSTABLE` binary (see P10), so it now applies only to pinning one 1.x release.
+DuckDB 2.0 this was how quack-rs advised stamping a `duckdb-1-5` build; DuckDB 2.0 routes
+`C_STRUCT_UNSTABLE` to the C API v2 entry point (`<name>_init_c_api_v2`) and cannot load a V1
+`C_STRUCT_UNSTABLE` binary (see P10), so for V1 extensions it applies only to pinning one 1.x release.
 
 ---
 
@@ -1000,10 +1001,12 @@ extension footer:
   included. There is no engine-version check.
   DuckDB v1.2.0 – v1.5.5 declare C API v1.2.0; v1.5.6 and v2.0.0 declare v1.5.6.
 - `C_STRUCT_UNSTABLE` + a DuckDB release version — accepted only by that exact
-  1.x release. DuckDB 2.0 routes every `C_STRUCT_UNSTABLE` binary to the C API v2
-  entry point `<name>_init_c_api_v2` (`duckdb_extension_v2.h`), which quack-rs does
-  not generate, so such a binary fails there with: did not contain function
-  "<name>_init_c_api_v2".
+  1.x release for V1 extensions. DuckDB 2.0 routes every `C_STRUCT_UNSTABLE` binary
+  to the C API v2 entry point `<name>_init_c_api_v2` (`duckdb_extension_v2.h`),
+  which V1 entry points (`entry_point!` / `entry_point_v2!`) do not export, so a V1
+  binary fails there with: did not contain function "<name>_init_c_api_v2". (To
+  target C API v2 on DuckDB 2.0+, opt into `capi-v2-unstable` and use
+  `v2_entry_point!`.)
 
 So a `C_STRUCT` `v1.2.0` binary that touches the unstable region loads happily into a
 DuckDB with a different layout and calls the wrong function pointers. Built
@@ -1034,8 +1037,10 @@ Aborted (core dumped)
    --duckdb-version v1.5.6`). DuckDB before v1.5.6 then refuses it at `LOAD`, and
    v1.5.6 and v2.0.0 load it. Until DuckDB 2.0 this step said to stamp
    `C_STRUCT_UNSTABLE` with the exact release (`USE_UNSTABLE_C_API=1`); that still
-   pins a binary to one 1.x release, but DuckDB 2.0 cannot load it, and
-   extension-ci-tools `v2.0-cyanoptera` still stamps `C_STRUCT_UNSTABLE` when
+   pins a V1 binary to one 1.x release, but DuckDB 2.0 routes `C_STRUCT_UNSTABLE`
+   to the C API v2 entry point (`<name>_init_c_api_v2`, available behind
+   `capi-v2-unstable` via `v2_entry_point!`) rather than V1's `<name>_init_c_api`,
+   and extension-ci-tools `v2.0-cyanoptera` still stamps `C_STRUCT_UNSTABLE` when
    `USE_UNSTABLE_C_API=1`.
 2. Leave `AbiPolicy::Strict` on. `quack_rs::abi::check()` compares the compiled-in
    slot count against the layout the running engine uses — resolved from
@@ -1286,9 +1291,10 @@ Use `quack_rs::scaffold::generate_scaffold` to auto-generate all of these files 
 > the unstable API via `USE_UNSTABLE_C_API=1` in the Makefile. As of 2026-10-29 its `main`
 > targets DuckDB v2.0.0 on the C API v2 (`CAPI_VERSION=2`, `duckdb-neo`), builds binaries
 > that "load only in the exact TARGET_DUCKDB_VERSION", and so needs a
-> `<name>_init_c_api_v2` entry point, which quack-rs does not generate. For a quack-rs
-> extension, including one using the `duckdb-1-5` features, stamp the build `C_STRUCT`
-> and use `TARGET_DUCKDB_VERSION=v1.5.6` without `USE_UNSTABLE_C_API` instead (P10).
+> `<name>_init_c_api_v2` entry point (which quack-rs generates only behind the opt-in
+> `capi-v2-unstable` feature via `v2_entry_point!`). For a portable V1 quack-rs
+> extension, including one using the `duckdb-1-5` / `duckdb-2-0` features, stamp the build
+> `C_STRUCT` and use `TARGET_DUCKDB_VERSION=v1.5.6` without `USE_UNSTABLE_C_API` instead (P10).
 > extension-ci-tools `v2.0-cyanoptera` stamps an unstable build `C_STRUCT_UNSTABLE`, which
 > DuckDB 2.0 sends to the v2 entry point. See
 > [extension-template-rs](https://github.com/duckdb/extension-template-rs) for details.
@@ -1386,8 +1392,9 @@ the ABI type stamped in their metadata footer:
   release quack-rs has not listed, such as 2.0.2).
 - A `C_STRUCT_UNSTABLE` or `CPP` extension declares an exact DuckDB release and
   loads only into that release, so it is rebuilt for each one. DuckDB 2.0 loads a
-  `C_STRUCT_UNSTABLE` binary only through the C API v2 entry point, which quack-rs
-  does not generate.
+  `C_STRUCT_UNSTABLE` binary only through the C API v2 entry point
+  (`<name>_init_c_api_v2`), which quack-rs generates only behind the opt-in
+  `capi-v2-unstable` feature (`v2_entry_point!`).
 - DuckDB verifies the footer before loading and refuses a mismatched binary
 - All official extensions are cryptographically signed by the DuckDB team
 - Unsigned extensions require `allow_unsigned_extensions` to load (development only)
