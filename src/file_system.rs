@@ -70,14 +70,17 @@ pub enum FileFlag {
     /// is ignored by `open(2)`), and on its own neither created a missing file
     /// nor refused an existing one.
     ///
-    /// # Windows: an existing file is not refused
+    /// # Windows behaviour by `DuckDB` version
     ///
-    /// `DuckDB`'s local file system on Windows ignores the exclusive flag: it
-    /// opens with `OPEN_ALWAYS` whenever `Create` is set
-    /// (`LocalFileSystem::OpenFile` in `src/common/local_file_system.cpp`,
-    /// checked in `DuckDB` 1.5.5), so an existing file is opened, not
-    /// truncated, and no error is returned. A missing file is still created.
-    /// Do not rely on `CreateNew` for mutual exclusion on Windows.
+    /// - **`DuckDB` 2.0.0+**: `LocalFileSystem::OpenFile` maps
+    ///   `FILE_FLAGS_EXCLUSIVE_CREATE` to `CREATE_NEW`, refusing an existing
+    ///   file just like Unix (`O_CREAT | O_EXCL`).
+    /// - **`DuckDB` 1.5.x**: `DuckDB`'s local file system on Windows ignored
+    ///   the exclusive flag and opened with `OPEN_ALWAYS` whenever `Create`
+    ///   was set (`src/common/local_file_system.cpp`, checked in `DuckDB`
+    ///   1.5.5 and 1.5.6), so an existing file was opened untruncated without
+    ///   error. Do not rely on `CreateNew` for mutual exclusion on Windows if
+    ///   your extension still targets `DuckDB` 1.5.x.
     CreateNew,
     /// Open in append mode.
     Append,
@@ -133,10 +136,10 @@ impl FileOpenOptions {
     /// than the previous contents leaves stale trailing bytes intact.
     ///
     /// Prefer [`write_create_new`][Self::write_create_new] when creating a
-    /// fresh output file (refuses existing files on Unix) or
-    /// [`write_append`][Self::write_append] when appending. If you must
-    /// overwrite a local file cleanly, remove or write to a temporary file and
-    /// rename it.
+    /// fresh output file (refuses existing files on Unix and on Windows in
+    /// `DuckDB` 2.0+) or [`write_append`][Self::write_append] when appending.
+    /// If you must overwrite a local file cleanly, remove or write to a
+    /// temporary file and rename it.
     #[must_use]
     pub fn write_no_truncate() -> Self {
         let opts = Self::new();
@@ -146,11 +149,11 @@ impl FileOpenOptions {
     }
 
     /// Creates options configured for writing to a brand-new file, failing if
-    /// the file already exists (on Unix).
+    /// the file already exists (on Unix, and on Windows in `DuckDB` 2.0.0+).
     ///
     /// Enables [`FileFlag::Write`] and [`FileFlag::CreateNew`] (which also
     /// enables [`FileFlag::Create`]). See [`FileFlag::CreateNew`] for the
-    /// Windows `OPEN_ALWAYS` caveat.
+    /// `DuckDB` 1.5.x Windows `OPEN_ALWAYS` caveat.
     #[must_use]
     pub fn write_create_new() -> Self {
         let opts = Self::new();

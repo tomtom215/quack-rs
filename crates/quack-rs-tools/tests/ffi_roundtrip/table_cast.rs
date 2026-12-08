@@ -899,10 +899,11 @@ fn config_options_without_a_default_or_with_a_pseudo_type_are_refused_clearly() 
 /// alone, which only means something together with `FILE_FLAGS_FILE_CREATE`:
 /// it neither created a missing file nor refused an existing one.
 ///
-/// On Windows `DuckDB`'s local file system ignores the exclusive flag
-/// (`OPEN_ALWAYS`), so there an existing file opens, untruncated. That branch
-/// pins the upstream behaviour documented on `FileFlag::CreateNew`: if
-/// `DuckDB` starts honouring the flag, it fails and the docs must change.
+/// On Windows, `DuckDB` 1.5.x's local file system ignored the exclusive flag
+/// (`OPEN_ALWAYS`), so there an existing file opened untruncated. Starting in
+/// `DuckDB` 2.0.0 (`LocalFileSystem::OpenFile`), Windows maps
+/// `ExclusiveCreate()` to `CREATE_NEW` and refuses an existing file, matching
+/// Unix (`O_CREAT | O_EXCL`).
 #[cfg(feature = "duckdb-1-5")]
 #[test]
 fn file_flag_create_new_creates_or_refuses() {
@@ -926,11 +927,10 @@ fn file_flag_create_new_creates_or_refuses() {
         let c_path = std::ffi::CString::new(path.to_str().expect("utf-8 path")).expect("no NUL");
         fs.open(&c_path, &options).map(drop)
     };
-    if cfg!(windows) {
+    if cfg!(windows) && fx.engine_version_tuple() < (2, 0, 0) {
         assert!(
             open(&existing).is_ok(),
-            "DuckDB now refuses an existing file on Windows: update the \
-             `FileFlag::CreateNew` docs and this test"
+            "DuckDB 1.5.x on Windows opens an existing file with OPEN_ALWAYS"
         );
     } else {
         assert!(open(&existing).is_err(), "an existing file must be refused");

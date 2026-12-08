@@ -4859,6 +4859,9 @@ quack_rs::scalar_callback!(struct_to_text, |_info, input, output| {
     let reader = unsafe { chunk.struct_reader(0, 2) };
     let mut writer = unsafe { VectorWriter::from_vector(output) };
     for row in 0..rows {
+        if unsafe { chunk.any_null(row) } {
+            continue;
+        }
         let n = unsafe { reader.read_i64(row, 0) };
         let s = unsafe { reader.read_str(row, 1) };
         unsafe { writer.write_varchar(row, &format!("{n}:{s}")) };
@@ -4938,9 +4941,12 @@ quack_rs::scalar_callback!(array_sum, |_info, input, output| {
     let reader = unsafe { VectorReader::from_vector(child, rows * SIZE) };
     let mut writer = unsafe { VectorWriter::from_vector(output) };
     for row in 0..rows {
+        if unsafe { chunk.any_null(row) } {
+            continue;
+        }
         let mut sum = 0_i32;
         for i in 0..SIZE {
-            sum += unsafe { reader.read_i32(row * SIZE + i) };
+            sum = sum.wrapping_add(unsafe { reader.read_i32(row * SIZE + i) });
         }
         unsafe { writer.write_i32(row, sum) };
     }
@@ -5309,7 +5315,7 @@ quack_rs::scalar_callback!(typed_scaled, |info, input, output| {
     let reader = unsafe { chunk.reader(0) };
     let mut writer = unsafe { VectorWriter::from_vector(output) };
     for row in 0..chunk.size() {
-        unsafe { writer.write_i64(row, reader.read_i64(row) * factor) };
+        unsafe { writer.write_i64(row, reader.read_i64(row).wrapping_mul(factor)) };
     }
     unsafe { chunk.propagate_nulls(&mut writer) };
 });

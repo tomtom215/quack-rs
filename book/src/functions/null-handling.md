@@ -163,9 +163,11 @@ quack_rs::scalar_callback!(double_it, |_info, input, output| {
     let reader = unsafe { chunk.reader(0) };
     let mut writer = unsafe { VectorWriter::from_vector(output) };
     for row in 0..chunk.size() {
-        unsafe { writer.write_i64(row, reader.read_i64(row) * 2) };
+        // NULL rows hold arbitrary bytes in their data slot; wrapping arithmetic
+        // avoids overflowing on that garbage before `propagate_nulls` masks it.
+        unsafe { writer.write_i64(row, reader.read_i64(row).wrapping_mul(2)) };
     }
-    // Without this, double_it(i) for a NULL `i` from a column is 0, not NULL.
+    // Without this, double_it(i) for a NULL `i` from a column is garbage, not NULL.
     unsafe { chunk.propagate_nulls(&mut writer) };
 });
 # let con = live_connection();
