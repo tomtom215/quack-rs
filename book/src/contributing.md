@@ -97,7 +97,8 @@ so — `VectorWriter::write_varchar` on a string over 4 GiB, or a builder's
 ### Clippy lint policy
 
 The crate enables the `all`, `pedantic`, `nursery` and `cargo` lint groups, plus
-`undocumented_unsafe_blocks`. All warnings are treated as errors in CI. Lints are
+`undocumented_unsafe_blocks` and `allow_attributes_without_reason`. All warnings
+are treated as errors in CI. Lints are
 suppressed only where they produce false positives for SDK API patterns:
 
 ```toml

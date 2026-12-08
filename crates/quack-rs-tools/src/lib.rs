@@ -12,7 +12,13 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 #![warn(missing_docs)]
 #![cfg_attr(docsrs, feature(doc_cfg))]
-#![cfg_attr(test, allow(clippy::undocumented_unsafe_blocks))]
+#![cfg_attr(
+    test,
+    allow(
+        clippy::undocumented_unsafe_blocks,
+        reason = "unit tests construct mock FFI fixtures whose invariants are the test setup"
+    )
+)]
 
 pub mod append_metadata;
 pub mod scaffold;

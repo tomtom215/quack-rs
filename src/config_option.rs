@@ -830,7 +830,10 @@ mod tests {
     #[test]
     fn scope_enum_clone_eq() {
         let a = ConfigOptionScope::Session;
-        #[allow(clippy::clone_on_copy)]
+        #[allow(
+            clippy::clone_on_copy,
+            reason = "test explicitly exercises the Clone impl on Copy enum"
+        )]
         let b = a.clone();
         assert_eq!(a, b);
     }

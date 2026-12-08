@@ -290,7 +290,10 @@ mod tests {
         config: Arc<String>,
     }
 
-    #[allow(clippy::unnecessary_literal_bound)]
+    #[allow(
+        clippy::unnecessary_literal_bound,
+        reason = "TlsConfigProvider trait methods return &str rather than &'static str"
+    )]
     impl TlsConfigProvider for SecureProvider {
         fn client_config(&self) -> Result<Arc<dyn Any + Send + Sync>, ExtensionError> {
             Ok(self.config.clone())
@@ -319,7 +322,10 @@ mod tests {
 
     struct InsecureProvider;
 
-    #[allow(clippy::unnecessary_literal_bound)]
+    #[allow(
+        clippy::unnecessary_literal_bound,
+        reason = "TlsConfigProvider trait methods return &str rather than &'static str"
+    )]
     impl TlsConfigProvider for InsecureProvider {
         fn client_config(&self) -> Result<Arc<dyn Any + Send + Sync>, ExtensionError> {
             Ok(Arc::new(42u32))
@@ -348,7 +354,10 @@ mod tests {
 
     struct FailingProvider;
 
-    #[allow(clippy::unnecessary_literal_bound)]
+    #[allow(
+        clippy::unnecessary_literal_bound,
+        reason = "TlsConfigProvider trait methods return &str rather than &'static str"
+    )]
     impl TlsConfigProvider for FailingProvider {
         fn client_config(&self) -> Result<Arc<dyn Any + Send + Sync>, ExtensionError> {
             Err(ExtensionError::new("certificate file not found"))
@@ -487,7 +496,10 @@ mod tests {
         // TLS 1.1 must also be flagged as deprecated (not just TLS 1.0)
         struct Tls11Provider;
 
-        #[allow(clippy::unnecessary_literal_bound)]
+        #[allow(
+            clippy::unnecessary_literal_bound,
+            reason = "TlsConfigProvider trait methods return &str rather than &'static str"
+        )]
         impl TlsConfigProvider for Tls11Provider {
             fn client_config(&self) -> Result<Arc<dyn Any + Send + Sync>, ExtensionError> {
                 Ok(Arc::new(()))
@@ -519,7 +531,10 @@ mod tests {
     fn tls13_no_warnings() {
         struct Tls13Provider;
 
-        #[allow(clippy::unnecessary_literal_bound)]
+        #[allow(
+            clippy::unnecessary_literal_bound,
+            reason = "TlsConfigProvider trait methods return &str rather than &'static str"
+        )]
         impl TlsConfigProvider for Tls13Provider {
             fn client_config(&self) -> Result<Arc<dyn Any + Send + Sync>, ExtensionError> {
                 Ok(Arc::new(()))
@@ -550,7 +565,10 @@ mod tests {
         // Provider with valid TLS version but invalid certs accepted
         struct CertOnlyInsecure;
 
-        #[allow(clippy::unnecessary_literal_bound)]
+        #[allow(
+            clippy::unnecessary_literal_bound,
+            reason = "TlsConfigProvider trait methods return &str rather than &'static str"
+        )]
         impl TlsConfigProvider for CertOnlyInsecure {
             fn client_config(&self) -> Result<Arc<dyn Any + Send + Sync>, ExtensionError> {
                 Ok(Arc::new(()))

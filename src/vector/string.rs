@@ -567,7 +567,10 @@ mod tests {
     }
 
     #[test]
-    #[allow(deprecated)]
+    #[allow(
+        deprecated,
+        reason = "intentionally tests deprecated DuckStringView::from_bytes"
+    )]
     fn deprecated_constructor_no_longer_dereferences() {
         // The old safe `from_bytes` used to follow this pointer. It must not.
         let mut bytes = [0u8; DUCK_STRING_SIZE];

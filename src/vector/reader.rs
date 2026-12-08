@@ -843,7 +843,11 @@ mod tests {
         );
 
         let value: i128 = -170_141_183_460_469_231_731_687_303_715_884_105_727;
-        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        #[allow(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "splitting i128 into low and high u64 halves for raw hugeint byte buffer"
+        )]
         let buf = hugeint_bytes(value as u64, (value >> 64) as u64);
         let reader = VectorReader {
             vector: std::ptr::null_mut(),

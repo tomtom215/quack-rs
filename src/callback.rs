@@ -161,7 +161,10 @@ macro_rules! scalar_callback {
         ///
         /// Called by DuckDB. All parameters are provided by the DuckDB runtime.
         /// Panics are caught and reported via `duckdb_scalar_function_set_error`.
-        #[allow(unused_unsafe)]
+        #[allow(
+            unused_unsafe,
+            reason = "generated unsafe extern fn uses explicit unsafe blocks for unsafe_op_in_unsafe_fn compatibility across editions"
+        )]
         pub unsafe extern "C" fn $name(
             $info: ::libduckdb_sys::duckdb_function_info,
             $input: ::libduckdb_sys::duckdb_data_chunk,
@@ -222,7 +225,10 @@ macro_rules! table_scan_callback {
         ///
         /// Called by DuckDB. All parameters are provided by the DuckDB runtime.
         /// Panics are caught; on panic the output chunk size is set to 0.
-        #[allow(unused_unsafe)]
+        #[allow(
+            unused_unsafe,
+            reason = "generated unsafe extern fn uses explicit unsafe blocks for unsafe_op_in_unsafe_fn compatibility across editions"
+        )]
         pub unsafe extern "C" fn $name(
             $info: ::libduckdb_sys::duckdb_function_info,
             $output: ::libduckdb_sys::duckdb_data_chunk,
@@ -276,7 +282,10 @@ macro_rules! table_bind_callback {
         /// # Safety
         ///
         /// Called by DuckDB. `info` is provided by the DuckDB runtime.
-        #[allow(unused_unsafe)]
+        #[allow(
+            unused_unsafe,
+            reason = "generated unsafe extern fn uses explicit unsafe blocks for unsafe_op_in_unsafe_fn compatibility across editions"
+        )]
         pub unsafe extern "C" fn $name($info: ::libduckdb_sys::duckdb_bind_info) {
             // The body is an ordinary `fn`, so it is not an `unsafe` context:
             // unsafe operations in it need their own `unsafe` block.
@@ -325,7 +334,10 @@ macro_rules! table_init_callback {
         /// # Safety
         ///
         /// Called by DuckDB. `info` is provided by the DuckDB runtime.
-        #[allow(unused_unsafe)]
+        #[allow(
+            unused_unsafe,
+            reason = "generated unsafe extern fn uses explicit unsafe blocks for unsafe_op_in_unsafe_fn compatibility across editions"
+        )]
         pub unsafe extern "C" fn $name($info: ::libduckdb_sys::duckdb_init_info) {
             // The body is an ordinary `fn`, so it is not an `unsafe` context:
             // unsafe operations in it need their own `unsafe` block.
@@ -371,7 +383,10 @@ macro_rules! scalar_bind_callback {
         /// # Safety
         ///
         /// Called by DuckDB. `info` is provided by the DuckDB runtime.
-        #[allow(unused_unsafe)]
+        #[allow(
+            unused_unsafe,
+            reason = "generated unsafe extern fn uses explicit unsafe blocks for unsafe_op_in_unsafe_fn compatibility across editions"
+        )]
         pub unsafe extern "C" fn $name($info: $crate::scalar::RawScalarBindInfo) {
             // The body is an ordinary `fn`, so it is not an `unsafe` context:
             // unsafe operations in it need their own `unsafe` block.
@@ -416,7 +431,10 @@ macro_rules! scalar_init_callback {
         /// # Safety
         ///
         /// Called by DuckDB. `info` is provided by the DuckDB runtime.
-        #[allow(unused_unsafe)]
+        #[allow(
+            unused_unsafe,
+            reason = "generated unsafe extern fn uses explicit unsafe blocks for unsafe_op_in_unsafe_fn compatibility across editions"
+        )]
         pub unsafe extern "C" fn $name($info: $crate::scalar::RawScalarInitInfo) {
             // The body is an ordinary `fn`, so it is not an `unsafe` context:
             // unsafe operations in it need their own `unsafe` block.
@@ -459,7 +477,10 @@ macro_rules! aggregate_update_callback {
         /// # Safety
         ///
         /// Called by DuckDB. All parameters are provided by the DuckDB runtime.
-        #[allow(unused_unsafe)]
+        #[allow(
+            unused_unsafe,
+            reason = "generated unsafe extern fn uses explicit unsafe blocks for unsafe_op_in_unsafe_fn compatibility across editions"
+        )]
         pub unsafe extern "C" fn $name(
             $info: ::libduckdb_sys::duckdb_function_info,
             $input: ::libduckdb_sys::duckdb_data_chunk,
@@ -509,7 +530,10 @@ macro_rules! aggregate_combine_callback {
         /// # Safety
         ///
         /// Called by DuckDB. All parameters are provided by the DuckDB runtime.
-        #[allow(unused_unsafe)]
+        #[allow(
+            unused_unsafe,
+            reason = "generated unsafe extern fn uses explicit unsafe blocks for unsafe_op_in_unsafe_fn compatibility across editions"
+        )]
         pub unsafe extern "C" fn $name(
             $info: ::libduckdb_sys::duckdb_function_info,
             $source: *mut ::libduckdb_sys::duckdb_aggregate_state,
@@ -555,7 +579,10 @@ macro_rules! aggregate_finalize_callback {
         /// # Safety
         ///
         /// Called by DuckDB. All parameters are provided by the DuckDB runtime.
-        #[allow(unused_unsafe)]
+        #[allow(
+            unused_unsafe,
+            reason = "generated unsafe extern fn uses explicit unsafe blocks for unsafe_op_in_unsafe_fn compatibility across editions"
+        )]
         pub unsafe extern "C" fn $name(
             $info: ::libduckdb_sys::duckdb_function_info,
             $source: *mut ::libduckdb_sys::duckdb_aggregate_state,
@@ -604,7 +631,10 @@ macro_rules! aggregate_destroy_callback {
         /// # Safety
         ///
         /// Called by `DuckDB`. All parameters are provided by the `DuckDB` runtime.
-        #[allow(unused_unsafe)]
+        #[allow(
+            unused_unsafe,
+            reason = "matches the other callback macros so caller bodies with redundant unsafe blocks stay warning-free"
+        )]
         pub unsafe extern "C" fn $name(
             $states: *mut ::libduckdb_sys::duckdb_aggregate_state,
             $count: ::libduckdb_sys::idx_t,
@@ -737,7 +767,10 @@ macro_rules! cast_callback {
         /// # Safety
         ///
         /// Called by DuckDB. All parameters are provided by the DuckDB runtime.
-        #[allow(unused_unsafe)]
+        #[allow(
+            unused_unsafe,
+            reason = "generated unsafe extern fn uses explicit unsafe blocks for unsafe_op_in_unsafe_fn compatibility across editions"
+        )]
         pub unsafe extern "C" fn $name(
             $info: ::libduckdb_sys::duckdb_function_info,
             $count: ::libduckdb_sys::idx_t,
@@ -846,7 +879,10 @@ macro_rules! cast_callback_result {
         /// # Safety
         ///
         /// Called by DuckDB. All parameters are provided by the DuckDB runtime.
-        #[allow(unused_unsafe)]
+        #[allow(
+            unused_unsafe,
+            reason = "generated unsafe extern fn uses explicit unsafe blocks for unsafe_op_in_unsafe_fn compatibility across editions"
+        )]
         pub unsafe extern "C" fn $name(
             $info: ::libduckdb_sys::duckdb_function_info,
             $count: ::libduckdb_sys::idx_t,
@@ -933,7 +969,10 @@ macro_rules! replacement_scan_callback {
         /// # Safety
         ///
         /// Called by DuckDB. All parameters are provided by the DuckDB runtime.
-        #[allow(unused_unsafe)]
+        #[allow(
+            unused_unsafe,
+            reason = "generated unsafe extern fn uses explicit unsafe blocks for unsafe_op_in_unsafe_fn compatibility across editions"
+        )]
         pub unsafe extern "C" fn $name(
             $info: ::libduckdb_sys::duckdb_replacement_scan_info,
             $table_name: *const ::std::os::raw::c_char,
@@ -1051,7 +1090,10 @@ macro_rules! __copy_callback_impl {
         /// # Safety
         ///
         /// Called by DuckDB. All parameters are provided by the DuckDB runtime.
-        #[allow(unused_unsafe)]
+        #[allow(
+            unused_unsafe,
+            reason = "generated unsafe extern fn uses explicit unsafe blocks for unsafe_op_in_unsafe_fn compatibility across editions"
+        )]
         pub unsafe extern "C" fn $name($info: ::libduckdb_sys::$info_ty) {
             // The body is an ordinary `fn`, so it is not an `unsafe` context:
             // unsafe operations in it need their own `unsafe` block.
@@ -1094,7 +1136,10 @@ macro_rules! copy_sink_callback {
         /// # Safety
         ///
         /// Called by DuckDB. All parameters are provided by the DuckDB runtime.
-        #[allow(unused_unsafe)]
+        #[allow(
+            unused_unsafe,
+            reason = "generated unsafe extern fn uses explicit unsafe blocks for unsafe_op_in_unsafe_fn compatibility across editions"
+        )]
         pub unsafe extern "C" fn $name(
             $info: ::libduckdb_sys::duckdb_copy_function_sink_info,
             $chunk: ::libduckdb_sys::duckdb_data_chunk,

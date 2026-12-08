@@ -255,8 +255,10 @@ mod tests {
     /// The case the check exists for: the `as i16` in `write_decimal` turns
     /// 70000 into 4464, a value that looks valid, and the check refuses it.
     #[test]
-    // The `as` is the cast under test: it is what `write_decimal` does.
-    #[allow(clippy::cast_possible_truncation)]
+    #[allow(
+        clippy::cast_possible_truncation,
+        reason = "deliberately demonstrates the narrowing cast that write_decimal performs"
+    )]
     fn unscaled_decimal_refuses_what_a_narrowing_cast_would_wrap() {
         assert_eq!(70_000_i128 as i16, 4_464);
         let err = validate_unscaled_decimal(4, 70_000)

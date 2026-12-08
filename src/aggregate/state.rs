@@ -109,7 +109,10 @@ fn process_salt() -> usize {
     *SALT.get_or_init(|| {
         let mut h = std::collections::hash_map::RandomState::new().build_hasher();
         h.write_u64(0xA5A5_5A5A_C3C3_3C3C);
-        #[allow(clippy::cast_possible_truncation)]
+        #[allow(
+            clippy::cast_possible_truncation,
+            reason = "truncating the 64-bit random hash to usize on 32-bit targets keeps the low bits as salt"
+        )]
         let raw = h.finish() as usize;
         raw & !1
     })
@@ -297,9 +300,10 @@ impl<T: AggregateState> FfiState<T> {
     fn type_hash() -> usize {
         let mut hasher = Fnv1a::new();
         core::hash::Hash::hash(&core::any::TypeId::of::<T>(), &mut hasher);
-        // Truncation on 32-bit targets keeps the low half, which is as good a
-        // salt as any.
-        #[allow(clippy::cast_possible_truncation)]
+        #[allow(
+            clippy::cast_possible_truncation,
+            reason = "truncation on 32-bit targets keeps the low half as salt"
+        )]
         let hash = core::hash::Hasher::finish(&hasher) as usize;
         hash
     }
@@ -671,7 +675,10 @@ mod tests {
     impl AggregateState for Big {}
 
     /// Aligned more strictly than `usize`.
-    #[allow(dead_code)] // only its layout matters
+    #[allow(
+        dead_code,
+        reason = "test state type; only its size and alignment matter"
+    )]
     #[derive(Default)]
     #[repr(align(32))]
     struct Aligned(u8);
@@ -681,12 +688,18 @@ mod tests {
     struct Zst;
     impl AggregateState for Zst {}
 
-    #[allow(dead_code)] // only its layout matters
+    #[allow(
+        dead_code,
+        reason = "test state type; only its size and alignment matter"
+    )]
     #[derive(Default)]
     struct Odd([u8; 3]);
     impl AggregateState for Odd {}
 
-    #[allow(dead_code)] // only its layout matters
+    #[allow(
+        dead_code,
+        reason = "test state type; only its size and alignment matter"
+    )]
     struct AtLimit([u8; INLINE_LIMIT]);
     impl Default for AtLimit {
         fn default() -> Self {
@@ -695,7 +708,10 @@ mod tests {
     }
     impl AggregateState for AtLimit {}
 
-    #[allow(dead_code)] // only its layout matters
+    #[allow(
+        dead_code,
+        reason = "test state type; only its size and alignment matter"
+    )]
     struct OverLimit([u8; INLINE_LIMIT + 1]);
     impl Default for OverLimit {
         fn default() -> Self {

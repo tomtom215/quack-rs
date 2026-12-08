@@ -50,7 +50,10 @@ use quack_rs::error::ExtensionError;
 /// Results of checking a release profile configuration.
 ///
 /// Each field indicates whether the corresponding setting is present and correct.
-#[allow(clippy::struct_excessive_bools)]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "each boolean independently reports whether one recommended Cargo release profile setting is present"
+)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReleaseProfileCheck {
     /// `panic = "unwind"` is set (required for quack-rs's panic safety).

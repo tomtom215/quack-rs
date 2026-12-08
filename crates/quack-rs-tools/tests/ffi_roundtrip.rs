@@ -17,8 +17,8 @@
     clippy::manual_assert,
     clippy::err_expect,
     clippy::case_sensitive_file_extension_comparisons,
-    // Test code: each block's invariant is the test's own setup (Cargo.toml).
-    clippy::undocumented_unsafe_blocks
+    clippy::undocumented_unsafe_blocks,
+    reason = "exhaustive FFI roundtrip test suite opts out of pedantic style lints, boundary casts, and test-local unsafe docs"
 )]
 
 //! End-to-end FFI round-trips against a real `DuckDB`.
@@ -153,7 +153,10 @@ impl Fixture {
     /// The linked engine's major version, from `duckdb_library_version()`:
     /// `1` for the 1.x releases, `2` for 2.0.0. For tests that pin behaviour
     /// a major release changed, so each engine is held to its own.
-    #[allow(clippy::unused_self)] // the fixture proves the C API is initialised
+    #[allow(
+        clippy::unused_self,
+        reason = "receiver witnesses that the DuckDB C API dispatch table is initialised"
+    )]
     fn engine_major(&self) -> u64 {
         // SAFETY: `Fixture::open` initialised the dispatch table.
         let version = unsafe { quack_rs::abi::engine_version() }.expect("duckdb_library_version");

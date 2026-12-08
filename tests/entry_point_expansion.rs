@@ -44,7 +44,12 @@ fn macro_text(source: &str, name: &str) -> String {
 /// same paths. `extern crate self as libduckdb_sys` makes the fixture its own
 /// `libduckdb_sys`.
 const STAND_INS: &str = r#"
-#![allow(non_camel_case_types, dead_code, unused_unsafe)]
+#![allow(
+    non_camel_case_types,
+    dead_code,
+    unused_unsafe,
+    reason = "minimal FFI stand-ins use C type names, uncalled stubs, and edition-agnostic unsafe blocks for macro expansion tests"
+)]
 extern crate self as libduckdb_sys;
 
 pub type duckdb_extension_info = *mut ::core::ffi::c_void;

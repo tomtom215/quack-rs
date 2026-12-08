@@ -134,7 +134,13 @@ fn every_getter(value: &Value) -> GetterResults {
     let _ = format!("{value:?}");
     #[cfg(feature = "duckdb-1-5")]
     let _ = value.display_string();
-    #[cfg_attr(not(feature = "duckdb-1-5"), allow(unused_mut))]
+    #[cfg_attr(
+        not(feature = "duckdb-1-5"),
+        allow(
+            unused_mut,
+            reason = "mutated below only when feature duckdb-1-5 is enabled"
+        )
+    )]
     let mut out = vec![
         ("VARCHAR", value.as_str().ok()),
         ("BOOLEAN", value.as_bool().map(|x| text(&Value::boolean(x)))),
@@ -459,7 +465,13 @@ fn temporal_constructors_reject_what_duckdb_cannot_render() {
     // `duckdb-1-5`) `display_string` — to what DuckDB's SQL prints.
     let ok = |v: Result<Value, _>| v.expect("in range");
     let tz_max = ((DAY_US as u64) << 24) | (2 * 57_599);
-    #[cfg_attr(not(feature = "duckdb-1-5"), allow(unused_mut))]
+    #[cfg_attr(
+        not(feature = "duckdb-1-5"),
+        allow(
+            unused_mut,
+            reason = "mutated below only when feature duckdb-1-5 is enabled"
+        )
+    )]
     let mut cases: Vec<(Value, &str)> = vec![
         (ok(Value::time(0)), "00:00:00"),
         (ok(Value::time(DAY_US)), "24:00:00"),
@@ -549,10 +561,11 @@ type Rendered = (Result<String, String>, Option<bool>, String, Option<i64>);
 
 static RENDERED: Mutex<Vec<(&'static str, Rendered)>> = Mutex::new(Vec::new());
 
-// `Option` so the two variants share a signature: without `duckdb-1-5` there
-// is no `display_string` to ask.
 #[cfg(feature = "duckdb-1-5")]
-#[allow(clippy::unnecessary_wraps)]
+#[allow(
+    clippy::unnecessary_wraps,
+    reason = "returns Option to match the non-duckdb-1-5 stub signature"
+)]
 fn display_produced_text(value: &Value) -> Option<bool> {
     Some(value.display_string().is_some())
 }

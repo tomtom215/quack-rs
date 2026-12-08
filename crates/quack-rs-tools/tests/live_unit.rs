@@ -5,7 +5,10 @@
 //! was split into `quack-rs-tools`.
 
 #![cfg(feature = "_duckdb-testing")]
-#![allow(clippy::undocumented_unsafe_blocks)]
+#![allow(
+    clippy::undocumented_unsafe_blocks,
+    reason = "live-DuckDB tests construct raw FFI fixtures whose invariants are the test setup"
+)]
 
 mod live_unit {
     mod abi;

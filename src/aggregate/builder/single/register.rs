@@ -50,7 +50,10 @@ impl AggregateFunctionBuilder {
     /// - The `state_size`, `init` and `destructor` callbacks, and the ones
     ///   that read the state, must describe the same state; see
     ///   [`ffi_state`][Self::ffi_state].
-    #[allow(clippy::too_many_lines)]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "registration validates inputs, configures the FFI handle, and cleans up on error in one linear sequence"
+    )]
     pub unsafe fn register(self, con: duckdb_connection) -> Result<(), ExtensionError> {
         // See `ScalarFunctionBuilder::register` -- validate before allocating.
         self.check_parts()?;

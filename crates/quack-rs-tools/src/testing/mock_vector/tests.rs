@@ -460,7 +460,10 @@ fn reader_uuid_round_trip() {
     // callback pass its tests and still write the wrong UUID.
     assert_eq!(r.try_get_uuid(0), Some(bits));
     assert_eq!(r.try_get_i128(0), Some(storage));
-    #[allow(clippy::cast_sign_loss)]
+    #[allow(
+        clippy::cast_sign_loss,
+        reason = "reinterpreting i128 storage bits as u128 to verify top-bit flip"
+    )]
     {
         assert_ne!(storage as u128, bits);
     }

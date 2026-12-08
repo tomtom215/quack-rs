@@ -689,7 +689,10 @@ fn table_functions() -> Vec<(&'static str, TableFunctionBuilder)> {
         )
     }
 
-    #[allow(clippy::unnecessary_wraps)] // the scan closure's signature
+    #[allow(
+        clippy::unnecessary_wraps,
+        reason = "scan callback signature requires Result return type"
+    )]
     fn scan_total(
         total: &mut Total,
         chunk: &DataChunk,

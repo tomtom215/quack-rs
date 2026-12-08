@@ -9,7 +9,10 @@
 //! `MockRegistrar`, `scaffold`, `validate`) live in
 //! `crates/quack-rs-tools/tests/tools_integration.rs`.
 
-#![allow(clippy::undocumented_unsafe_blocks)]
+#![allow(
+    clippy::undocumented_unsafe_blocks,
+    reason = "integration tests construct raw FFI fixtures whose invariants are the test setup"
+)]
 
 use quack_rs::aggregate::AggregateState;
 use quack_rs::interval::{interval_to_micros, interval_to_micros_saturating, DuckInterval};

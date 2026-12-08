@@ -34,8 +34,13 @@ fn first_varchar(con: &OwnedConnection, sql: &str) -> String {
 /// Every scalar getter on `value`, as `Some(true)` if it produced a value.
 /// Calling each one is the point: none may abort or crash.
 fn all_scalar_getters(value: &Value) -> Vec<(&'static str, bool)> {
-    // `mut` is used only by the `duckdb-1-5` additions below.
-    #[cfg_attr(not(feature = "duckdb-1-5"), allow(unused_mut))]
+    #[cfg_attr(
+        not(feature = "duckdb-1-5"),
+        allow(
+            unused_mut,
+            reason = "mutated below only when feature duckdb-1-5 is enabled"
+        )
+    )]
     let mut out = vec![
         ("i8", value.as_i8().is_some()),
         ("i16", value.as_i16().is_some()),
@@ -229,8 +234,13 @@ fn every_getter_is_safe_on_every_value_type() {
     let enum_ty = LogicalType::enum_type(&["a", "b"]);
     let list_ty = LogicalType::new(TypeId::BigInt);
     let struct_ty = LogicalType::struct_type(&[("x", TypeId::BigInt)]);
-    // `mut` is used only by the `duckdb-1-5` additions below.
-    #[cfg_attr(not(feature = "duckdb-1-5"), allow(unused_mut))]
+    #[cfg_attr(
+        not(feature = "duckdb-1-5"),
+        allow(
+            unused_mut,
+            reason = "mutated below only when feature duckdb-1-5 is enabled"
+        )
+    )]
     let mut values = vec![
         Value::boolean(true),
         Value::tinyint(-1),

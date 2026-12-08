@@ -66,7 +66,10 @@ quack_rs::scalar_callback!(varchar_probe, |_info, input, output| {
             assert_eq!(safe.len(), text.len());
         }
         // The deprecated one cannot follow a pointer, and says so with `None`.
-        #[allow(deprecated)]
+        #[allow(
+            deprecated,
+            reason = "intentionally tests deprecated DuckStringView::from_bytes"
+        )]
         let legacy = DuckStringView::from_bytes(raw);
         assert_eq!(legacy.len(), text.len());
         assert_eq!(legacy.as_str(), inline.then_some(text));

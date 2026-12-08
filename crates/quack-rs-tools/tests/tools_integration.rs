@@ -4,7 +4,10 @@
 //! Pure-Rust integration tests for `quack-rs-tools`: `AggregateTestHarness`,
 //! `MockVector*`, `MockRegistrar`, `scaffold`, and `validate`.
 
-#![allow(clippy::undocumented_unsafe_blocks)]
+#![allow(
+    clippy::undocumented_unsafe_blocks,
+    reason = "integration tests construct mock FFI fixtures whose invariants are the test setup"
+)]
 
 use quack_rs::aggregate::AggregateState;
 use quack_rs::types::TypeId;

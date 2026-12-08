@@ -22,14 +22,13 @@
 //! sequence so nothing else allocates concurrently.
 
 #![cfg(feature = "_duckdb-testing")]
-// Test code: casts at FFI edges and one long scenario list, as in
-// `tests/ffi_roundtrip.rs`; each unsafe block's invariant is the test's setup.
 #![allow(
     clippy::cast_possible_truncation,
     clippy::cast_possible_wrap,
     clippy::too_many_lines,
     clippy::struct_field_names,
-    clippy::undocumented_unsafe_blocks
+    clippy::undocumented_unsafe_blocks,
+    reason = "leak test harness uses FFI boundary casts, long scenario lists, and test-local unsafe setup"
 )]
 
 use std::alloc::{GlobalAlloc, Layout, System};

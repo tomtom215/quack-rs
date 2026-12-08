@@ -64,7 +64,7 @@ fn main() {
         let abs = page.to_str().expect("page paths must be UTF-8");
         writeln!(
             code,
-            "#[doc = include_str!({abs:?})]\n#[allow(non_snake_case)]\npub mod p{i}_{} {{}}",
+            "#[doc = include_str!({abs:?})]\n#[allow(non_snake_case, reason = \"generated module names preserve book page filenames\")]\npub mod p{i}_{} {{}}",
             sanitise(rel)
         )
         .expect("writing to a String cannot fail");

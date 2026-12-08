@@ -318,7 +318,10 @@ macro_rules! __quack_rs_entry_point_fn {
         // `unsafe { … }` a registration closure rightly writes around its own
         // unsafe calls would otherwise warn as nested (`unused_unsafe`), and
         // fail a `-D warnings` build of the extension.
-        #[allow(unused_unsafe)]
+        #[allow(
+            unused_unsafe,
+            reason = "macro expands $register inside an unsafe block in an unsafe fn, which would otherwise trigger nested unused_unsafe"
+        )]
         pub unsafe extern "C" fn $fn_name(
             info: ::libduckdb_sys::duckdb_extension_info,
             access: *const ::libduckdb_sys::duckdb_extension_access,

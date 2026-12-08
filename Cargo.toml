@@ -35,6 +35,8 @@ return_self_not_must_use = "allow"
 # exempt (`cfg_attr(test, ...)` in src/lib.rs and each tests/*.rs crate root):
 # its invariants are the test's own setup.
 undocumented_unsafe_blocks = "warn"
+# Every `#[allow(...)]` / `#![allow(...)]` states why the lint is suppressed.
+allow_attributes_without_reason = "warn"
 
 [package]
 name = "quack-rs"

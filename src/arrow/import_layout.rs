@@ -506,7 +506,10 @@ const fn max_rows(max: u64) -> u64 {
 /// # Safety
 ///
 /// As [`check`], for `node` and `shape`.
-#[allow(clippy::too_many_lines)]
+#[allow(
+    clippy::too_many_lines,
+    reason = "recursively validates all Arrow array layout invariants for a node in one cohesive pass"
+)]
 unsafe fn check_node(
     node: &RawArrowArray,
     shape: &Shape,

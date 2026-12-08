@@ -46,7 +46,7 @@
 //! #[derive(Clone)]
 //! struct Factor(i64);
 //!
-//! # #[allow(unused)]
+//! # #[allow(unused, reason = "doctest callback illustrates signature without registration")]
 //! unsafe extern "C" fn my_bind(info: quack_rs::scalar::RawScalarBindInfo) {
 //!     // SAFETY: DuckDB passes a valid bind info.
 //!     let bind = unsafe { ScalarBindInfo::new(info) };

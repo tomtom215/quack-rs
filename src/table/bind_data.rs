@@ -212,7 +212,10 @@ impl<T: 'static> core::fmt::Debug for FfiBindData<T> {
 mod tests {
     use super::*;
 
-    #[allow(dead_code)]
+    #[allow(
+        dead_code,
+        reason = "test fixture type used only as a type parameter for FfiBindData"
+    )]
     struct Config {
         value: i32,
     }
@@ -240,7 +243,10 @@ mod tests {
     }
 
     #[test]
-    #[allow(deprecated)]
+    #[allow(
+        deprecated,
+        reason = "intentionally tests deprecated FfiBindData::get_from_bind"
+    )]
     fn get_from_bind_always_returns_none() {
         // Pinned so the deprecation note stays truthful: DuckDB exposes no
         // duckdb_bind_get_bind_data, so there is nothing this could return.

@@ -29,7 +29,13 @@ use super::Fixture;
 /// What the cast adds to each blob's length.
 struct Offset(i64);
 /// A second type, to be asked for by mistake.
-struct NotAnOffset(#[allow(dead_code)] i64);
+struct NotAnOffset(
+    #[allow(
+        dead_code,
+        reason = "distinct dummy type used only to test extra_info type-mismatch detection"
+    )]
+    i64,
+);
 
 static OFFSET_DROPS: AtomicUsize = AtomicUsize::new(0);
 impl Drop for Offset {

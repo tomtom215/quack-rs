@@ -836,7 +836,10 @@ mod tests {
     }
 
     #[test]
-    #[allow(clippy::redundant_clone)]
+    #[allow(
+        clippy::redundant_clone,
+        reason = "test explicitly exercises SecretEntry::clone"
+    )]
     fn secret_entry_clone() {
         let e1 = SecretEntry::new("a", "b").with_field("k", "v");
         let e2 = e1.clone();

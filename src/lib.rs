@@ -162,7 +162,13 @@
 // so this line is inert there. Locally:
 // `RUSTDOCFLAGS="--cfg docsrs" cargo +nightly doc --features duckdb-1-5-4`.
 #![cfg_attr(docsrs, feature(doc_cfg))]
-#![cfg_attr(test, allow(clippy::undocumented_unsafe_blocks))]
+#![cfg_attr(
+    test,
+    allow(
+        clippy::undocumented_unsafe_blocks,
+        reason = "unit tests construct raw FFI fixtures whose invariants are the test setup"
+    )
+)]
 
 // quack-rs supports 64-bit targets and `wasm32-unknown-emscripten` (the
 // DuckDB-WASM target). The `duckdb_string_t` layout reserves 8 bytes for the

@@ -293,7 +293,10 @@ impl ScalarFunctionSetBuilder {
     /// # Safety
     ///
     /// As [`register`][Self::register].
-    #[allow(clippy::too_many_lines)]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "registration validates inputs, configures each overload handle, and cleans up on error in one linear FFI sequence"
+    )]
     pub(crate) unsafe fn register_with(
         self,
         con: duckdb_connection,

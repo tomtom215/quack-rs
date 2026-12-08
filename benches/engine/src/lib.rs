@@ -11,7 +11,13 @@
 //! case. They are the floor the SDK is compared with, not a recommendation to
 //! avoid the SDK. Each pair returns the same values (`compare.py --check`
 //! verifies it), so the comparison is of cost, not of behaviour.
-#![allow(clippy::all, clippy::pedantic, clippy::nursery, missing_docs)]
+#![allow(
+    clippy::all,
+    clippy::pedantic,
+    clippy::nursery,
+    missing_docs,
+    reason = "benchmark extension compares SDK functions with raw FFI twins and is not published"
+)]
 
 use std::ffi::{c_char, CString};
 

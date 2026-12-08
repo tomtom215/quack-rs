@@ -13,7 +13,10 @@
 //!     --github-repo janedoe/duckdb-my-ext
 //! ```
 
-#![allow(missing_docs)]
+#![allow(
+    missing_docs,
+    reason = "CLI binary entrypoint is not a public library API"
+)]
 
 mod cli;
 mod write;
