@@ -748,6 +748,18 @@ impl VectorReader {
     pub const fn all_valid(&self) -> bool {
         self.validity.is_null()
     }
+
+    /// A reader attached to no vector, for layout and accessor tests that never
+    /// call FFI.
+    #[cfg(test)]
+    pub(crate) const fn detached(row_count: usize) -> Self {
+        Self {
+            vector: core::ptr::null_mut(),
+            data: core::ptr::null(),
+            validity: core::ptr::null_mut(),
+            row_count,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -934,5 +946,20 @@ mod tests {
                 assert_eq!(got, documented, "row {row}, mask {words:x?}");
             }
         }
+    }
+
+    #[test]
+    fn all_valid_reflects_whether_validity_mask_is_null() {
+        let no_mask = VectorReader::detached(4);
+        assert!(no_mask.all_valid());
+
+        let mut mask = [u64::MAX];
+        let with_mask = VectorReader {
+            vector: std::ptr::null_mut(),
+            data: std::ptr::null(),
+            validity: mask.as_mut_ptr(),
+            row_count: 4,
+        };
+        assert!(!with_mask.all_valid());
     }
 }

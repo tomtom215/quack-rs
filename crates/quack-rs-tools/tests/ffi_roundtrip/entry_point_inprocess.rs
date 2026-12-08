@@ -389,8 +389,8 @@ fn the_entry_point_macros_load_through_the_same_sequence() {
         assert_eq!(loader.error(), None, "{name}");
         assert_eq!(
             loader.requested().as_deref(),
-            Some(quack_rs::DUCKDB_API_VERSION),
-            "{name}: the macros ask for the crate's C API version"
+            Some(quack_rs::abi::default_api_version()),
+            "{name}: the macros ask for the crate's default C API version"
         );
         assert_eq!(call(&fx, name), Some(42), "{name}");
     }

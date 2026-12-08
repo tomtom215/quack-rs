@@ -202,15 +202,13 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          for pkg in "$CRATE" "quack-rs-tools"; do
-            echo "::group::Package contents ($pkg)"
-            cargo package -p "$pkg" --list --no-verify --locked
-            echo "::endgroup::"
+          echo "::group::Package contents (workspace)"
+          cargo package --workspace --list --no-verify --locked
+          echo "::endgroup::"
 
-            echo "::group::Build .crate archive ($pkg)"
-            cargo package -p "$pkg" --no-verify --locked
-            echo "::endgroup::"
-          done
+          echo "::group::Build .crate archives (workspace)"
+          cargo package --workspace --no-verify --locked
+          echo "::endgroup::"
 
           CRATE_FILE="target/package/${CRATE}-${VERSION}.crate"
           TOOLS_FILE="target/package/quack-rs-tools-${VERSION}.crate"
@@ -434,9 +432,9 @@ jobs:
             echo "::error::this job's rustc is '$rustc_here', the package job's was '$ATTESTED_RUSTC'; nothing was published."
             exit 1
           fi
+          cargo package --workspace --no-verify --locked
           for pkg in "$CRATE" "quack-rs-tools"; do
             FILE="${pkg}-${VERSION}.crate"
-            cargo package -p "$pkg" --no-verify --locked
             want=$(awk -v f="$FILE" '$2 == f || $2 == "./" f { print $1 }' "$RUNNER_TEMP/release-artifacts/SHA256SUMS")
             got=$(sha256sum "${CARGO_TARGET_DIR:-target}/package/$FILE" | awk '{ print $1 }')
             echo "$FILE attested: $want"

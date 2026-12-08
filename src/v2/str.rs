@@ -11,7 +11,7 @@
 
 use std::os::raw::c_char;
 
-use libduckdb_sys::v2::{duckdb_v2_str, idx_t};
+use super::ffi::{duckdb_v2_str, idx_t};
 
 /// Builds a borrowed `duckdb_v2_str` view over a Rust `&str`.
 ///
@@ -98,5 +98,23 @@ mod tests {
         };
         // SAFETY: null pointer short-circuits before dereference.
         assert_eq!(unsafe { v2_str_as_bytes(bad) }, &[] as &[u8]);
+    }
+
+    #[test]
+    fn excessive_length_yields_empty_safely() {
+        let byte: u8 = b'x';
+        let zero_len = duckdb_v2_str {
+            ptr: (&raw const byte).cast::<c_char>(),
+            len: 0,
+        };
+        // SAFETY: zero length returns `&[]` before reading bytes.
+        assert_eq!(unsafe { v2_str_as_bytes(zero_len) }, &[] as &[u8]);
+
+        let huge = duckdb_v2_str {
+            ptr: (&raw const byte).cast::<c_char>(),
+            len: u64::try_from(isize::MAX).expect("isize::MAX is positive") + 1,
+        };
+        // SAFETY: length > isize::MAX returns `&[]` before creating a slice.
+        assert_eq!(unsafe { v2_str_as_bytes(huge) }, &[] as &[u8]);
     }
 }

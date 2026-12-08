@@ -693,6 +693,35 @@ mod tests {
         assert_eq!(interval_to_micros_saturating(iv), i64::MIN);
     }
 
+    #[test]
+    fn sql_eq_requires_all_three_normalized_components_to_match() {
+        let base = DuckInterval {
+            months: 1,
+            days: 2,
+            micros: 3,
+        };
+        assert!(base.sql_eq(DuckInterval {
+            months: 0,
+            days: 32,
+            micros: 3,
+        }));
+        assert!(!base.sql_eq(DuckInterval {
+            months: 2,
+            days: 2,
+            micros: 3,
+        }));
+        assert!(!base.sql_eq(DuckInterval {
+            months: 1,
+            days: 3,
+            micros: 3,
+        }));
+        assert!(!base.sql_eq(DuckInterval {
+            months: 1,
+            days: 2,
+            micros: 4,
+        }));
+    }
+
     mod proptest_interval {
         use super::*;
         use proptest::prelude::*;

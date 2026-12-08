@@ -324,9 +324,13 @@ mod tests {
         let options = EntryPointOptions::from(AbiPolicy::Trust);
         assert_eq!(options.get_abi_policy(), AbiPolicy::Trust);
         assert_eq!(options.get_registration(), Registration::Transactional);
-        let options = options.registration(Registration::Autocommit);
+        assert_eq!(options.get_api_version(), None);
+        let options = options
+            .registration(Registration::Autocommit)
+            .api_version("v1.5.6");
         assert_eq!(options.get_abi_policy(), AbiPolicy::Trust);
         assert_eq!(options.get_registration(), Registration::Autocommit);
+        assert_eq!(options.get_api_version(), Some("v1.5.6"));
     }
 
     /// The scope tracks connections across threads and supports nested scopes
@@ -352,16 +356,20 @@ mod tests {
             );
             assert_eq!(copy_format_scope(inner_con, "myfmt"), None);
             // Visible from a scoped worker thread too (`ACID-A2`).
-            let outer_addr = outer_con as usize;
-            let outer_db_addr = outer_db as usize;
-            std::thread::scope(|s| {
-                s.spawn(move || {
-                    assert_eq!(
-                        copy_format_scope(outer_addr as _, "myfmt"),
-                        Some((outer_db_addr as _, true))
-                    );
+            // Emscripten / wasm32 without pthreads cannot spawn OS threads.
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                let outer_addr = outer_con as usize;
+                let outer_db_addr = outer_db as usize;
+                std::thread::scope(|s| {
+                    s.spawn(move || {
+                        assert_eq!(
+                            copy_format_scope(outer_addr as _, "myfmt"),
+                            Some((outer_db_addr as _, true))
+                        );
+                    });
                 });
-            });
+            }
             {
                 let _inner = Scope::enter(inner_con, inner_db);
                 assert_eq!(

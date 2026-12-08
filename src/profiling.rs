@@ -111,9 +111,9 @@ impl<'con> ProfilingInfo<'con> {
         self.info
     }
 
-    /// Retrieves a single profiling metric by `key` (e.g., `c"OPERATOR_TYPE"`,
-    /// `c"OPERATOR_TIMING"`, `c"CPU_TIME"`), or `None` if the metric is not
-    /// present on this node.
+    /// Retrieves a single profiling metric by `key` (e.g., `c"OPERATOR_TYPE"`
+    /// on `DuckDB` 1.x or `c"type"` on `DuckDB` 2.0+, `c"OPERATOR_TIMING"`,
+    /// `c"CPU_TIME"`), or `None` if the metric is not present on this node.
     #[must_use]
     pub fn value(&self, key: &CStr) -> Option<Value> {
         // SAFETY: `self.info` is valid for `'con`; `key` is NUL-terminated.

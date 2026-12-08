@@ -512,3 +512,71 @@ impl core::fmt::Debug for AggregateFunctionBuilder {
             .finish()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use libduckdb_sys::{
+        duckdb_aggregate_state, duckdb_data_chunk, duckdb_function_info, duckdb_vector, idx_t,
+    };
+
+    use super::*;
+
+    unsafe extern "C" fn dummy_size(_: duckdb_function_info) -> idx_t {
+        8
+    }
+    unsafe extern "C" fn dummy_init(_: duckdb_function_info, _: duckdb_aggregate_state) {}
+    unsafe extern "C" fn dummy_update(
+        _: duckdb_function_info,
+        _: duckdb_data_chunk,
+        _: *mut duckdb_aggregate_state,
+    ) {
+    }
+    unsafe extern "C" fn dummy_combine(
+        _: duckdb_function_info,
+        _: *mut duckdb_aggregate_state,
+        _: *mut duckdb_aggregate_state,
+        _: idx_t,
+    ) {
+    }
+    unsafe extern "C" fn dummy_finalize(
+        _: duckdb_function_info,
+        _: *mut duckdb_aggregate_state,
+        _: duckdb_vector,
+        _: idx_t,
+        _: idx_t,
+    ) {
+    }
+
+    #[test]
+    fn offline_accessors_and_validation_cover_single_aggregate() {
+        let incomplete = AggregateFunctionBuilder::new("my_sum");
+        assert_eq!(incomplete.name(), "my_sum");
+        assert_eq!(incomplete.params(), []);
+        assert_eq!(incomplete.return_type(), None);
+        assert!(incomplete.validate_offline().is_err());
+
+        let valid = AggregateFunctionBuilder::new("my_sum")
+            .param(TypeId::BigInt)
+            .param(TypeId::Double)
+            .returns(TypeId::BigInt)
+            .state_size(dummy_size)
+            .init(dummy_init)
+            .update(dummy_update)
+            .combine(dummy_combine)
+            .finalize(dummy_finalize);
+        assert_eq!(valid.name(), "my_sum");
+        assert_eq!(valid.params(), &[TypeId::BigInt, TypeId::Double]);
+        assert_eq!(valid.return_type(), Some(TypeId::BigInt));
+        assert!(valid.validate_offline().is_ok());
+
+        let composite = AggregateFunctionBuilder::new("my_sum")
+            .param(TypeId::List)
+            .returns(TypeId::BigInt)
+            .state_size(dummy_size)
+            .init(dummy_init)
+            .update(dummy_update)
+            .combine(dummy_combine)
+            .finalize(dummy_finalize);
+        assert!(composite.validate_offline().is_err());
+    }
+}

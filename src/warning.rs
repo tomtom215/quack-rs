@@ -189,7 +189,7 @@ impl WarningCollector {
         let mut list = self.lock();
         if list.len() < self.limit {
             list.push(warning);
-        } else if self.limit > 0 && warning.severity >= WarningSeverity::High {
+        } else if warning.severity >= WarningSeverity::High {
             let victim = list
                 .iter()
                 .position(|w| w.severity == WarningSeverity::Info)
@@ -589,7 +589,8 @@ mod tests {
         assert_eq!((c.len(), c.dropped()), (1, 0));
         let full = WarningCollector::with_limit(0);
         full.emit(warning("X", WarningSeverity::Info));
-        assert_eq!((full.len(), full.dropped()), (0, 1));
+        full.emit(warning("H", WarningSeverity::High));
+        assert_eq!((full.len(), full.dropped()), (0, 2));
         full.clear();
         assert_eq!(full.dropped(), 0);
     }

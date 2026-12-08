@@ -138,11 +138,8 @@ pub(super) const fn timestamp_from_parts(days: i32, time_micros: i64) -> Option<
     let Some(micros) = day_micros.checked_add(time_micros) else {
         return None;
     };
-    if micros == i64::MIN
-        || micros == TIMESTAMP_INFINITY_MICROS
-        || micros == TIMESTAMP_NEGATIVE_INFINITY_MICROS
-        || !timestamp_decomposes(micros)
-    {
+    // `timestamp_decomposes` also rejects `i64::MIN` and both infinity sentinels.
+    if !timestamp_decomposes(micros) {
         return None;
     }
     Some(micros)

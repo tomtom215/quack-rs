@@ -37,12 +37,14 @@
 
 pub mod entry_point;
 pub mod error;
+pub mod ffi;
 pub mod handles;
 pub mod static_ext;
 pub mod str;
 
 pub use entry_point::{init_extension_v2, RawExtensionInput, DUCKDB_V2_API_VERSION};
 pub use error::{check_v2, write_load_error, ErrorInfo, V2Error};
+pub use ffi::DUCKDB_V2_ERROR;
 pub use handles::{library_version, ContextHandle, ExtensionHandle, FactoryHandle};
 pub use static_ext::{DuckDbExtensionDescriptor, DUCKDB_EXTENSION_DESCRIPTOR_VERSION};
 pub use str::{v2_str_as_bytes, v2_str_from_rust, v2_str_to_string};

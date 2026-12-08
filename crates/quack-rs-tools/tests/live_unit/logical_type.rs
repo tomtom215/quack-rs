@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: MIT
-use quack_rs::types::{LogicalType, TypeId};
+use quack_rs::types::{LogicalType, TypeId, MAX_UNION_MEMBERS};
 use quack_rs_tools::testing::InMemoryDb;
-
-const MAX_UNION_MEMBERS: usize = 256;
 
 #[test]
 fn try_constructors_reject_interior_null_bytes() {

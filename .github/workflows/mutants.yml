@@ -239,12 +239,13 @@ jobs:
             [ -n "$re" ] && ARGS+=(--exclude-re "$re")
           done < <(sed -n '/^exclude_re = \[/,/^]/p' .cargo/mutants.toml | grep -oE '"[^"]+"' | tr -d '"')
 
-          # `--features duckdb-1-5-4` is explicit as well as in .cargo/mutants.toml:
-          # until the config moved there (Sept 2026) cargo-mutants never read it,
-          # and the flag keeps the job correct if it moves again. Without it the
-          # duckdb-1-5-gated code (type_id's 1.5 type arms, the whole error_data
-          # module, the arrow bridge) is cfg'd out — its mutations would be
-          # inert and reported as false "missed".
+          # `--features duckdb-2-0,capi-v2-unstable` is explicit as well as in
+          # .cargo/mutants.toml: until the config moved there (Sept 2026)
+          # cargo-mutants never read it, and the flag keeps the job correct if
+          # it moves again. Without it the duckdb-1-5 / duckdb-2-0 /
+          # capi-v2-unstable-gated code (type_id's 1.5 type arms, error_data,
+          # arrow bridge, v2 entry point and handles) is cfg'd out — its
+          # mutations would be inert and reported as false "missed".
           #
           # `--cargo-arg=--lib` kills mutants with FAST, deterministic *unit*
           # tests: the bundled-DuckDB integration suite is slow, and run
@@ -266,7 +267,7 @@ jobs:
           set +e
           cargo mutants "${ARGS[@]}" \
             --package quack-rs \
-            --features duckdb-2-0 \
+            --features duckdb-2-0,capi-v2-unstable \
             --cargo-arg=--lib \
             --exclude-re 'ErrorData' \
             --output . \

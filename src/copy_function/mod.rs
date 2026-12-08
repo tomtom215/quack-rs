@@ -711,5 +711,20 @@ mod tests {
         assert!(b.global_init.is_none());
         assert!(b.sink.is_none());
         assert!(b.finalize.is_none());
+        assert!(b.validate_offline().is_err());
+    }
+
+    #[test]
+    fn validate_offline_accepts_complete_copy_to_builder() {
+        unsafe extern "C" fn my_bind(_: duckdb_copy_function_bind_info) {}
+        unsafe extern "C" fn my_sink(_: duckdb_copy_function_sink_info, _: duckdb_data_chunk) {}
+        unsafe extern "C" fn my_finalize(_: duckdb_copy_function_finalize_info) {}
+
+        let complete = CopyFunctionBuilder::try_new("fmt")
+            .unwrap()
+            .bind(my_bind)
+            .sink(my_sink)
+            .finalize(my_finalize);
+        assert!(complete.validate_offline().is_ok());
     }
 }

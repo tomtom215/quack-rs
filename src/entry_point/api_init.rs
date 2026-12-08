@@ -345,6 +345,11 @@ unsafe extern "C" fn bounded_get_api(
             }
         })
         .or_else(|| {
+            // Only production loads (`context.policy.is_some()`) claim the
+            // process-wide engine identity; unit tests with `policy: None`
+            // exercise isolated mock tables (and under Miri, function-pointer
+            // reification yields distinct addresses across calls).
+            context.policy?;
             // SAFETY: slot 0 (`duckdb_open`) is inside the stable prefix.
             let open = unsafe { table.read() };
             // An empty slot 0 (a test's mock) identifies no image.
@@ -703,5 +708,45 @@ mod tests {
         // `handed_back`'s `Active` has dropped.
         assert!(CONTEXT.with(Cell::get).is_none());
         assert!(PADDED.with(|padded| padded.borrow().is_empty()));
+    }
+
+    #[test]
+    fn policy_none_does_not_claim_process_engine_identity() {
+        // Observable side effect prevents release-mode ICF from folding
+        // `other_function` onto `some_function`.
+        static OTHER_CALLS: AtomicUsize = AtomicUsize::new(0);
+        unsafe extern "C" fn other_function() {
+            OTHER_CALLS.fetch_add(1, Ordering::Relaxed);
+        }
+
+        let mut table_a: Vec<Slot> =
+            vec![Some(some_function as unsafe extern "C" fn()); STABLE_API_SLOT_COUNT];
+        table_a[LIBRARY_VERSION_SLOT] = None;
+        let mut table_b: Vec<Slot> =
+            vec![Some(other_function as unsafe extern "C" fn()); STABLE_API_SLOT_COUNT];
+        table_b[LIBRARY_VERSION_SLOT] = None;
+
+        let access = duckdb_extension_access {
+            set_error: None,
+            get_database: None,
+            get_api: Some(mock_get_api),
+        };
+        for table in [&table_a, &table_b] {
+            MOCK_TABLE.with(|cell| cell.set(table.as_ptr()));
+            CONTEXT.with(|cell| {
+                cell.set(Some(Context {
+                    access: &raw const access,
+                    unknown_slots: STABLE_API_SLOT_COUNT,
+                    policy: None,
+                }));
+            });
+            let _active = Active;
+            // SAFETY: inside the mock context set above.
+            let handed = unsafe { bounded_get_api(core::ptr::null_mut(), core::ptr::null()) };
+            assert!(
+                !handed.is_null(),
+                "policy: None must not reject a second mock slot-0 address"
+            );
+        }
     }
 }

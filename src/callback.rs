@@ -1275,3 +1275,29 @@ where
 {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(body)).map_err(take_panic_message)
 }
+
+#[cfg(test)]
+mod cast_error_flag_tests {
+    use super::cast_error_flag::{self, Guard};
+
+    #[test]
+    fn guard_tracks_marks_and_restores_enclosing_state_on_drop() {
+        let outer = Guard::enter();
+        assert!(!outer.was_reported());
+
+        cast_error_flag::mark();
+        assert!(outer.was_reported());
+
+        {
+            let inner = Guard::enter();
+            assert!(!inner.was_reported());
+            drop(inner);
+        }
+
+        assert!(outer.was_reported());
+        drop(outer);
+
+        let fresh = Guard::enter();
+        assert!(!fresh.was_reported());
+    }
+}

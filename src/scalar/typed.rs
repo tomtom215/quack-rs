@@ -434,6 +434,13 @@ impl ScalarFunctionBuilder {
     /// # Errors
     ///
     /// Returns an error if `name` is not a valid SQL identifier.
+    // The all-valid fast-path check `left.all_valid() && right.all_valid()`
+    // lives in a closure that only ever runs inside DuckDB's expression
+    // executor, so a `--lib` run cannot reach it and the `&& -> ||` mutant
+    // survives there. It is exercised end-to-end against real chunks with NULLs
+    // in either column by `typed_scalar_closures_cover_the_common_shapes` in
+    // `tests/ffi_roundtrip.rs`.
+    #[cfg_attr(test, mutants::skip)]
     pub fn map2_opt<A, B, R, F>(
         name: &str,
         f: F,

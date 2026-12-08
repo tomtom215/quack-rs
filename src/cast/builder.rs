@@ -684,4 +684,19 @@ mod tests {
         let info = unsafe { CastFunctionInfo::new(raw) };
         assert_eq!(info.info, raw);
     }
+
+    #[test]
+    fn validate_offline_checks_parts_and_types() {
+        let missing_fn = CastFunctionBuilder::new(TypeId::Varchar, TypeId::Integer);
+        assert!(missing_fn.validate_offline().is_err());
+
+        let valid = CastFunctionBuilder::new(TypeId::Varchar, TypeId::Integer).function(noop_cast);
+        assert!(valid.validate_offline().is_ok());
+
+        let bad_from = CastFunctionBuilder::new(TypeId::List, TypeId::Integer).function(noop_cast);
+        assert!(bad_from.validate_offline().is_err());
+
+        let bad_to = CastFunctionBuilder::new(TypeId::Varchar, TypeId::List).function(noop_cast);
+        assert!(bad_to.validate_offline().is_err());
+    }
 }

@@ -867,4 +867,21 @@ mod tests {
             .expect_err("null typed default handle must be refused offline");
         assert!(err.as_str().contains("null"), "{err}");
     }
+
+    #[test]
+    fn validate_offline_accepts_simple_option_and_rejects_composite_type_id() {
+        let valid = ConfigOptionBuilder::try_new("opt_ok")
+            .unwrap()
+            .option_type(TypeId::BigInt)
+            .default_value("42")
+            .unwrap();
+        assert!(valid.validate_offline().is_ok());
+
+        let composite = ConfigOptionBuilder::try_new("opt_bad")
+            .unwrap()
+            .option_type(TypeId::List)
+            .default_value("[]")
+            .unwrap();
+        assert!(composite.validate_offline().is_err());
+    }
 }

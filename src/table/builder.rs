@@ -887,6 +887,37 @@ mod tests {
         assert!(TableFunctionBuilder::try_new("func\0name").is_err());
     }
 
+    #[test]
+    fn offline_params_and_type_validation() {
+        unsafe extern "C" fn my_bind(_: duckdb_bind_info) {}
+        unsafe extern "C" fn my_init(_: duckdb_init_info) {}
+        unsafe extern "C" fn my_scan(_: duckdb_function_info, _: duckdb_data_chunk) {}
+
+        let valid = TableFunctionBuilder::new("f")
+            .param(TypeId::BigInt)
+            .param(TypeId::Varchar)
+            .named_param("limit", TypeId::Integer)
+            .bind(my_bind)
+            .init(my_init)
+            .scan(my_scan);
+        assert_eq!(valid.params(), &[TypeId::BigInt, TypeId::Varchar]);
+        assert!(valid.validate_offline().is_ok());
+
+        let bad_param = TableFunctionBuilder::new("f")
+            .param(TypeId::List)
+            .bind(my_bind)
+            .init(my_init)
+            .scan(my_scan);
+        assert!(bad_param.validate_offline().is_err());
+
+        let bad_named = TableFunctionBuilder::new("f")
+            .named_param("xs", TypeId::List)
+            .bind(my_bind)
+            .init(my_init)
+            .scan(my_scan);
+        assert!(bad_named.validate_offline().is_err());
+    }
+
     // Needs a real `LogicalType`, which needs a live DuckDB. The previous
     // version of this test faked one from `NonNull::dangling()` and then
     // `mem::forget`-ed the whole builder so `Drop` would not hand that address

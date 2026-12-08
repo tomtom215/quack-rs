@@ -170,9 +170,21 @@ fn value_constructor_and_getter_round_trip_and_render_like_duckdb() {
             "{nanos}: Value rendering vs. SQL"
         );
     }
-    // Out of range is refused before DuckDB sees it.
+    // Out of range (`i64::MIN`) is refused before DuckDB sees it.
     assert!(Value::timestamp_tz_ns(i64::MIN).is_err());
-    assert!(Value::timestamp_tz_ns(MIN_FINITE - 1).is_err());
+    // On DuckDB 2.0+ (`PREC-02`), finite `TIMESTAMPTZ_NS` values below the
+    // 1.x day floor (`MIN_FINITE - 1` down to `-i64::MAX + 1`) are valid and
+    // render cleanly matching DuckDB's SQL.
+    for extended in [MIN_FINITE - 1, -i64::MAX + 1] {
+        let value = Value::timestamp_tz_ns(extended)
+            .unwrap_or_else(|e| panic!("DuckDB 2.0+ accepts {extended}: {e}"));
+        assert_eq!(value.as_timestamp_tz_ns(), Some(extended));
+        assert_eq!(
+            value.as_str().expect("renders"),
+            sql_render(&fx, extended),
+            "{extended}: Value rendering vs. SQL"
+        );
+    }
 }
 
 /// The getter is a casting accessor like its siblings: it reads other

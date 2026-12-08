@@ -7,7 +7,7 @@
 
 use std::fmt;
 
-use libduckdb_sys::v2::{
+use super::ffi::{
     duckdb_v2_error_info_destroy, duckdb_v2_error_info_get_code, duckdb_v2_error_info_get_raw_text,
     duckdb_v2_error_info_get_text, duckdb_v2_error_info_handle, duckdb_v2_error_info_set_code,
     duckdb_v2_error_info_set_text, duckdb_v2_str, DUCKDB_V2_ERROR,
@@ -213,9 +213,9 @@ pub unsafe fn check_v2(
 /// Populates `DuckDB`'s borrowed entry-point error slot (`*input.err`) on load
 /// failure without destroying the slot.
 ///
-/// **Precondition:** Only call this **after** `duckdb_rs_extension_api_v2_init`
-/// has succeeded (`duckdb_extension_v2.h`: nothing in the V2 API may be called
-/// before `get_api` succeeds).
+/// **Precondition:** Only call this **after** [`super::init_extension_v2`]
+/// has initialised the C API v2 dispatch table (`duckdb_extension_v2.h`:
+/// nothing in the V2 API may be called before `get_api` succeeds).
 ///
 /// # Safety
 ///
@@ -251,8 +251,134 @@ pub unsafe fn write_load_error(
 }
 
 #[cfg(test)]
+#[allow(
+    clippy::used_underscore_items,
+    reason = "tests construct opaque C ABI handle structs mirroring duckdb_v2.h"
+)]
 mod tests {
+    use std::cell::{Cell, RefCell};
+
+    use super::super::ffi::test_support::DispatchTestGuard;
+    use super::super::ffi::{
+        self, SLOT_ERROR_INFO_DESTROY, SLOT_ERROR_INFO_GET_CODE, SLOT_ERROR_INFO_GET_RAW_TEXT,
+        SLOT_ERROR_INFO_GET_TEXT, SLOT_ERROR_INFO_SET_CODE, SLOT_ERROR_INFO_SET_TEXT,
+    };
     use super::*;
+
+    thread_local! {
+        static DESTROYED: Cell<usize> = const { Cell::new(0) };
+        static RETURN_ERR: Cell<bool> = const { Cell::new(false) };
+        static RETURN_NULL_TEXT: Cell<bool> = const { Cell::new(false) };
+        static SET_CODE_SEEN: Cell<Option<DUCKDB_V2_ERROR>> = const { Cell::new(None) };
+        static SET_TEXT_SEEN: RefCell<Option<String>> = const { RefCell::new(None) };
+    }
+
+    unsafe extern "C" fn mock_destroy(info: *mut duckdb_v2_error_info_handle) -> DUCKDB_V2_ERROR {
+        DESTROYED.with(|c| c.set(c.get() + 1));
+        unsafe { *info = std::ptr::null_mut() };
+        DUCKDB_V2_ERROR::DUCKDB_V2_ERROR_NONE
+    }
+
+    unsafe extern "C" fn mock_get_code(
+        _info: duckdb_v2_error_info_handle,
+        out: *mut DUCKDB_V2_ERROR,
+    ) -> DUCKDB_V2_ERROR {
+        if RETURN_ERR.with(Cell::get) {
+            return DUCKDB_V2_ERROR::DUCKDB_V2_ERROR_API;
+        }
+        unsafe { *out = DUCKDB_V2_ERROR::DUCKDB_V2_ERROR_QUERY_BINDER };
+        DUCKDB_V2_ERROR::DUCKDB_V2_ERROR_NONE
+    }
+
+    unsafe extern "C" fn mock_get_text(
+        _info: duckdb_v2_error_info_handle,
+        out: *mut duckdb_v2_str,
+    ) -> DUCKDB_V2_ERROR {
+        if RETURN_ERR.with(Cell::get) {
+            return DUCKDB_V2_ERROR::DUCKDB_V2_ERROR_API;
+        }
+        if RETURN_NULL_TEXT.with(Cell::get) {
+            unsafe {
+                *out = duckdb_v2_str {
+                    ptr: std::ptr::null(),
+                    len: 0,
+                };
+            }
+            return DUCKDB_V2_ERROR::DUCKDB_V2_ERROR_NONE;
+        }
+        unsafe { *out = v2_str_from_rust("Binder Error: bad col") };
+        DUCKDB_V2_ERROR::DUCKDB_V2_ERROR_NONE
+    }
+
+    unsafe extern "C" fn mock_get_raw_text(
+        _info: duckdb_v2_error_info_handle,
+        out: *mut duckdb_v2_str,
+    ) -> DUCKDB_V2_ERROR {
+        if RETURN_ERR.with(Cell::get) {
+            return DUCKDB_V2_ERROR::DUCKDB_V2_ERROR_API;
+        }
+        if RETURN_NULL_TEXT.with(Cell::get) {
+            unsafe {
+                *out = duckdb_v2_str {
+                    ptr: std::ptr::null(),
+                    len: 0,
+                };
+            }
+            return DUCKDB_V2_ERROR::DUCKDB_V2_ERROR_NONE;
+        }
+        unsafe { *out = v2_str_from_rust("bad col") };
+        DUCKDB_V2_ERROR::DUCKDB_V2_ERROR_NONE
+    }
+
+    unsafe extern "C" fn mock_set_code(
+        _info: duckdb_v2_error_info_handle,
+        code: DUCKDB_V2_ERROR,
+    ) -> DUCKDB_V2_ERROR {
+        SET_CODE_SEEN.with(|c| c.set(Some(code)));
+        DUCKDB_V2_ERROR::DUCKDB_V2_ERROR_NONE
+    }
+
+    unsafe extern "C" fn mock_set_text(
+        _info: duckdb_v2_error_info_handle,
+        text: *const duckdb_v2_str,
+    ) -> DUCKDB_V2_ERROR {
+        let s = unsafe { v2_str_to_string(*text) };
+        SET_TEXT_SEEN.with(|t| *t.borrow_mut() = Some(s));
+        DUCKDB_V2_ERROR::DUCKDB_V2_ERROR_NONE
+    }
+
+    fn mock_error_table() -> [*const (); 552] {
+        let mut table = [std::ptr::null::<()>(); 552];
+        let fn_destroy: unsafe extern "C" fn(*mut duckdb_v2_error_info_handle) -> DUCKDB_V2_ERROR =
+            mock_destroy;
+        let fn_read_code: unsafe extern "C" fn(
+            duckdb_v2_error_info_handle,
+            *mut DUCKDB_V2_ERROR,
+        ) -> DUCKDB_V2_ERROR = mock_get_code;
+        let fn_read_text: unsafe extern "C" fn(
+            duckdb_v2_error_info_handle,
+            *mut duckdb_v2_str,
+        ) -> DUCKDB_V2_ERROR = mock_get_text;
+        let fn_read_raw: unsafe extern "C" fn(
+            duckdb_v2_error_info_handle,
+            *mut duckdb_v2_str,
+        ) -> DUCKDB_V2_ERROR = mock_get_raw_text;
+        let fn_write_code: unsafe extern "C" fn(
+            duckdb_v2_error_info_handle,
+            DUCKDB_V2_ERROR,
+        ) -> DUCKDB_V2_ERROR = mock_set_code;
+        let fn_write_text: unsafe extern "C" fn(
+            duckdb_v2_error_info_handle,
+            *const duckdb_v2_str,
+        ) -> DUCKDB_V2_ERROR = mock_set_text;
+        table[SLOT_ERROR_INFO_DESTROY] = fn_destroy as *const ();
+        table[SLOT_ERROR_INFO_GET_CODE] = fn_read_code as *const ();
+        table[SLOT_ERROR_INFO_GET_TEXT] = fn_read_text as *const ();
+        table[SLOT_ERROR_INFO_GET_RAW_TEXT] = fn_read_raw as *const ();
+        table[SLOT_ERROR_INFO_SET_CODE] = fn_write_code as *const ();
+        table[SLOT_ERROR_INFO_SET_TEXT] = fn_write_text as *const ();
+        table
+    }
 
     #[test]
     fn v2_error_display_and_conversions() {
@@ -265,7 +391,107 @@ mod tests {
         assert!(empty.to_string().contains("DUCKDB_V2_ERROR_INPUT_INVALID"));
 
         let from_ext = V2Error::from(ExtensionError::new("from ext"));
+        assert_eq!(from_ext.code, DUCKDB_V2_ERROR::DUCKDB_V2_ERROR_API);
         assert_eq!(from_ext.message, "from ext");
+
+        let from_string = V2Error::from(String::from("from string"));
+        assert_eq!(from_string.code, DUCKDB_V2_ERROR::DUCKDB_V2_ERROR_API);
+        assert_eq!(from_string.message, "from string");
+
+        let from_str = V2Error::from("from str");
+        assert_eq!(from_str.code, DUCKDB_V2_ERROR::DUCKDB_V2_ERROR_API);
+        assert_eq!(from_str.message, "from str");
+    }
+
+    #[test]
+    fn error_info_and_write_load_error_with_mock_dispatch() {
+        let table = mock_error_table();
+        let _guard = DispatchTestGuard::lock_and_install(&table);
+
+        // Null ErrorInfo reports `is_null() == true` and never calls destroy on drop.
+        DESTROYED.with(|c| c.set(0));
+        {
+            let null_info = unsafe { ErrorInfo::from_raw(std::ptr::null_mut()) };
+            assert!(null_info.is_null());
+            assert_eq!(null_info.code(), None);
+            assert_eq!(null_info.text(), None);
+            assert_eq!(null_info.raw_text(), None);
+        }
+        assert_eq!(DESTROYED.with(Cell::get), 0);
+
+        // Non-null ErrorInfo reads code, text, raw_text, and destroys on drop.
+        let mut backing = ffi::_duckdb_v2_error_info {
+            internal_ptr: std::ptr::null_mut(),
+        };
+        RETURN_ERR.with(|c| c.set(false));
+        RETURN_NULL_TEXT.with(|c| c.set(false));
+        {
+            let info = unsafe { ErrorInfo::from_raw(&raw mut backing) };
+            assert!(!info.is_null());
+            assert_eq!(
+                info.code(),
+                Some(DUCKDB_V2_ERROR::DUCKDB_V2_ERROR_QUERY_BINDER)
+            );
+            assert_eq!(info.text().as_deref(), Some("Binder Error: bad col"));
+            assert_eq!(info.raw_text().as_deref(), Some("bad col"));
+            let v2 = info.into_v2_error(DUCKDB_V2_ERROR::DUCKDB_V2_ERROR_API);
+            assert_eq!(v2.code, DUCKDB_V2_ERROR::DUCKDB_V2_ERROR_QUERY_BINDER);
+            assert_eq!(v2.message, "Binder Error: bad col");
+        }
+        assert_eq!(DESTROYED.with(Cell::get), 1);
+
+        // Null text pointer with NONE status returns `None` (tests `||` vs `&&`).
+        RETURN_NULL_TEXT.with(|c| c.set(true));
+        {
+            let info = unsafe { ErrorInfo::from_raw(&raw mut backing) };
+            assert_eq!(info.text(), None);
+            assert_eq!(info.raw_text(), None);
+        }
+        assert_eq!(DESTROYED.with(Cell::get), 2);
+
+        // Error status code from getter returns `None`.
+        RETURN_NULL_TEXT.with(|c| c.set(false));
+        RETURN_ERR.with(|c| c.set(true));
+        {
+            let info = unsafe { ErrorInfo::from_raw(&raw mut backing) };
+            assert_eq!(info.code(), None);
+            assert_eq!(info.text(), None);
+            assert_eq!(info.raw_text(), None);
+        }
+        assert_eq!(DESTROYED.with(Cell::get), 3);
+
+        // `write_load_error` maps `NONE` -> `API` and forwards non-`NONE` codes.
+        let mut slot: duckdb_v2_error_info_handle = &raw mut backing;
+        unsafe {
+            write_load_error(
+                &raw mut slot,
+                DUCKDB_V2_ERROR::DUCKDB_V2_ERROR_NONE,
+                "fallback",
+            );
+        }
+        assert_eq!(
+            SET_CODE_SEEN.with(Cell::get),
+            Some(DUCKDB_V2_ERROR::DUCKDB_V2_ERROR_API)
+        );
+        assert_eq!(
+            SET_TEXT_SEEN.with(|t| t.borrow().clone()).as_deref(),
+            Some("fallback")
+        );
+        unsafe {
+            write_load_error(
+                &raw mut slot,
+                DUCKDB_V2_ERROR::DUCKDB_V2_ERROR_IO_EOF,
+                "eof",
+            );
+        }
+        assert_eq!(
+            SET_CODE_SEEN.with(Cell::get),
+            Some(DUCKDB_V2_ERROR::DUCKDB_V2_ERROR_IO_EOF)
+        );
+        assert_eq!(
+            SET_TEXT_SEEN.with(|t| t.borrow().clone()).as_deref(),
+            Some("eof")
+        );
     }
 
     #[test]

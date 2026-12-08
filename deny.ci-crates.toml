@@ -8,6 +8,9 @@
 #
 # - NCSA is allowed: libfuzzer-sys is "(MIT OR Apache-2.0) AND NCSA" (LLVM's
 #   libFuzzer is vendored), so the fuzz graph cannot pass without it.
+# - OpenSSL is allowed: `fuzz` and `book/doctest` pull `aws-lc-sys` via
+#   `libduckdb-sys` -> `ureq` -> `rustls` -> `aws-lc-rs`, whose SPDX license
+#   expression includes `OpenSSL` (the root workspace uses `ring` instead).
 # - An unused allowed license is not an error here.
 # - Crates marked `publish = false` need no license field (doctest, bench).
 #
@@ -36,6 +39,7 @@ allow = [
     "CC0-1.0",
     "CDLA-Permissive-2.0",
     "NCSA",
+    "OpenSSL",
 ]
 
 [advisories]

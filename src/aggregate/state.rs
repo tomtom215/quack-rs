@@ -99,6 +99,18 @@ impl core::hash::Hasher for Fnv1a {
     }
 }
 
+/// Clears the low bit of `raw` so `TAG_KEY ^ salt` stays odd, and returns `2`
+/// in the 1-in-2^(bits-1) case that `raw & !1 == 0` so the salt is always
+/// nonzero and even.
+const fn mask_process_salt(raw: usize) -> usize {
+    let masked = raw & !1;
+    if masked == 0 {
+        2
+    } else {
+        masked
+    }
+}
+
 /// Per-process random salt mixed into every [`FfiState`] tag so that
 /// uninitialised or attacker-controlled bytes cannot predict a valid tag across
 /// runs (`FFI-08`). Its low bit is always 0 so `TAG_KEY ^ salt` stays odd and
@@ -114,7 +126,7 @@ fn process_salt() -> usize {
             reason = "truncating the 64-bit random hash to usize on 32-bit targets keeps the low bits as salt"
         )]
         let raw = h.finish() as usize;
-        raw & !1
+        mask_process_salt(raw)
     })
 }
 
@@ -1174,5 +1186,17 @@ mod tests {
         let first = unsafe { FfiState::<TrackedBig>::with_state(states[0]) }.map(|t| t.values[0]);
         assert_eq!(first, Some(7));
         destroy::<TrackedBig>(&mut states);
+    }
+
+    #[test]
+    fn process_salt_is_even_nonzero_and_stable() {
+        assert_eq!(mask_process_salt(0), 2);
+        assert_eq!(mask_process_salt(1), 2);
+        assert_eq!(mask_process_salt(0x1234), 0x1234);
+        assert_eq!(mask_process_salt(0x1235), 0x1234);
+        let salt = process_salt();
+        assert_ne!(salt, 0);
+        assert_eq!(salt & 1, 0);
+        assert_eq!(process_salt(), salt);
     }
 }

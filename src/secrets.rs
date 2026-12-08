@@ -1167,13 +1167,30 @@ mod tests {
             "s3://bucket/prod/../private/file.parquet"
         ));
 
+        // URI query & fragment boundaries
+        assert!(scope_matches(
+            "https://api.example.com/v1",
+            "https://api.example.com/v1?key=val"
+        ));
+        assert!(scope_matches(
+            "https://api.example.com/v1",
+            "https://api.example.com/v1#section"
+        ));
+        assert!(!scope_matches(
+            "https://api.example.com/v1",
+            "https://api.example.com/v1x"
+        ));
+
         // Local filesystem path boundary
+        assert!(scope_matches("/data/prod", "/data/prod"));
         assert!(scope_matches("/data/prod", "/data/prod/a.parquet"));
+        assert!(scope_matches("/data/prod/", "/data/prod/a.parquet"));
+        assert!(scope_matches(r"C:\data\", r"C:\data\a.parquet"));
         assert!(!scope_matches("/data/prod", "/data/prod2/a.parquet"));
         assert!(!scope_matches("/data/prod", "/data/prod/../secret"));
         assert!(!scope_matches("/data/prod", "s3://data/prod"));
 
-        // Multi-scope SecretEntry
+        // Multi-scope SecretEntry & empty-scope filtering
         let entry =
             SecretEntry::new("multi", "s3").with_scopes(["s3://bucket-a/team", "s3://bucket-b/"]);
         assert_eq!(entry.scopes().len(), 2);
@@ -1181,6 +1198,11 @@ mod tests {
         assert!(entry.matches_scope("s3://bucket-b/any/path"));
         assert!(!entry.matches_scope("s3://bucket-a/team2/data.parquet"));
         assert!(!entry.matches_scope("s3://bucket-c/data.parquet"));
+
+        let added = SecretEntry::new("added", "s3")
+            .add_scope("")
+            .add_scope("s3://bucket-z/");
+        assert_eq!(added.scopes(), &["s3://bucket-z/"]);
     }
 
     #[test]

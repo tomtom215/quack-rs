@@ -156,20 +156,22 @@ fn a_decimal_wider_than_its_type_is_not_rendered() {
     assert_rendered(&fx, "[1.25::DECIMAL(4,2)]", "[1.25]");
 }
 
-/// An `ARRAY` or `UNION` is refused only when it could hold something that
-/// needs checking, since the C API cannot read its elements.
+/// A `UNION` is refused only when one of its member types needs a check, since
+/// the C API cannot read its active member. `ARRAY` elements are inspected via
+/// a `LIST` view, so an `ARRAY` of in-range `DECIMAL` renders while an `ARRAY`
+/// of opaque `VARIANT` is still refused.
 #[test]
 fn opaque_containers_are_refused_only_when_their_type_needs_a_check() {
     let fx = Fixture::open();
     register_probe(&fx);
     assert_rendered(&fx, "[1, 2]::INTEGER[2]", "[1, 2]");
+    assert_rendered(&fx, "[1.5, 2.5]::DECIMAL(4,1)[2]", "[1.5, 2.5]");
     assert_rendered(
         &fx,
         "union_value(k := 'x')::UNION(n INTEGER, k VARCHAR)",
         "x",
     );
     for arg in [
-        "[1.5, 2.5]::DECIMAL(4,1)[2]",
         "union_value(d := 1.5::DECIMAL(4,1))::UNION(n INTEGER, d DECIMAL(4,1))",
         "[42::VARIANT]::VARIANT[1]",
     ] {

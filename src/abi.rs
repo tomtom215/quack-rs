@@ -240,9 +240,15 @@ const PREFIX_LAYOUTS: &[(usize, usize)] = &[(408, 428), (546, 548)];
 #[must_use]
 #[inline]
 pub const fn min_required_slots(compiled: usize) -> usize {
-    if !uses_unstable_api() {
+    let unstable = uses_unstable_api();
+    min_required_slots_for(unstable, cfg!(feature = "duckdb-2-0"), compiled)
+}
+
+/// Pure feature-parameterized form of [`min_required_slots`].
+const fn min_required_slots_for(unstable: bool, duckdb_2_0: bool, compiled: usize) -> usize {
+    if !unstable {
         STABLE_API_SLOT_COUNT
-    } else if cfg!(feature = "duckdb-2-0") {
+    } else if duckdb_2_0 {
         compiled
     } else if compiled == 548 {
         546
@@ -284,16 +290,15 @@ const fn layout_runs_on_with_min(compiled: usize, engine: usize, min_required: u
     if compiled == engine {
         return true;
     }
-    let mut i = 0;
-    while i < PREFIX_LAYOUTS.len() {
-        let (small, large) = PREFIX_LAYOUTS[i];
+    let mut rest = PREFIX_LAYOUTS;
+    while let Some((&(small, large), tail)) = rest.split_first() {
         if small == compiled && large == engine {
             return true;
         }
         if small == engine && large == compiled && engine >= min_required {
             return true;
         }
-        i += 1;
+        rest = tail;
     }
     false
 }
@@ -594,28 +599,31 @@ pub unsafe fn engine_version() -> Option<String> {
     cstr.to_str().ok().map(str::to_owned)
 }
 
-/// Bitflag indicating `CACHED_ENGINE_VERSION` holds a parsed `(major, minor, patch)`.
-#[cfg(not(test))]
-const ENGINE_VERSION_KNOWN: u64 = 1 << 63;
-
 /// Cached parsed engine version `(major, minor, patch)` packed into a single
 /// `AtomicU64` (`0` = not yet recorded).
 #[cfg(not(test))]
 static CACHED_ENGINE_VERSION: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
-/// Packs `(major, minor, patch)` into the `AtomicU64` layout.
-#[cfg(not(test))]
-const fn pack_engine_version(major: u64, minor: u64, patch: u64) -> u64 {
-    ENGINE_VERSION_KNOWN | ((major & 0xFFFF) << 32) | ((minor & 0xFFFF) << 16) | (patch & 0xFFFF)
+/// Packs `(major, minor, patch)` into a non-zero `u64` tag word for
+/// `CACHED_ENGINE_VERSION` (`0` means unknown).
+fn pack_engine_version(major: u64, minor: u64, patch: u64) -> u64 {
+    let ma = u16::try_from(major).unwrap_or(u16::MAX).to_be_bytes();
+    let mi = u16::try_from(minor).unwrap_or(u16::MAX).to_be_bytes();
+    let pa = u16::try_from(patch).unwrap_or(u16::MAX).to_be_bytes();
+    u64::from_be_bytes([1, 0, ma[0], ma[1], mi[0], mi[1], pa[0], pa[1]])
 }
 
-/// Unpacks a previously stored `ENGINE_VERSION_KNOWN` word.
-#[cfg(not(test))]
-const fn unpack_engine_version(bits: u64) -> Option<(u64, u64, u64)> {
-    if bits & ENGINE_VERSION_KNOWN == 0 {
+/// Unpacks a previously stored engine-version word from [`pack_engine_version`].
+fn unpack_engine_version(bits: u64) -> Option<(u64, u64, u64)> {
+    let [tag, _, ma0, ma1, mi0, mi1, pa0, pa1] = bits.to_be_bytes();
+    if tag == 0 {
         return None;
     }
-    Some(((bits >> 32) & 0xFFFF, (bits >> 16) & 0xFFFF, bits & 0xFFFF))
+    Some((
+        u64::from(u16::from_be_bytes([ma0, ma1])),
+        u64::from(u16::from_be_bytes([mi0, mi1])),
+        u64::from(u16::from_be_bytes([pa0, pa1])),
+    ))
 }
 
 /// Records the running `DuckDB` engine's version once the dispatch table is
@@ -1602,5 +1610,70 @@ mod tests {
     #[test]
     fn unstable_api_flag_tracks_the_feature() {
         assert_eq!(uses_unstable_api(), cfg!(feature = "duckdb-1-5"));
+    }
+
+    #[test]
+    fn min_required_slots_and_default_api_version_cover_all_feature_modes() {
+        assert_eq!(
+            min_required_slots_for(false, false, 548),
+            STABLE_API_SLOT_COUNT
+        );
+        assert_eq!(min_required_slots_for(true, true, 548), 548);
+        assert_eq!(min_required_slots_for(true, false, 548), 546);
+        assert_eq!(min_required_slots_for(true, false, 546), 546);
+        assert_eq!(min_required_slots_for(true, false, 545), 545);
+        let unstable = uses_unstable_api();
+        let v2 = cfg!(feature = "duckdb-2-0");
+        assert_eq!(
+            min_required_slots(548),
+            min_required_slots_for(unstable, v2, 548)
+        );
+
+        let expected_ver = default_api_version_for(v2, built_against_version());
+        assert_eq!(default_api_version(), expected_ver);
+        assert_eq!(
+            strict_abi_required(),
+            option_env!("QUACK_RS_STRICT_ABI_ONLY").is_some()
+        );
+    }
+
+    #[test]
+    fn mismatch_msg_distinguishes_duckdb_2_0_appended_slots_from_real_shifts() {
+        let appended = mismatch_msg("v1.5.6", 546, 548);
+        assert!(appended.contains("DuckDB 2.0-appended"), "{appended}");
+
+        // Same compiled 548 slots, but engine is 1.5.0 (545 slots — mid-struct shift).
+        let shifted_150 = mismatch_msg("v1.5.0", 545, 548);
+        assert!(
+            !shifted_150.contains("DuckDB 2.0-appended"),
+            "{shifted_150}"
+        );
+
+        // Same engine 546 slots, but extension compiled against 545 slots.
+        let shifted_545 = mismatch_msg("v1.5.6", 546, 545);
+        assert!(
+            !shifted_545.contains("DuckDB 2.0-appended"),
+            "{shifted_545}"
+        );
+    }
+
+    #[test]
+    fn pack_and_unpack_engine_version_roundtrips_all_components() {
+        assert_eq!(unpack_engine_version(0), None);
+        assert_eq!(unpack_engine_version(0x00FF_FFFF_FFFF_FFFF), None);
+
+        for (ma, mi, pa) in [(0, 0, 0), (1, 5, 6), (2, 0, 1), (0x1234, 0x5678, 0x9ABC)] {
+            let packed = pack_engine_version(ma, mi, pa);
+            assert_ne!(packed, 0);
+            assert_ne!(packed, 1);
+            assert_eq!(unpack_engine_version(packed), Some((ma, mi, pa)));
+        }
+
+        // Components larger than `u16::MAX` saturate cleanly without corrupting neighbors.
+        let saturated = pack_engine_version(u64::MAX, 2, 3);
+        assert_eq!(
+            unpack_engine_version(saturated),
+            Some((u64::from(u16::MAX), 2, 3))
+        );
     }
 }

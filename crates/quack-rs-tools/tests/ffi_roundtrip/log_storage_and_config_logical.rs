@@ -114,6 +114,7 @@ fn log_storage_captures_live_entries_and_drops_once_on_database_close() {
 fn log_storage_duplicate_name_does_not_double_free() {
     let _fx = Fixture::open();
     let first_drops = Arc::new(AtomicUsize::new(0));
+    let mem_first_drops = Arc::new(AtomicUsize::new(0));
 
     {
         let db = OwnedDatabase::open_in_memory().expect("open_in_memory");
@@ -154,20 +155,32 @@ fn log_storage_duplicate_name_does_not_double_free() {
             );
         }
 
-        // Duplicate registration against a built-in storage name (`memory`).
-        let builtin_drops = Arc::new(AtomicUsize::new(0));
-        let builtin_counter = DropCounter(Arc::clone(&builtin_drops));
+        // Registering `"memory"` succeeds once (DuckDB handles built-in
+        // `"memory"` / `"stdout"` / `"file"` outside `registered_log_storages`
+        // across 1.5–2.0), and a second registration fails cleanly with one drop.
+        let mem_first = DropCounter(Arc::clone(&mem_first_drops));
+        LogStorageBuilder::try_new("memory")
+            .expect("name")
+            .write_log_entry(move |_| {
+                let _ = &mem_first;
+            })
+            .register_database(&db)
+            .expect("initial 'memory' log storage registration succeeds");
+        assert_eq!(mem_first_drops.load(Ordering::SeqCst), 0);
+
+        let mem_dup_drops = Arc::new(AtomicUsize::new(0));
+        let mem_dup = DropCounter(Arc::clone(&mem_dup_drops));
         assert!(
             LogStorageBuilder::try_new("memory")
                 .expect("name")
                 .write_log_entry(move |_| {
-                    let _ = &builtin_counter;
+                    let _ = &mem_dup;
                 })
                 .register_database(&db)
                 .is_err(),
-            "built-in 'memory' storage name must be rejected"
+            "duplicate 'memory' storage name must be rejected"
         );
-        assert_eq!(builtin_drops.load(Ordering::SeqCst), 1);
+        assert_eq!(mem_dup_drops.load(Ordering::SeqCst), 1);
 
         // Concurrent duplicate registrations across threads stress the pinned
         // `LIVE_EXTRA_DATA` ABA registry under real heap allocation/reuse.
@@ -220,6 +233,11 @@ fn log_storage_duplicate_name_does_not_double_free() {
         first_drops.load(Ordering::SeqCst),
         1,
         "original callback must drop exactly once when database closes"
+    );
+    assert_eq!(
+        mem_first_drops.load(Ordering::SeqCst),
+        1,
+        "initial 'memory' callback must drop exactly once when database closes"
     );
 }
 

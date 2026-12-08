@@ -677,3 +677,15 @@ impl VectorWrite for VectorWriter {
         unsafe { Self::write_decimal(self, idx, width, unscaled) };
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::VectorRead;
+    use crate::vector::VectorReader;
+
+    #[test]
+    fn vector_read_row_count_delegates_to_vector_reader() {
+        let reader = VectorReader::detached(5);
+        assert_eq!(VectorRead::row_count(&reader), 5);
+    }
+}

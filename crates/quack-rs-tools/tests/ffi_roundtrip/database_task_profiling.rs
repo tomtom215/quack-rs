@@ -255,6 +255,7 @@ fn walk_profiling_tree(
     assert!(node.value(c"__quack_rs_nonexistent_metric__").is_none());
     if let Some(name) = node
         .value(c"OPERATOR_TYPE")
+        .or_else(|| node.value(c"type"))
         .and_then(|op| op.as_str().ok())
         .filter(|name| !name.is_empty())
     {
@@ -311,6 +312,17 @@ fn profiling_info_inspects_metrics_values_and_operator_tree() {
 
 // ─── TaskState & cooperative execution ───────────────────────────────────────
 
+/// RAII guard that always calls [`TaskState::finish`] on drop (even during
+/// unwinding), so a scoped worker thread running `execute_tasks()` can never
+/// block `std::thread::scope` indefinitely if an assertion panics.
+struct FinishGuard<'a, 'db>(&'a TaskState<'db>);
+
+impl Drop for FinishGuard<'_, '_> {
+    fn drop(&mut self) {
+        self.0.finish();
+    }
+}
+
 #[test]
 fn task_state_cooperative_worker_and_execution_is_finished() {
     let _fx = Fixture::open();
@@ -336,21 +348,29 @@ fn task_state_cooperative_worker_and_execution_is_finished() {
 
     // Scoped worker thread borrows `&ts` while the main thread runs SQL and
     // then signals `finish()`, guaranteeing `Drop` runs only after the worker
-    // exits.
+    // exits. `FinishGuard` ensures `ts.finish()` always runs even if an
+    // assertion panics, so `std::thread::scope` can never block forever waiting
+    // on the cooperative worker.
     std::thread::scope(|scope| {
         let worker = scope.spawn(|| {
             ts.execute_tasks();
         });
+        let finish_guard = FinishGuard(&ts);
         assert_eq!(
             single_i64(&con, "SELECT sum(i)::BIGINT FROM range(500) t(i)"),
             124_750
         );
-        assert!(execution_is_finished(&con));
-        assert!(unsafe { execution_is_finished_raw(con.as_raw()) });
-        ts.finish();
+        drop(finish_guard);
         assert!(ts.is_finished());
         worker.join().expect("worker must exit cleanly");
     });
+
+    // Safe and raw `execution_is_finished` wrappers agree on the connection state.
+    assert_eq!(
+        execution_is_finished(&con),
+        unsafe { execution_is_finished_raw(con.as_raw()) },
+        "safe and raw execution_is_finished wrappers must agree"
+    );
 
     // `from_raw_database` constructs a valid TaskState as well.
     let raw_ts = unsafe { TaskState::from_raw_database(db.as_raw()) }.expect("from_raw_database");

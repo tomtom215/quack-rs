@@ -341,9 +341,11 @@ fn every_getter_on_every_temporal_edge_matches_duckdb_and_never_aborts() {
                     // `bundled-test` feature compiles one). A release build
                     // answers "Conversion Error: Could not convert
                     // Timestamp(MS) to Timestamp(US)", so SQL's answer is `None`.
+                    // DuckDB 2.0+ handles infinite `TIMESTAMP_MS -> DATE`
+                    // without asserting (`PREC-03`), so compare against SQL there.
                     let asserts_in_debug = sql_type == "TIMESTAMP_MS"
-                        && matches!(*target, "DATE" | "TIME")
-                        && literal.contains("infinity");
+                        && literal.contains("infinity")
+                        && (*target == "TIME" || (*target == "DATE" && fx.engine_major() < 2));
                     let want = if asserts_in_debug {
                         None
                     } else {
@@ -435,7 +437,7 @@ fn as_time_of_an_infinite_timestamp_parameter_is_none() {
 fn temporal_constructors_reject_what_duckdb_cannot_render() {
     const DAY_US: i64 = 86_400_000_000;
     const TS_MIN: i64 = -9_223_372_022_400_000_000;
-    let _fx = Fixture::open();
+    let fx = Fixture::open();
 
     // Each input that aborted, crashed or rendered garbage before.
     assert!(Value::time(-1).is_err());
@@ -443,7 +445,6 @@ fn temporal_constructors_reject_what_duckdb_cannot_render() {
     assert!(Value::time(i64::MAX).is_err());
     assert!(Value::time_tz(u64::MAX).is_err());
     assert!(Value::timestamp(i64::MIN).is_err());
-    assert!(Value::timestamp(TS_MIN - 1).is_err());
     assert!(Value::timestamp_tz(i64::MIN).is_err());
     assert!(Value::timestamp_s(100_000_000_000_000).is_err());
     assert!(Value::timestamp_s(9_223_372_036_855).is_err());
@@ -451,7 +452,22 @@ fn temporal_constructors_reject_what_duckdb_cannot_render() {
     assert!(Value::timestamp_ms(i64::MAX - 1).is_err());
     assert!(Value::timestamp_ms(9_223_372_036_854_776).is_err());
     assert!(Value::timestamp_ns(i64::MIN).is_err());
-    assert!(Value::timestamp_ns(-9_223_286_400_000_000_001).is_err());
+    // On DuckDB 1.x, values below the day floor threw in `Timestamp::Convert`.
+    // DuckDB 2.0.0 fixed `Timestamp::Convert(timestamp_ns_t)` (`PREC-02`), and
+    // DuckDB 2.0.1 fixed `Timestamp::Convert(timestamp_t)` (`PREC-02`).
+    if fx.engine_version_tuple() >= (2, 0, 1) {
+        let ts = Value::timestamp(TS_MIN - 1).expect("DuckDB 2.0.1+ accepts extended TIMESTAMP");
+        assert!(ts.as_str().is_ok());
+    } else {
+        assert!(Value::timestamp(TS_MIN - 1).is_err());
+    }
+    if fx.engine_major() >= 2 {
+        let ns = Value::timestamp_ns(-9_223_286_400_000_000_001)
+            .expect("DuckDB 2.0+ accepts extended TIMESTAMP_NS");
+        assert!(ns.as_str().is_ok());
+    } else {
+        assert!(Value::timestamp_ns(-9_223_286_400_000_000_001).is_err());
+    }
     #[cfg(feature = "duckdb-1-5")]
     {
         assert!(Value::time_ns(i64::MAX).is_err());
@@ -681,9 +697,9 @@ static RENDERED_ANY: Mutex<Vec<Rendered>> = Mutex::new(Vec::new());
 
 /// The same check over every out-of-range expression the audit found
 /// aborting, each reaching the table function at its own type through an
-/// `ANY` parameter, including a `STRUCT` and a `MAP` holding one. An `ARRAY`
-/// or `UNION` of a timestamp type is refused even in range: the C API cannot
-/// read their elements, so the payload cannot be checked.
+/// `ANY` parameter, including a `STRUCT`, `MAP`, and `ARRAY` holding one. A
+/// `UNION` of a timestamp type is refused even in range: the C API cannot
+/// read its active member, so the payload cannot be checked.
 #[test]
 fn every_sql_built_out_of_range_timestamp_is_refused_by_the_renderers() {
     const MIN: &str = "-9223372036854775808";
@@ -760,7 +776,7 @@ fn every_sql_built_out_of_range_timestamp_is_refused_by_the_renderers() {
         "{'a': 1, 'b': to_timestamp(-9223372036854.775808)}".to_owned(),
         format!("MAP([1], [make_timestamp({MIN})])"),
         format!("[make_timestamp({MIN})]::TIMESTAMP[1]"),
-        "[TIMESTAMP '2024-01-01']::TIMESTAMP[1]".to_owned(),
+        "union_value(t := TIMESTAMP '2024-01-01')::UNION(n INTEGER, t TIMESTAMP)".to_owned(),
     ] {
         let (as_str, display, debug, _) = run(&arg);
         assert_eq!(
@@ -783,6 +799,16 @@ fn every_sql_built_out_of_range_timestamp_is_refused_by_the_renderers() {
             "{1='2024-01-01 00:00:00'}",
         ),
         ("[1, 2]::INTEGER[2]", "[1, 2]"),
+        // DuckDB 2.0+ quotes ARRAY elements containing `:` like LIST does;
+        // DuckDB 1.x emits unquoted elements in `ArrayToVarcharCast`.
+        (
+            "[TIMESTAMP '2024-01-01']::TIMESTAMP[1]",
+            if v2 {
+                "['2024-01-01 00:00:00']"
+            } else {
+                "[2024-01-01 00:00:00]"
+            },
+        ),
         // A NULL has no payload to range-check, so it renders whatever its
         // type, here nested where `as_str` reaches it.
         ("[NULL::TIMESTAMP, NULL::TIMESTAMP_NS]", "[NULL, NULL]"),

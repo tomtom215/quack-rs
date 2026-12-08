@@ -275,9 +275,9 @@ impl DecimalWriter<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::{decimal_shape, DecimalWriter};
+    use super::{decimal_shape, DecimalReader, DecimalWriter};
     use crate::types::TypeId;
-    use crate::vector::VectorWriter;
+    use crate::vector::{VectorReader, VectorWriter};
 
     #[test]
     fn a_decimal_of_a_valid_width_gives_its_width_and_scale() {
@@ -341,5 +341,19 @@ mod tests {
             scale: 3,
         };
         assert_eq!((writer.width(), writer.scale()), (7, 3));
+    }
+
+    #[test]
+    fn the_reader_reports_the_width_scale_and_row_count_it_was_made_with() {
+        let inner = VectorReader::detached(7);
+        let reader = DecimalReader {
+            reader: &inner,
+            width: 10,
+            scale: 3,
+        };
+        assert_eq!(
+            (reader.width(), reader.scale(), reader.row_count()),
+            (10, 3, 7)
+        );
     }
 }

@@ -12,7 +12,7 @@
 
 use std::marker::PhantomData;
 
-use libduckdb_sys::v2::{
+use super::ffi::{
     duckdb_v2_context_get_factory, duckdb_v2_context_handle, duckdb_v2_error_info_handle,
     duckdb_v2_extension_handle, duckdb_v2_factory_handle, duckdb_v2_library_version, duckdb_v2_str,
 };
@@ -193,4 +193,107 @@ pub unsafe fn library_version() -> Result<String, V2Error> {
     unsafe { check_v2(rc, err) }?;
     // SAFETY: `ver` points to DuckDB's static version string.
     Ok(unsafe { v2_str_to_string(ver) })
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::used_underscore_items,
+    reason = "tests construct opaque C ABI handle structs mirroring duckdb_v2.h"
+)]
+mod tests {
+    use std::cell::Cell;
+
+    use super::super::ffi::test_support::DispatchTestGuard;
+    use super::super::ffi::{
+        self, DUCKDB_V2_ERROR, SLOT_CONTEXT_GET_FACTORY, SLOT_LIBRARY_VERSION,
+    };
+    use super::super::str::v2_str_from_rust;
+    use super::*;
+
+    thread_local! {
+        static MOCK_FACTORY: Cell<duckdb_v2_factory_handle> =
+            const { Cell::new(std::ptr::null_mut()) };
+        static FAIL_CALL: Cell<bool> = const { Cell::new(false) };
+    }
+
+    unsafe extern "C" fn mock_get_factory(
+        _ctx: duckdb_v2_context_handle,
+        out_factory: *mut duckdb_v2_factory_handle,
+        _err: *mut duckdb_v2_error_info_handle,
+    ) -> DUCKDB_V2_ERROR {
+        if FAIL_CALL.with(Cell::get) {
+            return DUCKDB_V2_ERROR::DUCKDB_V2_ERROR_RESOURCE_CONNECTION;
+        }
+        unsafe { *out_factory = MOCK_FACTORY.with(Cell::get) };
+        DUCKDB_V2_ERROR::DUCKDB_V2_ERROR_NONE
+    }
+
+    unsafe extern "C" fn mock_lib_version(
+        out_ver: *mut duckdb_v2_str,
+        _err: *mut duckdb_v2_error_info_handle,
+    ) -> DUCKDB_V2_ERROR {
+        if FAIL_CALL.with(Cell::get) {
+            return DUCKDB_V2_ERROR::DUCKDB_V2_ERROR_API;
+        }
+        unsafe { *out_ver = v2_str_from_rust("v2.0.1") };
+        DUCKDB_V2_ERROR::DUCKDB_V2_ERROR_NONE
+    }
+
+    #[test]
+    fn handle_raw_roundtrips_and_factory_and_library_version_dispatch() {
+        let mut ext_marker = 0u8;
+        let ext_ptr = (&raw mut ext_marker).cast::<ffi::_duckdb_extension_info>();
+        let ext = unsafe { ExtensionHandle::from_raw(ext_ptr) };
+        assert_eq!(ext.as_raw(), ext_ptr);
+
+        let mut ctx_val = ffi::_duckdb_v2_context {
+            internal_ptr: std::ptr::null_mut(),
+        };
+        let ctx_ptr: duckdb_v2_context_handle = &raw mut ctx_val;
+        let ctx = unsafe { ContextHandle::from_raw(ctx_ptr) };
+        assert_eq!(ctx.as_raw(), ctx_ptr);
+
+        let mut factory_val = ffi::_duckdb_v2_factory {
+            internal_ptr: std::ptr::null_mut(),
+        };
+        let factory_ptr: duckdb_v2_factory_handle = &raw mut factory_val;
+        let factory = unsafe { FactoryHandle::from_raw(factory_ptr) };
+        assert_eq!(factory.as_raw(), factory_ptr);
+
+        let mut table = [std::ptr::null::<()>(); 552];
+        let f_factory: unsafe extern "C" fn(
+            duckdb_v2_context_handle,
+            *mut duckdb_v2_factory_handle,
+            *mut duckdb_v2_error_info_handle,
+        ) -> DUCKDB_V2_ERROR = mock_get_factory;
+        let f_version: unsafe extern "C" fn(
+            *mut duckdb_v2_str,
+            *mut duckdb_v2_error_info_handle,
+        ) -> DUCKDB_V2_ERROR = mock_lib_version;
+        table[SLOT_CONTEXT_GET_FACTORY] = f_factory as *const ();
+        table[SLOT_LIBRARY_VERSION] = f_version as *const ();
+        let _guard = DispatchTestGuard::lock_and_install(&table);
+
+        FAIL_CALL.with(|c| c.set(false));
+        MOCK_FACTORY.with(|c| c.set(factory_ptr));
+        let got_factory = ctx.factory().expect("mock factory");
+        assert_eq!(got_factory.as_raw(), factory_ptr);
+        assert_eq!(
+            unsafe { library_version() }.expect("mock version"),
+            "v2.0.1"
+        );
+
+        // Null factory with NONE status returns error.
+        MOCK_FACTORY.with(|c| c.set(std::ptr::null_mut()));
+        assert!(ctx.factory().is_err());
+
+        // Error status code propagates through `check_v2`.
+        FAIL_CALL.with(|c| c.set(true));
+        let err = ctx.factory().expect_err("mock error");
+        assert_eq!(
+            err.code,
+            DUCKDB_V2_ERROR::DUCKDB_V2_ERROR_RESOURCE_CONNECTION
+        );
+        assert!(unsafe { library_version() }.is_err());
+    }
 }

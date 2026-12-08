@@ -128,13 +128,22 @@ impl<'stmt> PendingResult<'stmt> {
     }
 
     /// Returns the error message attached to this pending result, if any.
+    ///
+    /// Checks [`check_state`][Self::check_state] before calling
+    /// `duckdb_pending_error`: `DuckDB`'s C wrapper calls
+    /// `statement->GetError()` without checking `HasError()`, which triggers
+    /// `D_ASSERT(HasError())` in debug builds and returns an empty string in
+    /// release builds when no error has occurred.
     #[must_use]
     pub fn error(&self) -> Option<String> {
-        if self.pending.is_null() {
+        if self.pending.is_null() || self.check_state() != PendingState::Error {
             return None;
         }
-        // SAFETY: `self.pending` is valid and non-null; DuckDB returns null or a borrowed C string.
+        // SAFETY: `self.pending` is valid, non-null, and in `PendingState::Error`
+        // (`statement->HasError()` is true, or `statement` is null in which case
+        // `duckdb_pending_error` returns null); DuckDB returns null or a borrowed C string.
         unsafe { c_str_error_to_owned(duckdb_pending_error(self.pending)) }
+            .filter(|msg| !msg.is_empty())
     }
 
     /// Drives the pending result to completion (executing tasks until

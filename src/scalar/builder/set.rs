@@ -551,3 +551,57 @@ impl core::fmt::Debug for ScalarFunctionSetBuilder {
             .finish()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use libduckdb_sys::{duckdb_data_chunk, duckdb_function_info, duckdb_vector};
+
+    use super::*;
+
+    unsafe extern "C" fn dummy_scalar(
+        _: duckdb_function_info,
+        _: duckdb_data_chunk,
+        _: duckdb_vector,
+    ) {
+    }
+
+    #[test]
+    fn offline_accessors_and_validation_cover_scalar_set() {
+        let empty = ScalarFunctionSetBuilder::new("my_fn");
+        assert_eq!(empty.overload_count(), 0);
+        assert_eq!(
+            empty.overload_param_types(),
+            Vec::<(Vec<TypeId>, bool)>::new()
+        );
+        assert!(empty.validate_offline().is_err());
+
+        let valid = ScalarFunctionSetBuilder::new("my_fn")
+            .overload(
+                ScalarOverloadBuilder::new()
+                    .param(TypeId::BigInt)
+                    .returns(TypeId::BigInt)
+                    .function(dummy_scalar),
+            )
+            .overload(
+                ScalarOverloadBuilder::new()
+                    .param(TypeId::Varchar)
+                    .varargs(TypeId::Varchar)
+                    .returns(TypeId::Varchar)
+                    .function(dummy_scalar),
+            );
+        assert_eq!(valid.overload_count(), 2);
+        assert_eq!(
+            valid.overload_param_types(),
+            vec![(vec![TypeId::BigInt], false), (vec![TypeId::Varchar], true),]
+        );
+        assert!(valid.validate_offline().is_ok());
+
+        let bad_type = ScalarFunctionSetBuilder::new("my_fn").overload(
+            ScalarOverloadBuilder::new()
+                .param(TypeId::List)
+                .returns(TypeId::BigInt)
+                .function(dummy_scalar),
+        );
+        assert!(bad_type.validate_offline().is_err());
+    }
+}

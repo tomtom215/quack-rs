@@ -357,21 +357,24 @@ impl SqlMacro {
 /// escaping the `AS (...)` wrapper emitted by [`SqlMacro::to_sql`].
 fn validate_scalar_parens(expr: &str) -> Result<(), ExtensionError> {
     let b = expr.as_bytes();
-    let len = b.len();
     let mut i = 0;
     let mut depth: usize = 0;
 
-    while i < len {
-        match b[i] {
+    for _ in 0..b.len() {
+        let Some(&ch) = b.get(i) else {
+            break;
+        };
+        match ch {
             b'\'' => i = skip_single_quoted(b, i)?,
             b'"' => i = skip_double_quoted(b, i)?,
-            b'-' if i + 1 < len && b[i + 1] == b'-' => {
-                i += 2;
-                while i < len && !matches!(b[i], b'\n' | b'\r') {
-                    i += 1;
-                }
+            b'-' if b.get(i + 1) == Some(&b'-') => {
+                let start = i + 2;
+                i = b[start..]
+                    .iter()
+                    .position(|&c| matches!(c, b'\n' | b'\r'))
+                    .map_or(b.len(), |off| start + off);
             }
-            b'/' if i + 1 < len && b[i + 1] == b'*' => i = skip_block_comment(b, i)?,
+            b'/' if b.get(i + 1) == Some(&b'*') => i = skip_block_comment(b, i)?,
             b'$' => i = skip_dollar_quoted(b, i)?,
             b'(' => {
                 depth += 1;
@@ -404,20 +407,19 @@ fn skip_single_quoted(b: &[u8], start: usize) -> Result<usize, ExtensionError> {
         && matches!(b[start - 1], b'e' | b'E')
         && (start == 1
             || !(b[start - 2].is_ascii_alphanumeric() || matches!(b[start - 2], b'_' | b'$')));
-    let mut i = start + 1;
-    while i < b.len() {
-        if escape_str && b[i] == b'\\' && i + 1 < b.len() {
-            i += 2;
+    let mut iter = b[start + 1..].iter().enumerate();
+    while let Some((off, &ch)) = iter.next() {
+        if escape_str && ch == b'\\' {
+            let _ = iter.next();
             continue;
         }
-        if b[i] == b'\'' {
-            if i + 1 < b.len() && b[i + 1] == b'\'' {
-                i += 2;
+        if ch == b'\'' {
+            if b.get(start + 2 + off) == Some(&b'\'') {
+                let _ = iter.next();
                 continue;
             }
-            return Ok(i + 1);
+            return Ok(start + 2 + off);
         }
-        i += 1;
     }
     Err(ExtensionError::new(
         "scalar macro body has an unterminated single-quoted literal.",
@@ -426,16 +428,15 @@ fn skip_single_quoted(b: &[u8], start: usize) -> Result<usize, ExtensionError> {
 
 /// Advances past a double-quoted identifier starting at `b[start] == b'"'`.
 fn skip_double_quoted(b: &[u8], start: usize) -> Result<usize, ExtensionError> {
-    let mut i = start + 1;
-    while i < b.len() {
-        if b[i] == b'"' {
-            if i + 1 < b.len() && b[i + 1] == b'"' {
-                i += 2;
+    let mut iter = b[start + 1..].iter().enumerate();
+    while let Some((off, &ch)) = iter.next() {
+        if ch == b'"' {
+            if b.get(start + 2 + off) == Some(&b'"') {
+                let _ = iter.next();
                 continue;
             }
-            return Ok(i + 1);
+            return Ok(start + 2 + off);
         }
-        i += 1;
     }
     Err(ExtensionError::new(
         "scalar macro body has an unterminated double-quoted identifier.",
@@ -444,25 +445,24 @@ fn skip_double_quoted(b: &[u8], start: usize) -> Result<usize, ExtensionError> {
 
 /// Advances past a nested block comment starting at `/*` at `b[start..]`.
 fn skip_block_comment(b: &[u8], start: usize) -> Result<usize, ExtensionError> {
-    let mut i = start + 2;
     let mut comment_depth: usize = 1;
-    while i < b.len() && comment_depth > 0 {
-        if i + 1 < b.len() && b[i] == b'/' && b[i + 1] == b'*' {
+    let mut iter = b[start + 2..].iter().enumerate();
+    while let Some((off, &ch)) = iter.next() {
+        let next = b.get(start + 3 + off).copied();
+        if ch == b'/' && next == Some(b'*') {
             comment_depth += 1;
-            i += 2;
-        } else if i + 1 < b.len() && b[i] == b'*' && b[i + 1] == b'/' {
+            let _ = iter.next();
+        } else if ch == b'*' && next == Some(b'/') {
             comment_depth -= 1;
-            i += 2;
-        } else {
-            i += 1;
+            let _ = iter.next();
+            if comment_depth == 0 {
+                return Ok(start + 4 + off);
+            }
         }
     }
-    if comment_depth != 0 {
-        return Err(ExtensionError::new(
-            "scalar macro body has an unterminated block comment.",
-        ));
-    }
-    Ok(i)
+    Err(ExtensionError::new(
+        "scalar macro body has an unterminated block comment.",
+    ))
 }
 
 /// Advances past a dollar-quoted literal if `b[start..]` starts with `$$` or
@@ -472,16 +472,13 @@ fn skip_dollar_quoted(b: &[u8], start: usize) -> Result<usize, ExtensionError> {
         return Ok(start + 1);
     };
     let delim = &b[start..=tag_end];
-    let mut i = tag_end + 1;
-    while i + delim.len() <= b.len() {
-        if &b[i..i + delim.len()] == delim {
-            return Ok(i + delim.len());
-        }
-        i += 1;
-    }
-    Err(ExtensionError::new(
-        "scalar macro body has an unterminated dollar-quoted literal.",
-    ))
+    let body = &b[tag_end + 1..];
+    body.windows(delim.len())
+        .position(|w| w == delim)
+        .map(|pos| tag_end + 1 + pos + delim.len())
+        .ok_or_else(|| {
+            ExtensionError::new("scalar macro body has an unterminated dollar-quoted literal.")
+        })
 }
 
 /// Parses a PostgreSQL/`DuckDB` dollar-quote tag starting at `b[start] == b'$'`.
@@ -489,21 +486,20 @@ fn skip_dollar_quoted(b: &[u8], start: usize) -> Result<usize, ExtensionError> {
 /// Returns the index of the closing `$` if `b[start..]` begins with `$$` or
 /// `$[A-Za-z_][A-Za-z0-9_]*$`, or `None` for positional parameters like `$1`.
 fn parse_dollar_tag(b: &[u8], start: usize) -> Option<usize> {
-    let mut j = start + 1;
-    if j >= b.len() {
+    let rest = b.get(start + 1..)?;
+    let &first = rest.first()?;
+    if first == b'$' {
+        return Some(start + 1);
+    }
+    if !(first.is_ascii_alphabetic() || first == b'_') {
         return None;
     }
-    if b[j] == b'$' {
-        return Some(j);
-    }
-    if !(b[j].is_ascii_alphabetic() || b[j] == b'_') {
-        return None;
-    }
-    j += 1;
-    while j < b.len() && (b[j].is_ascii_alphanumeric() || b[j] == b'_') {
-        j += 1;
-    }
-    (j < b.len() && b[j] == b'$').then_some(j)
+    let tail_len = rest[1..]
+        .iter()
+        .take_while(|&&c| c.is_ascii_alphanumeric() || c == b'_')
+        .count();
+    let close_off = 1 + tail_len;
+    (rest.get(close_off) == Some(&b'$')).then_some(start + 1 + close_off)
 }
 
 /// Validates a macro name ([`validate_function_name`]) and all parameter
@@ -860,5 +856,105 @@ mod tests {
         assert!(validate_scalar_parens("x + 1 -- trailing ) comment").is_ok());
         assert!(validate_scalar_parens("1 /* outer /* inner ) */ still ) */ + 2").is_ok());
         assert!(validate_scalar_parens("$1 + ($2 * 3)").is_ok());
+    }
+
+    #[test]
+    fn scalar_paren_guard_covers_all_lexer_edge_cases() {
+        // Line comments vs plain minus signs and trailing `-`.
+        assert!(validate_scalar_parens("1 - (2)").is_ok());
+        assert!(validate_scalar_parens("1 -").is_ok());
+        assert!(validate_scalar_parens("1 - )").is_err());
+        assert!(validate_scalar_parens("1 -- ) comment\n + (2)").is_ok());
+        assert!(validate_scalar_parens("1 -- ) comment\r + (2)").is_ok());
+        assert!(validate_scalar_parens("x\n-- comment\n)").is_err());
+        assert!(validate_scalar_parens("x\n\n\n-- c\n)").is_err());
+        assert!(validate_scalar_parens("xxxx--\n)").is_err());
+        assert!(validate_scalar_parens("xxxx-- c\n)").is_err());
+        assert!(validate_scalar_parens("xxx\n--\n)").is_err());
+        assert!(validate_scalar_parens("x -- abc\n)").is_err());
+
+        // Block comments vs plain division and trailing `/`.
+        assert!(validate_scalar_parens("1 / (2)").is_ok());
+        assert!(validate_scalar_parens("1 /").is_ok());
+        assert!(validate_scalar_parens("1 / )").is_err());
+        assert!(validate_scalar_parens("/**/").is_ok());
+        assert!(validate_scalar_parens("xxx /* abcd */ + 1").is_ok());
+        assert!(validate_scalar_parens("xxx /* abcd */)").is_err());
+        assert!(validate_scalar_parens("xxx /* abcd /* efgh */ ij */ + 1").is_ok());
+        assert!(validate_scalar_parens("/* ) */ )").is_err());
+        assert!(validate_scalar_parens("xxx /* ) */ )").is_err());
+        assert!(validate_scalar_parens("/* abcd /* efgh */ ) */ )").is_err());
+        assert!(validate_scalar_parens("/* /* */").is_err());
+        assert!(validate_scalar_parens("/* *").is_err());
+
+        // Single-quoted & E'...' escape-string boundaries.
+        assert!(validate_scalar_parens("'' )").is_err());
+        assert!(validate_scalar_parens("xxx 'abcd' + 1").is_ok());
+        assert!(validate_scalar_parens("xxx 'abcd')").is_err());
+        assert!(validate_scalar_parens("xxx 'abcd''' + 1").is_ok());
+        assert!(validate_scalar_parens("xxx 'abc''d)e' )").is_err());
+        assert!(validate_scalar_parens("'a''").is_err());
+        assert!(validate_scalar_parens("'").is_err());
+        assert!(validate_scalar_parens(r"e'\')'").is_ok());
+        assert!(validate_scalar_parens(r"12a E'12\')'").is_ok());
+        assert!(validate_scalar_parens(r"12a E'abcd''\')'").is_ok());
+        assert!(validate_scalar_parens(r"E'a''b)c'").is_ok());
+        assert!(validate_scalar_parens(r"E'\'' )").is_err());
+        assert!(validate_scalar_parens(r"E'\'").is_err());
+        assert!(validate_scalar_parens(r"'\')").is_err());
+        assert!(validate_scalar_parens(r"fooE'\'").is_ok());
+        assert!(validate_scalar_parens(r"_E'\'").is_ok());
+        assert!(validate_scalar_parens(r"$E'\'").is_ok());
+
+        // Double-quoted identifier boundaries.
+        assert!(validate_scalar_parens(r#""" )"#).is_err());
+        assert!(validate_scalar_parens(r#"xxx "abcd" + 1"#).is_ok());
+        assert!(validate_scalar_parens(r#"xxx "abcd")"#).is_err());
+        assert!(validate_scalar_parens(r#"xxx "abcd""" + 1"#).is_ok());
+        assert!(validate_scalar_parens(r#"xxx "abc""d)e" )"#).is_err());
+        assert!(validate_scalar_parens(r#""a"""#).is_err());
+        assert!(validate_scalar_parens(r#"""#).is_err());
+
+        // Dollar-quoted strings and tag parsing.
+        assert!(validate_scalar_parens("$").is_ok());
+        assert!(validate_scalar_parens("$tag").is_ok());
+        assert!(validate_scalar_parens("$tag )").is_err());
+        assert!(validate_scalar_parens("xxx $1 )").is_err());
+        assert!(validate_scalar_parens("$1a$ )").is_err());
+        assert!(validate_scalar_parens("xxx $$ cd)ef $$ + 1").is_ok());
+        assert!(validate_scalar_parens("xxx $$ cd $$)").is_err());
+        assert!(validate_scalar_parens("xxx $$ ) $$ )").is_err());
+        assert!(validate_scalar_parens("$$a$$$$b$$").is_ok());
+        assert!(validate_scalar_parens("xxx $ab$ cd)ef $ab$ + 1").is_ok());
+        assert!(validate_scalar_parens("xxx $ab$ cd $ab$)").is_err());
+        assert!(validate_scalar_parens("xxx $a1_b2$) def $a1_b2$ )").is_err());
+        assert!(validate_scalar_parens("$_t$) $_t$").is_ok());
+        assert!(validate_scalar_parens("$_t$) $_t$ )").is_err());
+        assert!(validate_scalar_parens("$t$)").is_err());
+    }
+
+    #[test]
+    fn scalar_paren_lexer_helpers_return_exact_offsets() {
+        assert_eq!(skip_single_quoted(b"xxx 'abcd''ef' + 1", 4).unwrap(), 14);
+        assert_eq!(skip_single_quoted(br"12a E'abcd''\')'", 5).unwrap(), 16);
+        assert_eq!(skip_single_quoted(br"fooE'\'", 4).unwrap(), 7);
+        assert_eq!(skip_single_quoted(br"_E'\'", 2).unwrap(), 5);
+        assert_eq!(skip_single_quoted(br"$E'\'", 2).unwrap(), 5);
+
+        assert_eq!(skip_double_quoted(br#"xxx "abcd""ef""#, 4).unwrap(), 14);
+
+        assert_eq!(skip_block_comment(b"xxx /* abcd */ + 1", 4).unwrap(), 14);
+        let nested = b"xxx /* a /* b */ c */";
+        assert_eq!(skip_block_comment(nested, 4).unwrap(), 21);
+
+        assert_eq!(skip_dollar_quoted(b"xxx $1", 4).unwrap(), 5);
+        assert_eq!(skip_dollar_quoted(b"xxx $ab$ cd $ab$", 4).unwrap(), 16);
+
+        assert_eq!(parse_dollar_tag(b"xxx $$", 4), Some(5));
+        assert_eq!(parse_dollar_tag(b"xxx $ab$", 4), Some(7));
+        assert_eq!(parse_dollar_tag(b"xxx $_t$", 4), Some(7));
+        assert_eq!(parse_dollar_tag(b"xxx $a1_b2$", 4), Some(10));
+        assert_eq!(parse_dollar_tag(b"xxx $ab", 4), None);
+        assert_eq!(parse_dollar_tag(b"xxx $1$", 4), None);
     }
 }

@@ -68,7 +68,6 @@ duckdb = { version = ">=1.4.4, <1.20100", optional = true }
 cc = "1.11.3"
 
 [dev-dependencies]
-mutants = "0.0.4"
 proptest = "1"
 tempfile = "=3.27.0"
 

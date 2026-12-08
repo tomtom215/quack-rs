@@ -1256,3 +1256,66 @@ fn node_offset_plus_size_overflow_is_refused() {
     let err = check_column(1, col, shape).expect_err("offset + size overflow");
     assert!(err.contains("overflow"), "{err}");
 }
+
+unsafe extern "C" fn noop_schema_release(schema: *mut crate::arrow::RawArrowSchema) {
+    // SAFETY: the schema record is valid until this callback nulls `release`.
+    unsafe {
+        (*schema).release = None;
+    }
+}
+
+#[test]
+fn shape_of_reads_run_end_indices_only_for_run_end_schemas() {
+    use crate::arrow::RawArrowSchema;
+
+    let run_end_fmt = c"+r";
+    let list_fmt = c"+l";
+    let i32_fmt = c"i";
+    let str_fmt = c"u";
+
+    let mut run_end_child_0 = RawArrowSchema::empty();
+    run_end_child_0.format = i32_fmt.as_ptr();
+    run_end_child_0.release = Some(noop_schema_release);
+    let mut run_end_child_1 = RawArrowSchema::empty();
+    run_end_child_1.format = str_fmt.as_ptr();
+    run_end_child_1.release = Some(noop_schema_release);
+    let mut run_end_ptrs = [
+        std::ptr::from_mut(&mut run_end_child_0),
+        std::ptr::from_mut(&mut run_end_child_1),
+    ];
+    let mut raw_run_end = RawArrowSchema::empty();
+    raw_run_end.format = run_end_fmt.as_ptr();
+    raw_run_end.n_children = 2;
+    raw_run_end.children = run_end_ptrs.as_mut_ptr();
+    raw_run_end.release = Some(noop_schema_release);
+    // SAFETY: `raw_run_end` and its children stay alive across `Shape::of` and
+    // `noop_schema_release` frees nothing.
+    let run_end_schema = unsafe { ArrowSchema::from_raw(raw_run_end) };
+    let run_end_shape = Shape::of(&run_end_schema);
+    assert_eq!(run_end_shape.kind, Kind::RunEnd);
+    assert_eq!(run_end_shape.indices, Some(Indices::I32));
+    drop(run_end_schema);
+
+    let mut list_child = RawArrowSchema::empty();
+    list_child.format = i32_fmt.as_ptr();
+    list_child.release = Some(noop_schema_release);
+    let mut list_ptrs = [std::ptr::from_mut(&mut list_child)];
+    let mut raw_list = RawArrowSchema::empty();
+    raw_list.format = list_fmt.as_ptr();
+    raw_list.n_children = 1;
+    raw_list.children = list_ptrs.as_mut_ptr();
+    raw_list.release = Some(noop_schema_release);
+    // SAFETY: `raw_list` and its child stay alive across `Shape::of` and
+    // `noop_schema_release` frees nothing.
+    let list_schema = unsafe { ArrowSchema::from_raw(raw_list) };
+    let list_shape = Shape::of(&list_schema);
+    assert_eq!(
+        list_shape.kind,
+        Kind::List {
+            wide: false,
+            map: false,
+        }
+    );
+    assert_eq!(list_shape.indices, None);
+    drop(list_schema);
+}

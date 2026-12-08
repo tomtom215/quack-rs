@@ -1170,7 +1170,6 @@ dependencies = [
  "cc",
  "duckdb",
  "libduckdb-sys",
- "mutants",
  "proptest",
  "quack-rs",
  "tempfile",

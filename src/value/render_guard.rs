@@ -35,9 +35,10 @@
 //! read the WKB to confirm) and any type this crate does not know are refused.
 //!
 //! The C API can read a `LIST`'s elements, a `STRUCT`'s fields and a `MAP`'s
-//! entries, so those are checked element by element. It exposes no way to
-//! read an `ARRAY`'s elements or a `UNION`'s member, so one of those is
-//! refused when its type contains anything that would need a check.
+//! entries, and `ARRAY` elements are inspected by casting to a `LIST` view via
+//! `duckdb_create_list_value`, so all four are checked element by element. It
+//! exposes no way to read a `UNION`'s active member, so a `UNION` is refused
+//! whenever any of its member types would need a check.
 
 use super::temporal_checks::{temporal_in_range, time_tz_in_range};
 use super::Value;

@@ -659,3 +659,75 @@ impl core::fmt::Debug for AggregateFunctionSetBuilder {
             .finish()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use libduckdb_sys::{
+        duckdb_aggregate_state, duckdb_data_chunk, duckdb_function_info, duckdb_vector, idx_t,
+    };
+
+    use super::*;
+
+    unsafe extern "C" fn dummy_size(_: duckdb_function_info) -> idx_t {
+        8
+    }
+    unsafe extern "C" fn dummy_init(_: duckdb_function_info, _: duckdb_aggregate_state) {}
+    unsafe extern "C" fn dummy_update(
+        _: duckdb_function_info,
+        _: duckdb_data_chunk,
+        _: *mut duckdb_aggregate_state,
+    ) {
+    }
+    unsafe extern "C" fn dummy_combine(
+        _: duckdb_function_info,
+        _: *mut duckdb_aggregate_state,
+        _: *mut duckdb_aggregate_state,
+        _: idx_t,
+    ) {
+    }
+    unsafe extern "C" fn dummy_finalize(
+        _: duckdb_function_info,
+        _: *mut duckdb_aggregate_state,
+        _: duckdb_vector,
+        _: idx_t,
+        _: idx_t,
+    ) {
+    }
+
+    fn complete_overload(params: &[TypeId]) -> AggregateOverloadBuilder {
+        let mut b = AggregateOverloadBuilder::new()
+            .state_size(dummy_size)
+            .init(dummy_init)
+            .update(dummy_update)
+            .combine(dummy_combine)
+            .finalize(dummy_finalize);
+        for &p in params {
+            b = b.param(p);
+        }
+        b
+    }
+
+    #[test]
+    fn offline_accessors_and_validation_cover_set_overloads() {
+        let empty = AggregateFunctionSetBuilder::new("my_agg");
+        assert_eq!(empty.overload_count(), 0);
+        assert_eq!(empty.overload_param_types(), Vec::<Vec<TypeId>>::new());
+        assert!(empty.validate_offline().is_err());
+
+        let valid = AggregateFunctionSetBuilder::new("my_agg")
+            .returns(TypeId::BigInt)
+            .overload(complete_overload(&[TypeId::BigInt]))
+            .overload(complete_overload(&[TypeId::BigInt, TypeId::Double]));
+        assert_eq!(valid.overload_count(), 2);
+        assert_eq!(
+            valid.overload_param_types(),
+            vec![vec![TypeId::BigInt], vec![TypeId::BigInt, TypeId::Double],]
+        );
+        assert!(valid.validate_offline().is_ok());
+
+        let bad_type = AggregateFunctionSetBuilder::new("my_agg")
+            .returns(TypeId::BigInt)
+            .overload(complete_overload(&[TypeId::List]));
+        assert!(bad_type.validate_offline().is_err());
+    }
+}

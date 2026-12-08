@@ -121,15 +121,18 @@ duckdb-1-5-4 = ["duckdb-1-5-3"]
 duckdb-2-0 = ["duckdb-1-5-4"]
 
 ## Enables the opt-in DuckDB 2.0 C Extension API **v2** entry-point and core
-## handle scaffold (`quack_rs::v2`), mirroring `libduckdb_sys::v2`.
+## handle scaffold (`quack_rs::v2`), matching `duckdb_v2.h` /
+## `duckdb_extension_v2.h`.
 ##
 ## **Unstable ABI**: DuckDB 2.0.1 LTS marks C API v2 as `C_STRUCT_UNSTABLE`
 ## (pinned to the exact DuckDB release version). Extensions using `quack_rs::v2`
 ## must stamp `--abi-type C_STRUCT_UNSTABLE --duckdb-version v2.0.1` and export
 ## `<name>_init_c_api_v2`. Additive with all v1 features (`--all-features`).
 ##
-## Requires `libduckdb-sys >= 1.20001.0`. Implies `duckdb-2-0`.
-capi-v2-unstable = ["duckdb-2-0", "libduckdb-sys/loadable-extension-v2"]
+## Self-contained ABI definitions (does not require `libduckdb-sys`'s
+## `loadable-extension-v2` feature, preserving compatibility with older
+## `libduckdb-sys` 1.4.4–1.5.6 lockfiles). Implies `duckdb-2-0`.
+capi-v2-unstable = ["duckdb-2-0"]
 
 [dependencies]
 # `libduckdb-sys` numbers DuckDB vX.Y.Z as 1.(10000*X + 100*Y + Z).N, so `<1.20100`

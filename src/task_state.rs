@@ -170,15 +170,22 @@ pub unsafe fn execute_tasks_raw(db: duckdb_database, max_tasks: u64) {
     }
 }
 
-/// Returns `true` if the execution of the current query on `con` has finished.
+/// Returns `true` if the execution of the active query on `con` has finished.
+///
+/// Mirrors `DuckDB`'s `duckdb_execution_is_finished`: returns `false` when no
+/// active query is attached to the connection (for example, once a prior
+/// [`QueryResult`][crate::query::QueryResult] has been dropped).
 #[must_use]
 pub fn execution_is_finished(con: &OwnedConnection) -> bool {
     // SAFETY: `con.as_raw()` is an open connection.
     unsafe { execution_is_finished_raw(con.as_raw()) }
 }
 
-/// Returns `true` if the execution of the current query on a raw
+/// Returns `true` if the execution of the active query on a raw
 /// `duckdb_connection` has finished.
+///
+/// Mirrors `DuckDB`'s `duckdb_execution_is_finished`; returns `false` on an
+/// idle connection with no active query, and `true` if `con` is null.
 ///
 /// # Safety
 ///

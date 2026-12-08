@@ -439,7 +439,7 @@ jobs:
 
           [dependencies]
           quack-rs = { path = "$(pwd)", features = ["capi-v2-unstable"] }
-          libduckdb-sys = { version = "=1.20001.0", default-features = false, features = ["loadable-extension", "loadable-extension-v2"] }
+          libduckdb-sys = { version = "=1.20001.0", default-features = false, features = ["loadable-extension"] }
 
           [profile.release]
           opt-level = 1
@@ -452,7 +452,8 @@ jobs:
 
           fn register(_ext: ExtensionHandle<'_>, ctx: ContextHandle<'_>) -> Result<(), V2Error> {
               let _factory = ctx.factory()?;
-              let ver = library_version().ok_or_else(|| V2Error::api("missing library_version"))?;
+              // SAFETY: `register` runs only after `init_extension_v2` initialised the V2 table.
+              let ver = unsafe { library_version() }?;
               if ver.is_empty() {
                   return Err(V2Error::api("empty library_version"));
               }
@@ -1740,13 +1741,12 @@ jobs:
       # it a Cargo.toml version bump that left Cargo.lock behind passed here
       # (cargo quietly rewrote the lock file) and failed only at release time.
       # No `--allow-dirty`: a clean checkout is what is being packaged.
-      - name: cargo publish --dry-run (quack-rs)
-        run: cargo publish -p quack-rs --dry-run --locked
-      # quack-rs-tools depends on the unreleased workspace version of quack-rs,
-      # so `--no-verify` checks manifest, include list and lockfile cleanly
-      # without asking crates.io for a version not yet published.
-      - name: cargo package (quack-rs-tools)
-        run: cargo package -p quack-rs-tools --locked --no-verify
+      # `--workspace` (Cargo 1.90+) packages and verifies both `quack-rs` and
+      # `quack-rs-tools` together via Cargo's local overlay registry so
+      # `quack-rs-tools`'s dependency on the unreleased `quack-rs` version
+      # resolves without querying crates.io.
+      - name: cargo publish --workspace --dry-run
+        run: cargo publish --workspace --dry-run --locked
 
   security:
     name: Security (cargo-deny)
@@ -1773,8 +1773,11 @@ jobs:
           # break CI for a reason unrelated to this repo.
           RUSTFLAGS: ""
         run: cargo install cargo-deny --locked --version "0.22.1"
+      # `--workspace` includes every workspace member (`quack-rs` and
+      # `quack-rs-tools`); without it, cargo-deny treats a non-virtual root
+      # manifest as the sole root and skips `quack-rs-tools`'s dependency tree.
       - name: Run cargo-deny check
-        run: cargo deny check
+        run: cargo deny --workspace check
       # The other committed graphs (hello-ext, the fuzz crate, the book's
       # doctest crate and benches/engine) had their advisories read by the OSV
       # job only. deny.toml cannot be applied

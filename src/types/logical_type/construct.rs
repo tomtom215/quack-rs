@@ -906,4 +906,13 @@ mod tests {
         assert!(check_array_size(1).is_ok());
         assert!(check_array_size(99_999).is_ok());
     }
+
+    #[test]
+    fn check_slot_offline_accepts_scalars_and_rejects_composites() {
+        let ok = LogicalType::check_slot_offline(TypeId::BigInt, "param 0");
+        assert!(ok.is_ok());
+        let err = LogicalType::check_slot_offline(TypeId::List, "param 0")
+            .expect_err("bare composite TypeId must be rejected offline");
+        assert!(err.as_str().contains("param 0"), "{err}");
+    }
 }

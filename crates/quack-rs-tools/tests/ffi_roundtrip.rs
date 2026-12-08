@@ -168,6 +168,21 @@ impl Fixture {
             .and_then(|major| major.parse().ok())
             .unwrap_or_else(|| panic!("unparseable DuckDB version {version:?}"))
     }
+
+    /// The linked engine's `(major, minor, patch)` version tuple from
+    /// `duckdb_library_version()`.
+    #[allow(
+        clippy::unused_self,
+        reason = "receiver witnesses that the DuckDB C API dispatch table is initialised"
+    )]
+    fn engine_version_tuple(&self) -> (u64, u64, u64) {
+        // SAFETY: `Fixture::open` initialised the dispatch table.
+        let version = unsafe { quack_rs::abi::engine_version() }.expect("duckdb_library_version");
+        // Strip any pre-release suffix (`v2.1.0-dev12`) before parsing.
+        let core = version.split('-').next().unwrap_or(&version);
+        quack_rs::abi::parse_version(core)
+            .unwrap_or_else(|| panic!("unparseable DuckDB version {version:?}"))
+    }
 }
 
 impl Drop for Fixture {
