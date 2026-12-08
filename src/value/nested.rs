@@ -114,9 +114,8 @@ impl Value {
                 }
                 // SAFETY: `ptr` is a NUL-terminated string owned by us.
                 let owned = unsafe { std::ffi::CStr::from_ptr(ptr) }
-                    .to_str()
-                    .unwrap_or_default()
-                    .to_owned();
+                    .to_string_lossy()
+                    .into_owned();
                 // SAFETY: allocated by DuckDB, freed exactly once here.
                 unsafe { duckdb_free(ptr.cast::<std::os::raw::c_void>()) };
                 owned

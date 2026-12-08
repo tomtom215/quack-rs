@@ -9,6 +9,7 @@
 //! performed inside bind, init, and scan callbacks.
 
 use std::os::raw::c_void;
+#[cfg(feature = "duckdb-1-5")]
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use libduckdb_sys::{
@@ -61,6 +62,7 @@ pub struct BindInfo {
     /// declared" error does not overwrite a more specific one (such as a
     /// rejected column type). An `AtomicBool` rather than a `Cell` so the
     /// wrapper stays `RefUnwindSafe`.
+    #[cfg(feature = "duckdb-1-5")]
     error_reported: AtomicBool,
 }
 
@@ -75,6 +77,7 @@ impl BindInfo {
     pub const unsafe fn new(info: duckdb_bind_info) -> Self {
         Self {
             info,
+            #[cfg(feature = "duckdb-1-5")]
             error_reported: AtomicBool::new(false),
         }
     }
@@ -83,8 +86,7 @@ impl BindInfo {
     ///
     /// An error set by calling `duckdb_bind_set_error` on
     /// [`as_raw`][Self::as_raw] directly is not seen.
-    // Only the typed trampoline's `duckdb-1-5` column check reads it.
-    #[cfg_attr(not(feature = "duckdb-1-5"), allow(dead_code))]
+    #[cfg(feature = "duckdb-1-5")]
     pub(crate) fn error_reported(&self) -> bool {
         self.error_reported.load(Ordering::Relaxed)
     }
@@ -312,6 +314,7 @@ impl BindInfo {
     /// An empty message is replaced by [`EMPTY_ERROR_PLACEHOLDER`].
     #[cfg_attr(test, mutants::skip)]
     pub fn set_error(&self, message: &str) {
+        #[cfg(feature = "duckdb-1-5")]
         self.error_reported.store(true, Ordering::Relaxed);
         let c_msg = error_cstring(message, EMPTY_ERROR_PLACEHOLDER);
         // SAFETY: self.info is valid.
@@ -418,10 +421,40 @@ impl BindInfo {
         unsafe { duckdb_bind_get_extra_info(self.info) }
     }
 
+    /// Returns the client context for this callback, or `None` if `DuckDB`
+    /// returned a null handle.
+    ///
+    /// # Safety
+    ///
+    /// The inner handle must be valid (requires `DuckDB` runtime), and the
+    /// returned context must not be used after the connection running this
+    /// query is closed — see
+    /// [`ClientContext`](crate::client_context::ClientContext#lifetime).
+    #[cfg(feature = "duckdb-1-5")]
+    #[must_use]
+    pub unsafe fn try_get_client_context(&self) -> Option<crate::client_context::ClientContext> {
+        let mut ctx: duckdb_client_context = core::ptr::null_mut();
+        // SAFETY: `self.info` is the live `duckdb_bind_info` of the bind callback in
+        // progress, per the `# Safety` contract of `BindInfo::new`. `ctx` is a local
+        // out-parameter DuckDB writes a fresh `new CClientContextWrapper` into
+        // (table_function-c.cpp).
+        unsafe { duckdb_table_function_get_client_context(self.info, &raw mut ctx) };
+        if ctx.is_null() {
+            return None;
+        }
+        // SAFETY: `ctx` is non-null and freshly allocated by DuckDB.
+        Some(unsafe { crate::client_context::ClientContext::from_raw(ctx) })
+    }
+
     /// Returns the client context for this callback.
     ///
     /// The returned [`ClientContext`][crate::client_context::ClientContext] provides
     /// access to the connection's catalog, configuration, and connection ID.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `DuckDB` returns a null client-context handle (use
+    /// [`try_get_client_context`][Self::try_get_client_context] to handle `None`).
     ///
     /// # Safety
     ///
@@ -431,17 +464,9 @@ impl BindInfo {
     /// [`ClientContext`](crate::client_context::ClientContext#lifetime).
     #[cfg(feature = "duckdb-1-5")]
     pub unsafe fn get_client_context(&self) -> crate::client_context::ClientContext {
-        let mut ctx: duckdb_client_context = core::ptr::null_mut();
-        // SAFETY: `self.info` is the live `duckdb_bind_info` of the bind callback in
-        // progress, per the `# Safety` contract of `BindInfo::new`. `ctx` is a local
-        // out-parameter DuckDB writes a fresh `new CClientContextWrapper` into
-        // (table_function-c.cpp).
-        unsafe { duckdb_table_function_get_client_context(self.info, &raw mut ctx) };
-        // SAFETY: DuckDB wrote a non-null wrapper into `ctx` (it skips the write only for a
-        // null `info`, which `BindInfo::new`'s contract rules out), freshly allocated for
-        // us, so nothing else destroys it. That the connection outlives the returned
-        // context is this function's own `# Safety` clause, as `from_raw` requires.
-        unsafe { crate::client_context::ClientContext::from_raw(ctx) }
+        // SAFETY: forwarded from this fn's contract.
+        unsafe { self.try_get_client_context() }
+            .expect("duckdb_table_function_get_client_context returned a null client context")
     }
 
     /// Returns the raw `duckdb_bind_info` handle.
@@ -606,7 +631,7 @@ impl FunctionInfo {
 
 crate::debug_repr::impl_handle_debug!(BindInfo.info, InitInfo.info, FunctionInfo.info);
 
-#[cfg(test)]
+#[cfg(all(test, feature = "duckdb-1-5"))]
 mod tests {
     use super::BindInfo;
 

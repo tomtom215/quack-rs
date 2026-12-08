@@ -9,7 +9,7 @@ use libduckdb_sys::{
     duckdb_append_hugeint, duckdb_append_uhugeint, duckdb_hugeint, duckdb_uhugeint,
 };
 
-use super::{AppendError, Appender};
+use super::{AppendError, Appender, RowWriter};
 
 /// Generates the fixed-width numeric `append_*` methods, which differ only in
 /// the C function they call.
@@ -25,6 +25,19 @@ macro_rules! append_scalar {
                 pub fn $name(&self, value: $ty) -> Result<(), AppendError> {
                     // SAFETY: self.handle is valid.
                     self.append_one(|| unsafe { libduckdb_sys::$c_fn(self.handle, value) })
+                }
+            )*
+        }
+
+        impl RowWriter<'_> {
+            $(
+                $(#[$attr])*
+                ///
+                /// # Errors
+                ///
+                /// Returns an [`AppendError`] if the append fails.
+                pub fn $name(&mut self, value: $ty) -> Result<(), AppendError> {
+                    self.0.$name(value)
                 }
             )*
         }
@@ -64,9 +77,13 @@ impl Appender {
     /// Returns an [`AppendError`] if the append fails.
     pub fn append_i128(&self, value: i128) -> Result<(), AppendError> {
         let raw = duckdb_hugeint {
-            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            #[allow(
+                clippy::cast_possible_truncation,
+                clippy::cast_sign_loss,
+                reason = "low 64 bits of i128"
+            )]
             lower: value as u64,
-            #[allow(clippy::cast_possible_truncation)]
+            #[allow(clippy::cast_possible_truncation, reason = "high 64 bits of i128")]
             upper: (value >> 64) as i64,
         };
         // SAFETY: self.handle is valid.
@@ -80,12 +97,24 @@ impl Appender {
     /// Returns an [`AppendError`] if the append fails.
     pub fn append_u128(&self, value: u128) -> Result<(), AppendError> {
         let raw = duckdb_uhugeint {
-            #[allow(clippy::cast_possible_truncation)]
+            #[allow(clippy::cast_possible_truncation, reason = "low 64 bits of u128")]
             lower: value as u64,
-            #[allow(clippy::cast_possible_truncation)]
+            #[allow(clippy::cast_possible_truncation, reason = "high 64 bits of u128")]
             upper: (value >> 64) as u64,
         };
         // SAFETY: self.handle is valid.
         self.append_one(|| unsafe { duckdb_append_uhugeint(self.handle, raw) })
+    }
+}
+
+impl RowWriter<'_> {
+    /// Appends a `HUGEINT`.
+    pub fn append_i128(&mut self, value: i128) -> Result<(), AppendError> {
+        self.0.append_i128(value)
+    }
+
+    /// Appends a `UHUGEINT`.
+    pub fn append_u128(&mut self, value: u128) -> Result<(), AppendError> {
+        self.0.append_u128(value)
     }
 }

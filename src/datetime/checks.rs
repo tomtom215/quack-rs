@@ -71,6 +71,23 @@ pub const fn is_valid_date(date: Date) -> bool {
     }
 }
 
+/// Returns `true` if `time` holds valid wall-clock fields: `00:00:00.000000`
+/// through `23:59:59.999999`, or `24:00:00.000000`.
+#[must_use]
+pub const fn is_valid_time(time: Time) -> bool {
+    if time.hour == 24 {
+        return time.min == 0 && time.sec == 0 && time.micros == 0;
+    }
+    time.hour >= 0
+        && time.hour <= 23
+        && time.min >= 0
+        && time.min <= 59
+        && time.sec >= 0
+        && time.sec <= 59
+        && time.micros >= 0
+        && time.micros <= 999_999
+}
+
 /// `Time::FromTime`: the time of day in microseconds, with no range check.
 ///
 /// `DuckDB` accepts any field values here (it never throws), so this does too;
@@ -121,7 +138,8 @@ pub(super) const fn timestamp_from_parts(days: i32, time_micros: i64) -> Option<
     let Some(micros) = day_micros.checked_add(time_micros) else {
         return None;
     };
-    if micros == TIMESTAMP_INFINITY_MICROS || micros == TIMESTAMP_NEGATIVE_INFINITY_MICROS {
+    // `timestamp_decomposes` also rejects `i64::MIN` and both infinity sentinels.
+    if !timestamp_decomposes(micros) {
         return None;
     }
     Some(micros)
@@ -332,5 +350,105 @@ mod tests {
         assert!(!decimal_is_valid(38, 40));
         assert!(!decimal_is_valid(0, 0));
         assert!(decimal_is_valid(1, 0));
+    }
+
+    #[test]
+    fn valid_time_checks_component_bounds_and_24_00_00() {
+        assert!(is_valid_time(Time {
+            hour: 0,
+            min: 0,
+            sec: 0,
+            micros: 0
+        }));
+        assert!(is_valid_time(Time {
+            hour: 23,
+            min: 59,
+            sec: 59,
+            micros: 999_999
+        }));
+        assert!(is_valid_time(Time {
+            hour: 24,
+            min: 0,
+            sec: 0,
+            micros: 0
+        }));
+        for bad in [
+            Time {
+                hour: -1,
+                min: 0,
+                sec: 0,
+                micros: 0,
+            },
+            Time {
+                hour: 24,
+                min: 0,
+                sec: 0,
+                micros: 1,
+            },
+            Time {
+                hour: 24,
+                min: 1,
+                sec: 0,
+                micros: 0,
+            },
+            Time {
+                hour: 25,
+                min: 0,
+                sec: 0,
+                micros: 0,
+            },
+            Time {
+                hour: 12,
+                min: -1,
+                sec: 0,
+                micros: 0,
+            },
+            Time {
+                hour: 12,
+                min: 60,
+                sec: 0,
+                micros: 0,
+            },
+            Time {
+                hour: 12,
+                min: 0,
+                sec: -1,
+                micros: 0,
+            },
+            Time {
+                hour: 12,
+                min: 0,
+                sec: 60,
+                micros: 0,
+            },
+            Time {
+                hour: 12,
+                min: 0,
+                sec: 0,
+                micros: -1,
+            },
+            Time {
+                hour: 12,
+                min: 0,
+                sec: 0,
+                micros: 1_000_000,
+            },
+        ] {
+            assert!(!is_valid_time(bad), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn timestamp_from_parts_rejects_i64_min_and_undecomposable() {
+        // -290308-12-22 is day -106_751_991; subtracting ~4 hours used to emit i64::MIN!
+        let neg_time = time_micros(Time {
+            hour: -4,
+            min: 0,
+            sec: -54,
+            micros: -775_808,
+        });
+        assert_eq!(timestamp_from_parts(-106_751_991, neg_time), None);
+        assert_eq!(timestamp_from_parts(-106_751_991, -1), None);
+        assert!(timestamp_from_parts(-106_751_991, 0).is_some());
     }
 }

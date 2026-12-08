@@ -64,6 +64,7 @@ pub(super) const fn is_scalar_cast_source(source: TypeId) -> bool {
         | TypeId::Varchar
         | TypeId::Date
         | TypeId::Time
+        | TypeId::TimeNs
         | TypeId::TimeTz
         | TypeId::Timestamp
         | TypeId::TimestampTz
@@ -76,9 +77,10 @@ pub(super) const fn is_scalar_cast_source(source: TypeId) -> bool {
         // before 2.0.0 no value has this type.
         | TypeId::TimestampTzNs
         | TypeId::Interval
-        | TypeId::Uuid => true,
-        #[cfg(feature = "duckdb-1-5")]
-        TypeId::TimeNs => true,
+        | TypeId::Uuid
+        // `BIGNUM` (`Varint`) casts cleanly to numeric/text types when well-formed;
+        // malformed 0-byte BIGNUMs are rejected by `own_payload_in_range` (`renderable()`).
+        | TypeId::Varint => true,
         _ => false,
     }
 }
@@ -253,8 +255,10 @@ mod tests {
     /// The case the check exists for: the `as i16` in `write_decimal` turns
     /// 70000 into 4464, a value that looks valid, and the check refuses it.
     #[test]
-    // The `as` is the cast under test: it is what `write_decimal` does.
-    #[allow(clippy::cast_possible_truncation)]
+    #[allow(
+        clippy::cast_possible_truncation,
+        reason = "deliberately demonstrates the narrowing cast that write_decimal performs"
+    )]
     fn unscaled_decimal_refuses_what_a_narrowing_cast_would_wrap() {
         assert_eq!(70_000_i128 as i16, 4_464);
         let err = validate_unscaled_decimal(4, 70_000)
@@ -274,6 +278,8 @@ mod tests {
         assert!(is_scalar_cast_source(TypeId::Decimal));
         assert!(is_scalar_cast_source(TypeId::Uuid));
         assert!(is_scalar_cast_source(TypeId::Interval));
+        assert!(is_scalar_cast_source(TypeId::Varint));
+        assert!(is_scalar_cast_source(TypeId::TimeNs));
         assert!(!is_scalar_cast_source(TypeId::Blob));
         assert!(!is_scalar_cast_source(TypeId::Bit));
         assert!(!is_scalar_cast_source(TypeId::Enum));
@@ -313,12 +319,13 @@ mod tests {
             TypeId::TimestampTzNs,
             TypeId::Interval,
             TypeId::Uuid,
+            TypeId::TimeNs,
+            TypeId::Varint,
         ] {
             assert!(is_scalar_cast_source(id), "{id:?}");
         }
     }
 
-    #[cfg(feature = "duckdb-1-5")]
     #[test]
     fn time_ns_is_a_cast_source() {
         assert!(is_scalar_cast_source(TypeId::TimeNs));

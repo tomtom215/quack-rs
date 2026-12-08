@@ -42,7 +42,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 WORKFLOWS = ROOT / ".github" / "workflows"
-TEMPLATES = ROOT / "src" / "scaffold" / "templates_ci.rs"
+TEMPLATES = ROOT / "crates" / "quack-rs-tools" / "src" / "scaffold" / "templates_ci.rs"
 
 USES = re.compile(
     r"^\s*(?:-\s+)?uses:\s*(?P<action>[A-Za-z0-9_.-]+/[A-Za-z0-9_./-]+)@(?P<ref>[^\s#]+)"

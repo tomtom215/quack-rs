@@ -115,17 +115,26 @@ impl ArrowArray {
     }
 
     /// Number of null entries, or `-1` when the producer did not compute it.
+    /// `0` once released.
     #[inline]
     #[must_use]
     pub const fn null_count(&self) -> i64 {
-        self.0.null_count
+        if self.is_released() {
+            0
+        } else {
+            self.0.null_count
+        }
     }
 
-    /// Logical offset into the buffers.
+    /// Logical offset into the buffers. `0` once released.
     #[inline]
     #[must_use]
     pub const fn offset(&self) -> i64 {
-        self.0.offset
+        if self.is_released() {
+            0
+        } else {
+            self.0.offset
+        }
     }
 
     /// Number of child arrays — the column count, for the struct array a

@@ -417,8 +417,11 @@ impl ErrorData {
         DuckDbErrorType::from_raw(raw)
     }
 
-    /// Returns the error message, or `None` if the handle is null or the message
-    /// is not valid UTF-8.
+    /// Returns the error message, or `None` if the handle is null or `DuckDB`
+    /// returned a null message pointer.
+    ///
+    /// Non-UTF-8 bytes in a non-null error message are decoded lossily
+    /// (`U+FFFD`) rather than discarding the error (`ACID-C1`).
     ///
     /// The returned string is owned by `DuckDB` and copied into a Rust `String`.
     #[must_use]
@@ -433,10 +436,11 @@ impl ErrorData {
             return None;
         }
         // SAFETY: ptr is a valid null-terminated string owned by the error data.
-        unsafe { CStr::from_ptr(ptr) }
-            .to_str()
-            .ok()
-            .map(String::from)
+        Some(
+            unsafe { CStr::from_ptr(ptr) }
+                .to_string_lossy()
+                .into_owned(),
+        )
     }
 
     /// Consumes the `ErrorData` and converts it into an [`ExtensionError`].

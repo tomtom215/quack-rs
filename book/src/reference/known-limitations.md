@@ -202,7 +202,7 @@ one thread, and not on 2.0.0. The behaviour is pinned by
 
 ### Grouped-aggregate states the scan never reaches are never destroyed (DuckDB defect)
 
-DuckDB 1.4.4 to 2.0.0 destroys a grouped aggregate's states as its result
+DuckDB 1.4.4 to 2.0.1 destroys a grouped aggregate's states as its result
 scan passes them. When the scan stops early, the states it has not reached are
 never destroyed — not after the query, not when the connection or the database
 closes. That happens under a `LIMIT` above the aggregate, an error raised
@@ -219,7 +219,15 @@ nothing unless `T` itself owns heap memory (a `Vec`, `String` or `HashMap`).
 A larger `T` is boxed, and the box leaks with it. Until DuckDB fixes this,
 keep aggregate states small and free of heap allocations where you can.
 Pinned by `states_a_grouped_scan_never_reaches_leak_no_rust_heap` in
-`tests/aggregate_leaks.rs`.
+`tests/aggregate_leaks.rs`. Re-measured on 2.0.1 with that test (`AUDIT.md`
+section 17, F-10): inline states grew the Rust heap by 0 bytes under `LIMIT 10`
+and under an error, and boxed ones by 152,551,424 bytes under `LIMIT 10`, so the
+defect is unchanged there.
+
+For a long-running process this is unbounded growth, one query at a time. Where
+an aggregate's state must own heap memory, either keep such queries away from
+`LIMIT`, cancellation and errors above the aggregate, or account for the leak
+in the process's memory budget and restart it; the query's answer is unaffected.
 
 ### Window frames with `EXCLUDE` never destroy one state per row (DuckDB defect)
 
@@ -403,12 +411,14 @@ Functions](../functions/copy-functions.md#options)).
 
 ### DuckDB 2.0's C API v2 offers what v1 cannot
 
-DuckDB 2.0.0 ships a second C API, `duckdb_extension_v2.h` / `duckdb_v2.h`, with
+DuckDB 2.0.x ships a second C API, `duckdb_extension_v2.h` / `duckdb_v2.h`, with
 no stable surface yet: a binary built against it loads only into the exact
 DuckDB release it was built for, and DuckDB 2.0 sends every
-`C_STRUCT_UNSTABLE` binary to its `<name>_init_c_api_v2` entry point. quack-rs
-does not generate that entry point, so none of the following is available
-through it. Every name below exists in the 2.0.0 `duckdb_v2.h` /
+`C_STRUCT_UNSTABLE` binary to its `<name>_init_c_api_v2` entry point. Since 0.21.0,
+quack-rs provides an opt-in minimal C API v2 entry-point and handle scaffold
+(`quack_rs::v2` / `v2_entry_point!`) behind the `capi-v2-unstable` feature, but it
+does not wrap the ~860 `duckdb_v2_*` function APIs, so none of the following has
+safe quack-rs builders yet. Every name below exists in the 2.0.0 `duckdb_v2.h` /
 `duckdb_extension_v2.h` and none exists in the v1 headers (checked by `grep`
 against the headers of the 2.0.0 release archive); the v2 API has about 860
 `duckdb_v2_*` declarations, and this list is the part an author of the extension kinds
@@ -450,13 +460,20 @@ overwrites them from the loading engine's table, slot by slot, skipping a slot
 the engine leaves NULL. One engine loading the extension any number of times,
 from any number of connections or threads, stores the same addresses, so that
 is safe. Two different DuckDB libraries in one process that load the same
-extension file (which the dynamic loader maps once) are not: the second load
-overwrites the first engine's pointers, even when quack-rs's ABI check then
-refuses the load (the table is filled before the check), and a slot the second
-engine lacks keeps the first engine's pointer. Calls from the first engine's
-connections can then reach the second engine. Load a quack-rs extension into
-one DuckDB library per process. (Read in the bindings' generated source and in
-`entry_point.rs`; not reproduced.)
+extension file (which the dynamic loader maps once) cannot share that table:
+the second engine's pointers would replace the first's, and calls from the
+first engine's connections would reach the second.
+
+Since 0.21.0 the entry point refuses that second load before the table is
+touched. It records the first engine's `duckdb_open` address and refuses a load
+from an engine whose table holds a different one, under every `AbiPolicy`,
+`Trust` included, with an error naming this section. A load the ABI check
+refuses is also decided before anything is stored; up to 0.20.x the table was
+filled first, so a refused load had already replaced a working engine's
+pointers. Both are pinned by `tests/engine_identity.rs`, which serves mock
+engine tables in-process (`AUDIT.md` section 17, F-07); two real DuckDB library
+images in one process have not been tried. The limit itself remains: load a
+quack-rs extension into one DuckDB library per process.
 
 ### A quack-rs extension cannot be linked statically into a DuckDB 2.0 host
 
@@ -643,7 +660,7 @@ is gated with it so that one feature covers both values. Keeping them out of
 
 ```toml
 [dependencies]
-quack-rs = { version = "0.20", features = ["duckdb-1-5-3"] }
+quack-rs = { version = "0.21", features = ["duckdb-1-5-3"] }
 ```
 
 Neither type yet has dedicated `VectorReader`/`VectorWriter` helpers; access

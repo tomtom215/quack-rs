@@ -114,10 +114,13 @@ use crate::vector::complex::ListVector;
 /// `secret_string` is `DuckDB`'s own rendering, with the fields the secret
 /// type declares sensitive replaced by `redacted` — which can still leave
 /// credentials in it (see [`list_duckdb_secrets`]). `Debug` therefore prints
-/// its length, not its text.
+/// its length, not its text, [`Drop`] zeroizes `secret_string` before
+/// deallocation, and `PartialEq` / `Eq` are intentionally not implemented to
+/// prevent accidental non-constant-time comparisons of potentially sensitive
+/// material.
 ///
 /// Returned by [`list_duckdb_secrets`].
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone)]
 #[non_exhaustive]
 pub struct DuckDbSecretInfo {
     /// The secret's name, as given to `CREATE SECRET`.
@@ -135,8 +138,15 @@ pub struct DuckDbSecretInfo {
     /// `DuckDB`'s own rendering of the secret, with the fields its type
     /// declares sensitive redacted. **It can still contain credentials** (an
     /// `http` secret's `extra_http_headers` up to `DuckDB` 1.5.x, for one), so
-    /// do not log it.
+    /// do not log it. Zeroized on [`Drop`].
     pub secret_string: String,
+}
+
+impl Drop for DuckDbSecretInfo {
+    #[cfg_attr(test, mutants::skip)]
+    fn drop(&mut self) {
+        zeroize_string(&mut self.secret_string);
+    }
 }
 
 impl fmt::Debug for DuckDbSecretInfo {
@@ -263,6 +273,102 @@ pub unsafe fn list_duckdb_secrets(
     Ok(secrets)
 }
 
+/// Redacted metadata describing a [`SecretEntry`] without exposing credential
+/// values, provider strings, or scope URIs.
+///
+/// Safe to log and inspect in diagnostics without cloning sensitive buffers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SecretMetadata {
+    /// The secret's name.
+    pub name: String,
+    /// The secret type (e.g., `"bearer"`, `"s3"`).
+    pub secret_type: String,
+    /// Sorted list of field key names (values are omitted).
+    pub field_keys: Vec<String>,
+    /// Number of scopes attached to this secret (scope strings are omitted).
+    pub scope_count: usize,
+}
+
+/// Checks whether `target` matches a single `scope` prefix using `DuckDB` 2.0.1
+/// strict host and path-boundary matching.
+///
+/// Unlike naive `target.starts_with(scope)`:
+/// - An empty `scope` matches any `target` (global scope).
+/// - For URI scopes (`scheme://...`), the scheme and authority/host match ASCII
+///   case-insensitively on a full authority boundary — `"https://api.example.com"`
+///   matches `"https://api.example.com/v1"` and `"https://api.example.com?q=1"`,
+///   but **refuses** `"https://api.example.com.evil.org/"` and
+///   `"https://api.example.com:8443/"`.
+/// - For URI paths and filesystem paths, matching enforces a segment boundary —
+///   `"s3://bucket/prod"` and `"/data/prod"` refuse `"s3://bucket/prod_evil"`
+///   and `"/data/prod_evil"`.
+/// - Targets containing path-traversal segments (`..`) after a non-empty scope
+///   are rejected so a scoped credential cannot escape its prefix.
+#[must_use]
+pub fn scope_matches(scope: &str, target: &str) -> bool {
+    if scope.is_empty() {
+        return true;
+    }
+    if let Some((s_scheme, s_rest)) = scope.split_once("://") {
+        let Some((t_scheme, t_rest)) = target.split_once("://") else {
+            return false;
+        };
+        if !s_scheme.eq_ignore_ascii_case(t_scheme) {
+            return false;
+        }
+        // Scheme-wide scope such as `"s3://"`.
+        if s_rest.is_empty() {
+            return !has_dot_dot_segment(t_rest);
+        }
+        let (s_host, s_path) = split_authority(s_rest);
+        let (t_host, t_path) = split_authority(t_rest);
+        if !s_host.eq_ignore_ascii_case(t_host) {
+            return false;
+        }
+        if has_dot_dot_segment(t_path) {
+            return false;
+        }
+        if s_path.is_empty() {
+            return true;
+        }
+        let Some(rem) = t_path.strip_prefix(s_path) else {
+            return false;
+        };
+        return s_path.ends_with('/')
+            || rem.is_empty()
+            || rem.starts_with('/')
+            || rem.starts_with('?')
+            || rem.starts_with('#');
+    }
+
+    // Non-URI (local filesystem path) scope.
+    if target.contains("://") || has_dot_dot_segment(target) {
+        return false;
+    }
+    let Some(rem) = target.strip_prefix(scope) else {
+        return false;
+    };
+    scope.ends_with('/')
+        || scope.ends_with('\\')
+        || rem.is_empty()
+        || rem.starts_with('/')
+        || rem.starts_with('\\')
+}
+
+/// Splits `<authority><path-or-query-or-frag>` at the first `/`, `?`, or `#`.
+fn split_authority(rest: &str) -> (&str, &str) {
+    rest.find(['/', '?', '#'])
+        .map_or((rest, ""), |idx| rest.split_at(idx))
+}
+
+/// Returns `true` if a path (before any `?` or `#`) contains a `..` segment.
+fn has_dot_dot_segment(path_and_more: &str) -> bool {
+    let path = path_and_more
+        .find(['?', '#'])
+        .map_or(path_and_more, |idx| &path_and_more[..idx]);
+    path.split(['/', '\\']).any(|seg| seg == "..")
+}
+
 /// A single secret entry retrieved from the secrets manager.
 ///
 /// Contains the secret's metadata and key-value pairs. The `fields` map holds
@@ -271,12 +377,12 @@ pub unsafe fn list_duckdb_secrets(
 ///
 /// # Security
 ///
-/// - [`Debug`] output redacts every field value and the scope; it shows the
-///   name, type, provider and field keys.
-/// - [`Drop`] zeroizes every field value and key, the provider and the scope
+/// - [`Debug`] and [`Display`][fmt::Display] redact every field value, the
+///   provider, and all scopes; `Debug` shows the name, type, and field keys.
+/// - [`Drop`] zeroizes every field value and key, the provider, and every scope
 ///   before deallocation, and [`with_field`][Self::with_field],
-///   [`with_provider`][Self::with_provider] and
-///   [`with_scope`][Self::with_scope] zeroize whatever they replace.
+///   [`with_provider`][Self::with_provider], [`with_scope`][Self::with_scope],
+///   and [`with_scopes`][Self::with_scopes] zeroize whatever they replace.
 /// - [`Clone`] is supported but creates a second copy of sensitive data in
 ///   memory — use sparingly and drop clones promptly.
 /// - `PartialEq` / `Eq` are intentionally **not** implemented to prevent
@@ -285,7 +391,7 @@ pub struct SecretEntry {
     name: String,
     secret_type: String,
     provider: String,
-    scope: String,
+    scopes: Vec<String>,
     fields: HashMap<String, String>,
 }
 
@@ -309,7 +415,7 @@ impl SecretEntry {
             name: name.into(),
             secret_type: secret_type.into(),
             provider: String::new(),
-            scope: String::new(),
+            scopes: Vec::new(),
             fields: HashMap::new(),
         }
     }
@@ -335,11 +441,44 @@ impl SecretEntry {
         &self.provider
     }
 
-    /// Returns the scope this secret applies to.
+    /// Returns the primary (first) scope this secret applies to, or `""` if no
+    /// scope is set.
+    ///
+    /// Use [`scopes`][Self::scopes] to inspect all attached scopes.
     #[must_use]
     #[inline]
     pub fn scope(&self) -> &str {
-        &self.scope
+        self.scopes.first().map_or("", String::as_str)
+    }
+
+    /// Returns all URI/path scopes this secret applies to.
+    #[must_use]
+    #[inline]
+    pub fn scopes(&self) -> &[String] {
+        &self.scopes
+    }
+
+    /// Returns `true` if this secret applies to `target` using `DuckDB` 2.0.1
+    /// strict host and path-boundary matching ([`scope_matches`]).
+    ///
+    /// An entry with no scopes attached applies globally and returns `true`.
+    #[must_use]
+    pub fn matches_scope(&self, target: &str) -> bool {
+        self.scopes.is_empty() || self.scopes.iter().any(|s| scope_matches(s, target))
+    }
+
+    /// Returns redacted [`SecretMetadata`] for logging or diagnostics without
+    /// cloning credential values, provider strings, or scope URIs.
+    #[must_use]
+    pub fn metadata(&self) -> SecretMetadata {
+        let mut field_keys: Vec<String> = self.fields.keys().cloned().collect();
+        field_keys.sort();
+        SecretMetadata {
+            name: self.name.clone(),
+            secret_type: self.secret_type.clone(),
+            field_keys,
+            scope_count: self.scopes.len(),
+        }
     }
 
     /// Returns the field key names without exposing values.
@@ -359,12 +498,49 @@ impl SecretEntry {
         self
     }
 
-    /// Sets the scope for this secret entry. A scope set earlier is zeroized
-    /// before its buffer is freed.
+    /// Sets a single scope for this secret entry, replacing and zeroizing any
+    /// previously attached scopes.
     #[must_use]
     pub fn with_scope(mut self, scope: impl Into<String>) -> Self {
-        zeroize_string(&mut self.scope);
-        self.scope = scope.into();
+        for s in &mut self.scopes {
+            zeroize_string(s);
+        }
+        self.scopes.clear();
+        let scope = scope.into();
+        if !scope.is_empty() {
+            self.scopes.push(scope);
+        }
+        self
+    }
+
+    /// Sets multiple scopes for this secret entry, replacing and zeroizing any
+    /// previously attached scopes.
+    #[must_use]
+    pub fn with_scopes<I, S>(mut self, scopes: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        for s in &mut self.scopes {
+            zeroize_string(s);
+        }
+        self.scopes.clear();
+        for scope in scopes {
+            let scope = scope.into();
+            if !scope.is_empty() {
+                self.scopes.push(scope);
+            }
+        }
+        self
+    }
+
+    /// Appends an additional scope prefix to this secret entry.
+    #[must_use]
+    pub fn add_scope(mut self, scope: impl Into<String>) -> Self {
+        let scope = scope.into();
+        if !scope.is_empty() {
+            self.scopes.push(scope);
+        }
         self
     }
 
@@ -433,6 +609,7 @@ fn zeroize_string(s: &mut String) {
             std::ptr::write_volatile(base.add(i), 0);
         }
     }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
     s.clear();
 }
 
@@ -456,7 +633,10 @@ impl SecretEntry {
 
         // Zeroize metadata fields that may contain sensitive context.
         zeroize_string(&mut self.provider);
-        zeroize_string(&mut self.scope);
+        for scope in &mut self.scopes {
+            zeroize_string(scope);
+        }
+        self.scopes.clear();
     }
 }
 
@@ -480,19 +660,19 @@ impl Clone for SecretEntry {
             name: self.name.clone(),
             secret_type: self.secret_type.clone(),
             provider: self.provider.clone(),
-            scope: self.scope.clone(),
+            scopes: self.scopes.clone(),
             fields: self.fields.clone(),
         }
     }
 }
 
 impl fmt::Debug for SecretEntry {
-    /// Formats the secret entry with field values and the scope redacted.
+    /// Formats the secret entry with field values, provider, and scopes redacted.
     ///
-    /// Field keys are shown; every value, and the scope (a bucket or URL
-    /// prefix is itself sensitive context, which is why `Drop` zeroizes it),
-    /// is replaced with `"[REDACTED]"`. Use
-    /// [`get_field`][SecretEntry::get_field] and [`scope`][SecretEntry::scope]
+    /// Field keys are shown; every value, the provider, and every scope (each
+    /// treated as sensitive context and zeroized on [`Drop`]) are replaced with
+    /// `"[REDACTED]"`. Use [`get_field`][SecretEntry::get_field],
+    /// [`provider`][SecretEntry::provider], and [`scopes`][SecretEntry::scopes]
     /// to read them in code.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let redacted_fields: HashMap<&str, &str> = self
@@ -504,29 +684,44 @@ impl fmt::Debug for SecretEntry {
         f.debug_struct("SecretEntry")
             .field("name", &self.name)
             .field("secret_type", &self.secret_type)
-            .field("provider", &self.provider)
             .field(
-                "scope",
-                &if self.scope.is_empty() {
+                "provider",
+                &if self.provider.is_empty() {
                     ""
                 } else {
                     "[REDACTED]"
                 },
             )
+            .field(
+                "scope",
+                &if self.scopes.is_empty() {
+                    ""
+                } else {
+                    "[REDACTED]"
+                },
+            )
+            .field("scope_count", &self.scopes.len())
             .field("fields", &redacted_fields)
             .finish()
     }
 }
 
 impl fmt::Display for SecretEntry {
-    /// Formats a human-readable summary without exposing any secret values.
+    /// Formats a human-readable summary without exposing secret values,
+    /// provider strings, or scope URIs.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let provider_display = if self.provider.is_empty() {
+            ""
+        } else {
+            "[REDACTED]"
+        };
         write!(
             f,
-            "Secret(name={:?}, type={:?}, provider={:?}, fields={})",
+            "Secret(name={:?}, type={:?}, provider={:?}, scopes={}, fields={})",
             self.name,
             self.secret_type,
-            self.provider,
+            provider_display,
+            self.scopes.len(),
             self.fields.len()
         )
     }
@@ -568,6 +763,20 @@ pub trait SecretsManager: Send + Sync {
     /// storing or logging the result. For diagnostics, iterate and use
     /// [`SecretEntry::field_keys`] instead of [`SecretEntry::get_field`].
     fn list_secrets(&self, secret_type: Option<&str>) -> Vec<SecretEntry>;
+
+    /// Lists redacted metadata for all secrets (optionally filtered by type)
+    /// without returning credential values, providers, or scope URIs (`SEC-04`).
+    ///
+    /// Implementors holding secrets in memory should override this method to
+    /// build [`SecretMetadata`] directly without cloning secret values. The
+    /// default implementation delegates to [`list_secrets`][Self::list_secrets]
+    /// and immediately drops (zeroizing) the cloned entries.
+    fn list_secret_metadata(&self, secret_type: Option<&str>) -> Vec<SecretMetadata> {
+        self.list_secrets(secret_type)
+            .into_iter()
+            .map(|entry| entry.metadata())
+            .collect()
+    }
 
     /// Removes a secret by name and type.
     ///
@@ -627,7 +836,10 @@ mod tests {
     }
 
     #[test]
-    #[allow(clippy::redundant_clone)]
+    #[allow(
+        clippy::redundant_clone,
+        reason = "test explicitly exercises SecretEntry::clone"
+    )]
     fn secret_entry_clone() {
         let e1 = SecretEntry::new("a", "b").with_field("k", "v");
         let e2 = e1.clone();
@@ -660,17 +872,22 @@ mod tests {
     }
 
     #[test]
-    fn debug_redacts_the_scope_that_drop_treats_as_sensitive() {
+    fn debug_redacts_the_scope_and_provider_that_drop_treats_as_sensitive() {
         let entry = SecretEntry::new("n", "s3")
-            .with_provider("config")
+            .with_provider("secret-provider")
             .with_scope("s3://private-bucket/");
         let debug = format!("{entry:?}");
         assert!(!debug.contains("private-bucket"), "{debug}");
+        assert!(!debug.contains("secret-provider"), "{debug}");
         assert!(debug.contains("scope: \"[REDACTED]\""), "{debug}");
-        assert!(debug.contains("config"), "the provider is shown: {debug}");
-        // An unset scope is not dressed up as a redacted one.
+        assert!(debug.contains("provider: \"[REDACTED]\""), "{debug}");
+        let display = format!("{entry}");
+        assert!(!display.contains("secret-provider"), "{display}");
+        assert!(display.contains("[REDACTED]"), "{display}");
+        // An unset scope/provider is not dressed up as a redacted one.
         let bare = format!("{:?}", SecretEntry::new("n", "s3"));
         assert!(bare.contains("scope: \"\""), "{bare}");
+        assert!(bare.contains("provider: \"\""), "{bare}");
     }
 
     #[test]
@@ -896,16 +1113,116 @@ mod tests {
 
     #[test]
     fn drop_zeroizes_metadata_fields() {
-        // Verify that provider and scope are zeroized on drop
+        // Verify that provider and scopes are zeroized on drop
         let mut entry = SecretEntry::new("name", "type")
             .with_provider("my-provider")
-            .with_scope("https://example.com");
+            .with_scopes(["https://example.com", "s3://my-bucket/"]);
 
-        // Zeroize directly to test
-        zeroize_string(&mut entry.provider);
-        assert_eq!(entry.provider, "");
-        zeroize_string(&mut entry.scope);
-        assert_eq!(entry.scope, "");
+        entry.zeroize_in_place();
+        assert_eq!(entry.provider(), "");
+        assert_eq!(entry.scope(), "");
+        assert_eq!(entry.scopes(), &[] as &[String]);
+    }
+
+    #[test]
+    fn strict_scope_matching_blocks_host_port_path_and_traversal_spoofing() {
+        // URI host boundary
+        assert!(scope_matches(
+            "https://api.example.com",
+            "https://api.example.com"
+        ));
+        assert!(scope_matches(
+            "https://api.example.com",
+            "HTTPS://API.EXAMPLE.COM/v1/items"
+        ));
+        assert!(scope_matches(
+            "https://api.example.com",
+            "https://api.example.com?token=1"
+        ));
+        assert!(!scope_matches(
+            "https://api.example.com",
+            "https://api.example.com.evil.org/v1"
+        ));
+        assert!(!scope_matches(
+            "https://api.example.com",
+            "https://api.example.com:8443/v1"
+        ));
+
+        // Scheme-wide scope
+        assert!(scope_matches("s3://", "s3://any-bucket/file.parquet"));
+        assert!(!scope_matches("s3://", "https://any-bucket/file.parquet"));
+
+        // URI path segment boundary
+        assert!(scope_matches("s3://bucket/prod", "s3://bucket/prod"));
+        assert!(scope_matches(
+            "s3://bucket/prod",
+            "s3://bucket/prod/file.parquet"
+        ));
+        assert!(!scope_matches(
+            "s3://bucket/prod",
+            "s3://bucket/prod_evil/file.parquet"
+        ));
+        assert!(!scope_matches(
+            "s3://bucket/prod",
+            "s3://bucket/prod/../private/file.parquet"
+        ));
+
+        // URI query & fragment boundaries
+        assert!(scope_matches(
+            "https://api.example.com/v1",
+            "https://api.example.com/v1?key=val"
+        ));
+        assert!(scope_matches(
+            "https://api.example.com/v1",
+            "https://api.example.com/v1#section"
+        ));
+        assert!(!scope_matches(
+            "https://api.example.com/v1",
+            "https://api.example.com/v1x"
+        ));
+
+        // Local filesystem path boundary
+        assert!(scope_matches("/data/prod", "/data/prod"));
+        assert!(scope_matches("/data/prod", "/data/prod/a.parquet"));
+        assert!(scope_matches("/data/prod/", "/data/prod/a.parquet"));
+        assert!(scope_matches(r"C:\data\", r"C:\data\a.parquet"));
+        assert!(!scope_matches("/data/prod", "/data/prod2/a.parquet"));
+        assert!(!scope_matches("/data/prod", "/data/prod/../secret"));
+        assert!(!scope_matches("/data/prod", "s3://data/prod"));
+
+        // Multi-scope SecretEntry & empty-scope filtering
+        let entry =
+            SecretEntry::new("multi", "s3").with_scopes(["s3://bucket-a/team", "s3://bucket-b/"]);
+        assert_eq!(entry.scopes().len(), 2);
+        assert!(entry.matches_scope("s3://bucket-a/team/data.parquet"));
+        assert!(entry.matches_scope("s3://bucket-b/any/path"));
+        assert!(!entry.matches_scope("s3://bucket-a/team2/data.parquet"));
+        assert!(!entry.matches_scope("s3://bucket-c/data.parquet"));
+
+        let added = SecretEntry::new("added", "s3")
+            .add_scope("")
+            .add_scope("s3://bucket-z/");
+        assert_eq!(added.scopes(), &["s3://bucket-z/"]);
+    }
+
+    #[test]
+    fn redacted_metadata_omits_values_provider_and_scopes() {
+        let mgr = InMemorySecrets {
+            entries: vec![SecretEntry::new("api_key", "bearer")
+                .with_provider("vault-secret")
+                .with_scopes(["https://private.internal"])
+                .with_field("token", "top-secret-token")],
+        };
+        let meta = mgr.list_secret_metadata(None);
+        assert_eq!(meta.len(), 1);
+        assert_eq!(meta[0].name, "api_key");
+        assert_eq!(meta[0].secret_type, "bearer");
+        assert_eq!(meta[0].field_keys, vec!["token".to_string()]);
+        assert_eq!(meta[0].scope_count, 1);
+        let dbg = format!("{:?}", meta[0]);
+        assert!(!dbg.contains("top-secret-token"), "{dbg}");
+        assert!(!dbg.contains("vault-secret"), "{dbg}");
+        assert!(!dbg.contains("private.internal"), "{dbg}");
     }
 
     #[test]

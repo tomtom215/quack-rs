@@ -32,11 +32,12 @@ pub mod reader;
 pub mod string;
 pub mod struct_reader;
 pub mod struct_writer;
+pub mod traits;
 pub mod uuid;
 pub mod validity;
 pub mod writer;
 
-pub use decimal::DecimalWriter;
+pub use decimal::{DecimalReader, DecimalWriter};
 pub use list_builder::{max_child_capacity, ListBuilder, MAX_LIST_CHILD_CAPACITY};
 #[cfg(feature = "duckdb-1-5")]
 pub use ops::OwnedVector;
@@ -44,6 +45,7 @@ pub use reader::VectorReader;
 pub use string::{read_duck_blob, read_duck_string, DuckStringView};
 pub use struct_reader::StructReader;
 pub use struct_writer::StructWriter;
+pub use traits::{VectorRead, VectorWrite};
 pub use uuid::{uuid_from_storage, uuid_to_storage};
 pub use validity::ValidityBitmap;
 pub use writer::VectorWriter;

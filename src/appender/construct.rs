@@ -56,8 +56,12 @@ impl Appender {
         // either way — and it must be dropped on the error path, which is what
         // returning it inside `Err` via `last_error` arranges.
         let appender = Self::wrap(raw);
-        if state == DuckDBSuccess {
+        if state == DuckDBSuccess && !appender.handle.is_null() {
             Ok(appender)
+        } else if appender.handle.is_null() {
+            Err(super::append_error(
+                "duckdb_appender_create failed and returned a null handle",
+            ))
         } else {
             Err(appender.last_error())
         }
@@ -97,8 +101,12 @@ impl Appender {
             )
         };
         let appender = Self::wrap(raw);
-        if state == DuckDBSuccess {
+        if state == DuckDBSuccess && !appender.handle.is_null() {
             Ok(appender)
+        } else if appender.handle.is_null() {
+            Err(super::append_error(
+                "duckdb_appender_create_ext failed and returned a null handle",
+            ))
         } else {
             Err(appender.last_error())
         }
@@ -251,9 +259,8 @@ impl Appender {
     /// poisoning checks described in the [module docs][crate::appender]
     /// start counting from here. See [`new`][Self::new] for how long its
     /// connection must stay open.
-    #[must_use]
     pub const unsafe fn from_raw(handle: duckdb_appender) -> Self {
-        Self::wrap(handle)
+        Self::wrap_raw(handle)
     }
 
     /// Gives up ownership and returns the raw appender without flushing or
@@ -298,14 +305,25 @@ impl Appender {
     /// Restricts appends to a named subset of the table's columns.
     ///
     /// Columns left out are filled with their `DEFAULT` (or NULL). Calling this
-    /// **flushes everything appended so far**.
+    /// **flushes everything appended so far** before updating the active column
+    /// list, so `buffered` accounting stays accurate even if the column lookup
+    /// fails (`ACID-A4`).
     ///
     /// # Errors
     ///
-    /// Returns an [`AppendError`] if the column does not exist, or if the
-    /// implicit flush fails.
+    /// Returns an [`AppendError`] if a row is currently in progress, if the
+    /// implicit flush fails, or if the column does not exist.
     pub fn add_column(&self, name: &CStr) -> Result<(), AppendError> {
         self.usable()?;
+        if self.column.get() != 0 {
+            return Err(super::append_error(&format!(
+                "add_column: a row is in progress ({} value(s) without end_row); finish it first",
+                self.column.get()
+            )));
+        }
+        if self.buffered.get() > 0 {
+            self.flush()?;
+        }
         // SAFETY: self.handle is valid and `name` is a NUL-terminated string
         // that outlives the call.
         let state = unsafe { duckdb_appender_add_column(self.handle, name.as_ptr()) };
@@ -314,13 +332,24 @@ impl Appender {
 
     /// Resets the active column list so every table column is expected again.
     ///
-    /// Also flushes everything appended so far.
+    /// Flushes everything appended so far before resetting the active column
+    /// list (`ACID-A4`).
     ///
     /// # Errors
     ///
-    /// Returns an [`AppendError`] if the implicit flush fails.
+    /// Returns an [`AppendError`] if a row is currently in progress or if the
+    /// implicit flush fails.
     pub fn clear_columns(&self) -> Result<(), AppendError> {
         self.usable()?;
+        if self.column.get() != 0 {
+            return Err(super::append_error(&format!(
+                "clear_columns: a row is in progress ({} value(s) without end_row); finish it first",
+                self.column.get()
+            )));
+        }
+        if self.buffered.get() > 0 {
+            self.flush()?;
+        }
         // SAFETY: self.handle is valid.
         let state = unsafe { duckdb_appender_clear_columns(self.handle) };
         self.flushed(state)

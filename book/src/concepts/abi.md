@@ -72,7 +72,7 @@ DuckDB validates the ABI metadata in your extension's footer:
 | ABI type | Version field (`-dv`) means | Accepted by |
 |----------|-------------|-------------|
 | `C_STRUCT` | the **C API** version (`v1.2.0` or `v1.5.6`) | any DuckDB whose C API version is at least that — then handed the *whole* struct, unstable region included. v1.2.0 – v1.5.5 declare C API `v1.2.0`; v1.5.6 and v2.0.0 declare `v1.5.6` |
-| `C_STRUCT_UNSTABLE` | an exact **DuckDB release** (`v1.5.5`) | that 1.x release only; DuckDB 2.0 sends every such binary to the C API v2 entry point `<name>_init_c_api_v2`, which quack-rs does not generate, so it does not load there |
+| `C_STRUCT_UNSTABLE` | an exact **DuckDB release** (`v1.5.5`, or `v2.0.1` for C API v2) | that exact release only; DuckDB 2.0 sends every such binary to the C API v2 entry point `<name>_init_c_api_v2`, which V1 entry points do not export (exported only via `v2_entry_point!` under the opt-in `capi-v2-unstable` feature) |
 
 So a `C_STRUCT` `v1.2.0` binary that touches the unstable region loads happily
 into the wrong DuckDB and then mis-dispatches. DuckDB's own `extension-template-c` says:
@@ -111,7 +111,7 @@ TARGET_DUCKDB_VERSION=v1.5.6
 `use_unstable_c_api`:
 
 ```rust
-use quack_rs::scaffold::ScaffoldConfig;
+use quack_rs_tools::scaffold::ScaffoldConfig;
 
 let config = ScaffoldConfig {
     name: "my_ext".to_string(),
@@ -121,10 +121,13 @@ let config = ScaffoldConfig {
 ```
 
 Stamping `C_STRUCT_UNSTABLE` with the exact DuckDB release
-(`USE_UNSTABLE_C_API=1`, `use_unstable_c_api: true`) still pins a binary to one
-1.x release, but DuckDB 2.0 cannot load such a binary, and `extension-ci-tools`
-`v2.0-cyanoptera` still stamps `C_STRUCT_UNSTABLE` when `USE_UNSTABLE_C_API=1`.
-`append_metadata` and the scaffold refuse `C_STRUCT_UNSTABLE` with a 2.x release.
+(`USE_UNSTABLE_C_API=1`, `use_unstable_c_api: true`) still pins a V1 binary to one
+1.x release, whereas DuckDB 2.0 routes every `C_STRUCT_UNSTABLE` binary to the C API v2
+entry point (`<name>_init_c_api_v2`, available behind `capi-v2-unstable` via
+`v2_entry_point!`), and `extension-ci-tools` `v2.0-cyanoptera` still stamps
+`C_STRUCT_UNSTABLE` when `USE_UNSTABLE_C_API=1`. The V1 scaffold refuses
+`C_STRUCT_UNSTABLE` with a 2.x release; `append_metadata` accepts it with a reminder
+about `capi-v2-unstable` and checks for `<name>_init_c_api_v2`.
 
 **Runtime guard.** When a `duckdb-1-5*` feature is enabled, [`abi::check`] compares
 the compiled-in slot count against the layout the running engine uses, resolved from
@@ -168,17 +171,20 @@ DuckDB C extension API layout mismatch: this extension was built against a
 duckdb_ext_api_v1 with 545 slots, but DuckDB v1.5.5 provides 546. The extension
 uses the unstable region of the C API (quack-rs feature `duckdb-1-5`), whose slot
 indices differ between these releases, so loading it would dispatch to the wrong
-functions. Rebuild the extension against DuckDB v1.5.5. Stamp a build that uses
+functions. Rebuild the extension against DuckDB v1.5.5. Stamp a V1 build that uses
 the unstable region with `--abi-type C_STRUCT --duckdb-version v1.5.6` (with
 extension-ci-tools: `TARGET_DUCKDB_VERSION=v1.5.6` and no `USE_UNSTABLE_C_API`)
-so DuckDB itself refuses it before v1.5.6, from which that layout is stable. Not
+so DuckDB itself refuses it before v1.5.6, from which the 546-slot layout is stable. Not
 `C_STRUCT_UNSTABLE`: DuckDB 2.0 loads such a binary only through the C API v2
-entry point, which quack-rs does not generate.
+entry point (`<name>_init_c_api_v2`, exported only via `v2_entry_point!` under the
+opt-in `capi-v2-unstable` feature).
 ```
 
-For an engine older than v1.5.0 the advice changes: such an engine cannot run a
-`duckdb-1-5` build at all, so the message says to build a variant without those
-features or to upgrade DuckDB.
+For a `duckdb-2-0` build (548 slots) loaded into a 546-slot 1.5.x engine, the message
+explains that slots 546–547 were appended in DuckDB v2.0.0 and advises upgrading to
+DuckDB v2.0.0+ or rebuilding without the `duckdb-2-0` feature. For an engine older than
+v1.5.0 the advice changes too: such an engine cannot run a `duckdb-1-5` build at all, so
+the message says to build a variant without those features or to upgrade DuckDB.
 
 ## The bindings read the whole struct, so quack-rs bounds what they can reach
 
@@ -242,8 +248,28 @@ The refusal lists the fixes, best first:
 
 It never suggests `AllowUnknownEngine` or `Trust`, for the reason above.
 
+## Forbidding the permissive policies in a build
+
+`Warn`, `AllowUnknownEngine` and `Trust` exist for builds that know more than
+the layout table does. A deployment that must not ship any of them can say so
+in the build rather than by reading every entry point: build the extension with
+`QUACK_RS_REQUIRE_STRICT_ABI=1` in the environment, and every entry point
+applies `Strict`, whatever policy its source names.
+[`abi::strict_abi_required`] reports whether a build was made that way, and
+[`AbiPolicy::effective`] gives the policy an entry point will apply. A value
+other than `1`, `0` or empty also turns it on, with a build warning, so a
+misspelt request does not produce the permissive build. It is an environment
+variable, not a Cargo feature, so that `--all-features` and feature unification
+cannot turn it on in a test build that exercises the other policies. CI builds
+once with it set and checks that `Warn` and `Trust` are then refused.
+
+It does not make an unlisted engine loadable: that still needs
+`QUACK_RS_TARGET_DUCKDB_VERSION` (above) or a quack-rs release that lists it.
+
 `scripts/check-abi-table.py` re-derives quack-rs's layout table from every
 upstream release header and runs in CI, so the table tracks DuckDB.
 
 [`abi::check`]: https://docs.rs/quack-rs/latest/quack_rs/abi/fn.check.html
 [`AbiPolicy`]: https://docs.rs/quack-rs/latest/quack_rs/abi/enum.AbiPolicy.html
+[`abi::strict_abi_required`]: https://docs.rs/quack-rs/latest/quack_rs/abi/fn.strict_abi_required.html
+[`AbiPolicy::effective`]: https://docs.rs/quack-rs/latest/quack_rs/abi/enum.AbiPolicy.html#method.effective

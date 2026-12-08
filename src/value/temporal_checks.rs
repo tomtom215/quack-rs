@@ -59,7 +59,6 @@ pub(super) enum CastGuard {
     FiniteAndScales(i64),
     /// `v` is finite and its floor-divided day, times `NANOS_PER_DAY`, does not
     /// overflow (`Timestamp::GetTimeNs`).
-    #[cfg(feature = "duckdb-1-5")]
     FiniteAndNanoDayFits,
 }
 
@@ -72,7 +71,6 @@ impl CastGuard {
             Self::Scales(factor) => v.checked_mul(factor).is_some(),
             Self::InfiniteOrScales(factor) => !finite || v.checked_mul(factor).is_some(),
             Self::FiniteAndScales(factor) => finite && v.checked_mul(factor).is_some(),
-            #[cfg(feature = "duckdb-1-5")]
             Self::FiniteAndNanoDayFits => {
                 // `GetTimeNs` (1.5): `(v + (v < 0)) / NANOS_PER_DAY - (v < 0)`.
                 // 1.4 derives the day from `v / 1000` instead, which is never
@@ -85,61 +83,78 @@ impl CastGuard {
     }
 }
 
-/// The guard for the getter cast `source → target`, or `None` when `DuckDB`
-/// binds that pair through an error-reporting `TryCast` loop (or not at all)
-/// and needs no guard.
+/// Returns `true` if the running `DuckDB` engine is version `2.0.0` or newer.
+#[inline]
+pub fn engine_is_2_0_or_later() -> bool {
+    crate::abi::cached_engine_version().is_some_and(|v| v >= (2, 0, 0))
+}
+
+/// Returns `true` if the running `DuckDB` engine is version `2.0.1` or newer.
 ///
-/// This is every `TemplatedCastLoop` entry in `DuckDB` 1.5.5's
-/// `time_casts.cpp` whose target a `Value` getter reads. The entries left out
-/// never throw for any input: `TIME → TIMETZ`, `TIME_NS → TIME`,
-/// `TIMETZ → TIME` (plain bit arithmetic); `TIMESTAMP → DATE` and
-/// `TIMESTAMP_NS → DATE / TIMESTAMP / TIMESTAMPTZ` (`GetDate`, division);
-/// `TIMESTAMP(TZ) → TIMESTAMP_MS / _S` (`GetEpochRounded`, division). 1.4.4
-/// binds a subset (`TIMESTAMPTZ → TIMESTAMP_NS / _MS / _S` are missing and
-/// fail cleanly there).
-pub(super) const fn cast_guard(source: TypeId, target: TypeId) -> Option<CastGuard> {
+/// `DuckDB` 2.0.0 fixed `Timestamp::Convert(timestamp_ns_t)` (and
+/// `TIMESTAMP_MS -> DATE`), whereas `Timestamp::Convert(timestamp_t)` still
+/// overflowed `out_date.days * MICROS_PER_DAY` until `DuckDB` 2.0.1.
+#[inline]
+pub(super) fn engine_is_2_0_1_or_later() -> bool {
+    crate::abi::cached_engine_version().is_some_and(|v| v >= (2, 0, 1))
+}
+
+/// Pure version-parameterized form of [`cast_guard`].
+///
+/// On `DuckDB` 2.0+, `TIMESTAMP_MS -> DATE` passes `±infinity` through as
+/// `±infinity` (`CastGuard::InfiniteOrScales(1_000)`), whereas 1.4/1.5 ran
+/// `FromEpochMs` without special-casing infinity (`CastGuard::Scales(1_000)`).
+pub(super) const fn cast_guard_for_version(
+    source: TypeId,
+    target: TypeId,
+    engine_2_0: bool,
+) -> Option<CastGuard> {
     const US_PER_MS: i64 = 1_000;
     const US_PER_S: i64 = 1_000_000;
     const NS_PER_S: i64 = 1_000_000_000;
     match (source, target) {
+        // `TIMESTAMPTZ_NS` (`DuckDB` 2.0.0): `DefaultCasts::TimestampTzNsCastSwitch`
+        // (`time_casts.cpp`) binds `TryCastErrorLoop` only for `TIMETZ`, and
+        // `TryCast::Operation(timestamp_tz_ns_t, dtime_tz_t)` refuses a non-finite
+        // input, so it shares the `TIMESTAMP_NS -> TIME` guard.
         (TypeId::Timestamp, TypeId::Time | TypeId::TimeTz)
-        | (TypeId::TimestampTz, TypeId::TimeTz)
+        | (TypeId::TimestampTz | TypeId::TimestampTzNs, TypeId::TimeTz)
         | (TypeId::TimestampNs, TypeId::Time) => Some(CastGuard::Finite),
-        (TypeId::Timestamp | TypeId::TimestampTz, TypeId::TimestampNs) => {
+        // `TimestampCastSwitch`, `TimestampTzCastSwitch`, `TimestampMsCastSwitch`
+        // and `TimestampSecCastSwitch` list `TIMESTAMP_NS` and `TIMESTAMPTZ_NS`
+        // under one `case` pair with the same operator.
+        (TypeId::Timestamp | TypeId::TimestampTz, TypeId::TimestampNs | TypeId::TimestampTzNs)
+        | (TypeId::TimestampMs, TypeId::Timestamp | TypeId::TimestampTz) => {
             Some(CastGuard::InfiniteOrScales(US_PER_MS))
         }
-        (TypeId::TimestampMs, TypeId::Date | TypeId::Time) => Some(CastGuard::Scales(US_PER_MS)),
-        (TypeId::TimestampMs, TypeId::Timestamp | TypeId::TimestampTz) => {
-            Some(CastGuard::InfiniteOrScales(US_PER_MS))
-        }
-        (TypeId::TimestampMs, TypeId::TimestampNs) => Some(CastGuard::InfiniteOrScales(US_PER_S)),
-        (TypeId::TimestampS, TypeId::Time) => Some(CastGuard::FiniteAndScales(US_PER_S)),
-        (
+        (TypeId::TimestampMs, TypeId::Date) => Some(if engine_2_0 {
+            CastGuard::InfiniteOrScales(US_PER_MS)
+        } else {
+            CastGuard::Scales(US_PER_MS)
+        }),
+        (TypeId::TimestampMs, TypeId::Time) => Some(CastGuard::Scales(US_PER_MS)),
+        (TypeId::TimestampMs, TypeId::TimestampNs | TypeId::TimestampTzNs)
+        | (
             TypeId::TimestampS,
             TypeId::Date | TypeId::Timestamp | TypeId::TimestampTz | TypeId::TimestampMs,
         ) => Some(CastGuard::InfiniteOrScales(US_PER_S)),
-        (TypeId::TimestampS, TypeId::TimestampNs) => Some(CastGuard::InfiniteOrScales(NS_PER_S)),
-        #[cfg(feature = "duckdb-1-5")]
-        (TypeId::TimestampNs, TypeId::TimeNs) => Some(CastGuard::FiniteAndNanoDayFits),
-        // `TIMESTAMPTZ_NS` (DuckDB 2.0.0). `DefaultCasts::TimestampTzNsCastSwitch`
-        // (`time_casts.cpp`) binds `TryCastErrorLoop` only for `TIMETZ`, and
-        // `TryCast::Operation(timestamp_tz_ns_t, dtime_tz_t)` refuses a
-        // non-finite input, so the guard is the `TIMESTAMP_NS -> TIME` one. Its
-        // other targets (`VARCHAR`, `TIMESTAMP_NS`, `TIMESTAMPTZ`, `_MS`, `_S`)
-        // are a reinterpretation or `TryCastTimestampBase`, a division or a
-        // `TryMultiplyOperator`, and cannot throw. Every other target is
-        // `TryVectorNullCast`.
-        (TypeId::TimestampTzNs, TypeId::TimeTz) => Some(CastGuard::Finite),
-        // The same conversions into `TIMESTAMPTZ_NS` as into `TIMESTAMP_NS`:
-        // `TimestampCastSwitch`, `TimestampTzCastSwitch`, `TimestampMsCastSwitch`
-        // and `TimestampSecCastSwitch` list the two targets under one `case`
-        // pair, with the same operator.
-        (TypeId::Timestamp | TypeId::TimestampTz, TypeId::TimestampTzNs) => {
-            Some(CastGuard::InfiniteOrScales(US_PER_MS))
+        (TypeId::TimestampS, TypeId::Time) => Some(CastGuard::FiniteAndScales(US_PER_S)),
+        (TypeId::TimestampS, TypeId::TimestampNs | TypeId::TimestampTzNs) => {
+            Some(CastGuard::InfiniteOrScales(NS_PER_S))
         }
-        (TypeId::TimestampMs, TypeId::TimestampTzNs) => Some(CastGuard::InfiniteOrScales(US_PER_S)),
-        (TypeId::TimestampS, TypeId::TimestampTzNs) => Some(CastGuard::InfiniteOrScales(NS_PER_S)),
+        (TypeId::TimestampNs, TypeId::TimeNs) => Some(CastGuard::FiniteAndNanoDayFits),
         _ => None,
+    }
+}
+
+/// The guard for the getter cast `source → target`, or `None` when `DuckDB`
+/// binds that pair through an error-reporting `TryCast` loop (or not at all)
+/// and needs no guard.
+pub(super) fn cast_guard(source: TypeId, target: TypeId) -> Option<CastGuard> {
+    if matches!((source, target), (TypeId::TimestampMs, TypeId::Date)) {
+        cast_guard_for_version(source, target, engine_is_2_0_or_later())
+    } else {
+        cast_guard_for_version(source, target, false)
     }
 }
 
@@ -158,47 +173,79 @@ pub(super) const TIMESTAMP_NS_MIN_NANOS: i64 = -106_751 * NANOS_PER_DAY;
 /// `dtime_tz_t::MAX_OFFSET`: `+15:59:59`, in seconds.
 const TIME_TZ_MAX_OFFSET: u64 = 16 * 60 * 60 - 1;
 
-/// Whether `v` is a value of the 64-bit temporal type `type_id` that `DuckDB`
-/// can render and convert: the range its own SQL produces.
+/// Pure version-parameterized form of [`temporal_in_range`].
 ///
-/// `DuckDB`'s C constructors (`duckdb_create_time`, `_timestamp_s`, …) accept
-/// any `int64` and check nothing, but later operations on an out-of-range
-/// value throw (an abort from Rust), read out of bounds or print garbage:
-///
-/// - `TIME`: `00:00:00`–`24:00:00`, i.e. `0..=MICROS_PER_DAY` microseconds.
-///   `Value::time(-1)` rendered as `00:00:00.00000/` and `i64::MAX` threw.
-/// - `TIME_NS`: `0..=NANOS_PER_DAY` nanoseconds. `i64::MAX` crashed
-///   `StringAsTime` with `SIGSEGV`.
-/// - `TIMESTAMP`, `TIMESTAMPTZ`: `±infinity` or at least
-///   [`TIMESTAMP_MIN_MICROS`]; everything up to `i64::MAX - 1` is valid.
-/// - `TIMESTAMP_S` / `_MS`: `±infinity`, or a value whose conversion to
-///   microseconds (`FromEpochSeconds` / `FromEpochMs`, which throw on
-///   overflow) is a valid `TIMESTAMP`.
-/// - `TIMESTAMP_NS`, `TIMESTAMPTZ_NS`: `±infinity` or at least
-///   [`TIMESTAMP_NS_MIN_NANOS`].
-///
-/// Any other type returns `false`.
-pub const fn temporal_in_range(type_id: TypeId, v: i64) -> bool {
+/// - On `DuckDB` `>= 2.0.0` (`engine_2_0 == true`), `TIMESTAMP_NS` supports
+///   finite instants down to `-i64::MAX + 1` (`1677-09-21`, `PREC-02`).
+/// - On `DuckDB` `>= 2.0.1` (`engine_2_0_1 == true`), `Timestamp::Convert(timestamp_t)`
+///   also fixed its floor-division overflow, so `TIMESTAMP`, `TIMESTAMPTZ`,
+///   `TIMESTAMP_S`, and `TIMESTAMP_MS` support finite instants down to
+///   `-i64::MAX + 1` (`290309-12-21 BC`, `PREC-02`).
+/// - `TIMESTAMPTZ_NS` only exists on `DuckDB` 2.0.0+, so it unconditionally
+///   accepts `v != i64::MIN`.
+#[must_use]
+pub const fn temporal_in_range_for_version(
+    type_id: TypeId,
+    v: i64,
+    engine_2_0: bool,
+    engine_2_0_1: bool,
+) -> bool {
     let infinite = v == TS_INFINITY || v == TS_NEGATIVE_INFINITY;
     match type_id {
         TypeId::Time => v >= 0 && v <= MICROS_PER_DAY,
-        #[cfg(feature = "duckdb-1-5")]
         TypeId::TimeNs => v >= 0 && v <= NANOS_PER_DAY,
-        TypeId::Timestamp | TypeId::TimestampTz => infinite || v >= TIMESTAMP_MIN_MICROS,
-        TypeId::TimestampS => infinite || scaled_timestamp_in_range(v, 1_000_000),
-        TypeId::TimestampMs => infinite || scaled_timestamp_in_range(v, 1_000),
-        // `TIMESTAMPTZ_NS` has the payload type and the `Timestamp::Convert` of
-        // `TIMESTAMP_NS`: a `timestamp_tz_ns_t` is a `timestamp_ns_t` that
-        // renders with a UTC offset.
-        TypeId::TimestampNs | TypeId::TimestampTzNs => infinite || v >= TIMESTAMP_NS_MIN_NANOS,
+        TypeId::Timestamp | TypeId::TimestampTz => {
+            if engine_2_0_1 {
+                v != i64::MIN
+            } else {
+                infinite || v >= TIMESTAMP_MIN_MICROS
+            }
+        }
+        TypeId::TimestampS => infinite || scaled_timestamp_in_range(v, 1_000_000, engine_2_0_1),
+        TypeId::TimestampMs => infinite || scaled_timestamp_in_range(v, 1_000, engine_2_0_1),
+        TypeId::TimestampNs => {
+            if engine_2_0 {
+                v != i64::MIN
+            } else {
+                infinite || v >= TIMESTAMP_NS_MIN_NANOS
+            }
+        }
+        // `TIMESTAMPTZ_NS` was introduced in DuckDB 2.0.0, which supports
+        // finite instants down to `-i64::MAX + 1` (`1677-09-21 00:12:43.145224194`).
+        TypeId::TimestampTzNs => v != i64::MIN,
         _ => false,
     }
 }
 
+/// Whether `v` is a value of the 64-bit temporal type `type_id` that the
+/// running `DuckDB` can render and convert: the range its own SQL produces.
+///
+/// On `DuckDB` 2.0.0+, accepts finite `TIMESTAMP_NS` down to `-i64::MAX + 1`;
+/// on `DuckDB` 2.0.1+, also accepts finite `TIMESTAMP`/`TIMESTAMPTZ`/
+/// `TIMESTAMP_S`/`TIMESTAMP_MS` down to `-i64::MAX + 1` (`PREC-02`). On older
+/// engines (or before an engine is loaded), enforces the day-boundary floors
+/// (`TIMESTAMP_MIN_MICROS` / `TIMESTAMP_NS_MIN_NANOS`). `TIMESTAMPTZ_NS`
+/// (`DuckDB` 2.0+ only) always accepts every `v != i64::MIN`.
+#[must_use]
+pub fn temporal_in_range(type_id: TypeId, v: i64) -> bool {
+    temporal_in_range_for_version(
+        type_id,
+        v,
+        engine_is_2_0_or_later(),
+        engine_is_2_0_1_or_later(),
+    )
+}
+
 /// Whether `v * factor` is a valid finite `TIMESTAMP` in microseconds.
-const fn scaled_timestamp_in_range(v: i64, factor: i64) -> bool {
+const fn scaled_timestamp_in_range(v: i64, factor: i64, engine_2_0_1: bool) -> bool {
     match v.checked_mul(factor) {
-        Some(micros) => micros >= TIMESTAMP_MIN_MICROS,
+        Some(micros) => {
+            if engine_2_0_1 {
+                micros > TS_NEGATIVE_INFINITY && micros < TS_INFINITY
+            } else {
+                micros >= TIMESTAMP_MIN_MICROS
+            }
+        }
         None => false,
     }
 }
@@ -335,8 +382,11 @@ mod tests {
     }
 
     #[test]
-    fn timestamp_tz_ns_range_is_timestamp_ns_range() {
+    fn timestamp_tz_ns_range_is_full_duckdb_2_0_range() {
         let tz_ns = TypeId::TimestampTzNs;
+        // TIMESTAMPTZ_NS only exists on DuckDB 2.0+, where finite values down
+        // to `-i64::MAX + 1` (including `1677-09-21`) are valid (`PREC-02`).
+        let in_range = temporal_in_range_for_version;
         for v in [
             TS_INFINITY,
             TS_NEGATIVE_INFINITY,
@@ -344,20 +394,66 @@ mod tests {
             0,
             -9_223_286_400_000_000_000,
             -9_223_286_400_000_000_001,
+            -9_223_329_600_000_000_000,
             TS_NEGATIVE_INFINITY + 1,
-            i64::MIN,
         ] {
-            assert_eq!(
-                temporal_in_range(tz_ns, v),
-                temporal_in_range(TypeId::TimestampNs, v),
-                "{v}"
+            assert!(temporal_in_range(tz_ns, v), "should accept {v}");
+            assert!(
+                in_range(TypeId::TimestampNs, v, true, false),
+                "DuckDB 2.0.0 TIMESTAMP_NS should accept {v}"
             );
         }
-        assert!(temporal_in_range(tz_ns, -9_223_286_400_000_000_000));
-        assert!(!temporal_in_range(tz_ns, -9_223_286_400_000_000_001));
+        assert!(!temporal_in_range(tz_ns, i64::MIN));
+        assert!(!in_range(TypeId::TimestampNs, i64::MIN, true, false));
     }
 
-    #[cfg(feature = "duckdb-1-5")]
+    #[test]
+    fn duckdb_2_0_guards_and_ranges_allow_extended_bounds() {
+        // PREC-03: TIMESTAMP_MS infinity -> DATE succeeds on DuckDB 2.0+.
+        assert_eq!(
+            cast_guard_for_version(TypeId::TimestampMs, TypeId::Date, false),
+            Some(CastGuard::Scales(1_000))
+        );
+        assert_eq!(
+            cast_guard_for_version(TypeId::TimestampMs, TypeId::Date, true),
+            Some(CastGuard::InfiniteOrScales(1_000))
+        );
+        assert!(
+            cast_guard_for_version(TypeId::TimestampMs, TypeId::Date, true)
+                .unwrap()
+                .accepts(TS_INFINITY)
+        );
+
+        // PREC-02: 1677-09-21 (`TIMESTAMP_NS`) is accepted on 2.0.0+, whereas
+        // 290309-12-21 BC (`TIMESTAMP` / `TIMESTAMP_S` / `TIMESTAMP_MS`) is
+        // only accepted on 2.0.1+ (2.0.0 still threw in `Timestamp::Convert`).
+        let in_range = temporal_in_range_for_version;
+        let min_micros = TS_NEGATIVE_INFINITY + 1;
+        let day_1677_nanos = -9_223_329_600_000_000_000;
+        assert!(!in_range(TypeId::Timestamp, min_micros, false, false));
+        assert!(!in_range(TypeId::Timestamp, min_micros, true, false));
+        assert!(in_range(TypeId::Timestamp, min_micros, true, true));
+        assert!(!in_range(TypeId::TimestampNs, day_1677_nanos, false, false));
+        assert!(in_range(TypeId::TimestampNs, day_1677_nanos, true, false));
+        assert!(in_range(TypeId::TimestampNs, day_1677_nanos, true, true));
+
+        // Direct checks of `scaled_timestamp_in_range` for `engine_2_0_1 = true`
+        // at both strict infinity boundaries and scaled DuckDB 2.0.1 bounds.
+        let (inf, ninf) = (TS_INFINITY, TS_NEGATIVE_INFINITY);
+        assert!(!scaled_timestamp_in_range(ninf, 1, true));
+        assert!(scaled_timestamp_in_range(ninf + 1, 1, true));
+        assert!(scaled_timestamp_in_range(0, 1, true));
+        assert!(scaled_timestamp_in_range(inf - 1, 1, true));
+        assert!(!scaled_timestamp_in_range(inf, 1, true));
+        assert!(!scaled_timestamp_in_range(i64::MIN, 1, true));
+        let min_seconds = -9_223_372_036_854;
+        let min_millis = -9_223_372_036_854_775;
+        assert!(!in_range(TypeId::TimestampS, min_seconds, true, false));
+        assert!(in_range(TypeId::TimestampS, min_seconds, true, true));
+        assert!(!in_range(TypeId::TimestampMs, min_millis, true, false));
+        assert!(in_range(TypeId::TimestampMs, min_millis, true, true));
+    }
+
     #[test]
     fn timestamp_ns_to_time_ns_is_guarded() {
         assert_eq!(
@@ -425,7 +521,6 @@ mod tests {
         assert!(!temporal_in_range(TypeId::Date, 0));
     }
 
-    #[cfg(feature = "duckdb-1-5")]
     #[test]
     fn time_ns_range_is_a_day() {
         assert!(temporal_in_range(TypeId::TimeNs, 0));
@@ -483,7 +578,6 @@ mod tests {
         assert!(!t.accepts(-(i64::MAX / 1_000_000) - 2));
     }
 
-    #[cfg(feature = "duckdb-1-5")]
     #[test]
     fn the_time_ns_guard_matches_get_time_ns() {
         let (inf, ninf) = (TS_INFINITY, TS_NEGATIVE_INFINITY);

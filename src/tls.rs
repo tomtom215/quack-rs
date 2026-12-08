@@ -11,12 +11,19 @@
 //! [`TlsConfigProvider`] trait so that extensions can supply their TLS setup
 //! through a uniform interface, regardless of which TLS library they use.
 //!
-//! # Design
+//! # Design & Limitations
 //!
 //! The trait is **type-erased** via [`std::any::Any`] so that `quack-rs` does not
 //! depend on any specific TLS library (e.g., `rustls`, `native-tls`). The
 //! implementing extension downcasts the returned `Arc<dyn Any>` to its concrete
 //! config type.
+//!
+//! **Cross-`cdylib` limitation:** Rust's [`std::any::TypeId`] is only stable
+//! within a single compilation unit / shared library. An `Arc<dyn Any>` produced
+//! in one `cdylib` and downcast in another `cdylib` (or across differently
+//! compiled crates) will fail to downcast (`None`) even when both sides name the
+//! same concrete type. Only use [`TlsConfigProvider`] within a single extension
+//! crate or static dependency graph, never across a dynamic library ABI boundary.
 //!
 //! # Security requirements for implementors
 //!
@@ -214,12 +221,19 @@ pub trait TlsConfigProvider: Send + Sync {
     fn accepts_invalid_certs(&self) -> bool;
 }
 
-/// Validates a [`TlsConfigProvider`] and returns a list of security concerns.
+/// Validates a [`TlsConfigProvider`]'s **self-reported metadata** and returns a
+/// list of advisory security warnings.
 ///
-/// This is a convenience function that checks common misconfigurations and
-/// returns human-readable warning messages. Extensions can call this during
-/// initialization and feed the results into a
-/// [`WarningCollector`][crate::warning::WarningCollector].
+/// # Advisory-only scope
+///
+/// Because [`TlsConfigProvider::client_config`] returns an opaque
+/// `Arc<dyn Any + Send + Sync>`, this function **cannot inspect** the actual
+/// underlying TLS client configuration (such as `rustls::ClientConfig`'s
+/// certificate verifier or protocol versions). It only checks the booleans and
+/// [`TlsVersion`] that the provider's trait methods report. Ensure the provider
+/// keeps its metadata methods synchronized with the actual TLS config it
+/// constructs; treat these warnings as advisory diagnostics rather than a
+/// cryptographic enforcement boundary.
 ///
 /// # Example
 ///
@@ -276,7 +290,10 @@ mod tests {
         config: Arc<String>,
     }
 
-    #[allow(clippy::unnecessary_literal_bound)]
+    #[allow(
+        clippy::unnecessary_literal_bound,
+        reason = "TlsConfigProvider trait methods return &str rather than &'static str"
+    )]
     impl TlsConfigProvider for SecureProvider {
         fn client_config(&self) -> Result<Arc<dyn Any + Send + Sync>, ExtensionError> {
             Ok(self.config.clone())
@@ -305,7 +322,10 @@ mod tests {
 
     struct InsecureProvider;
 
-    #[allow(clippy::unnecessary_literal_bound)]
+    #[allow(
+        clippy::unnecessary_literal_bound,
+        reason = "TlsConfigProvider trait methods return &str rather than &'static str"
+    )]
     impl TlsConfigProvider for InsecureProvider {
         fn client_config(&self) -> Result<Arc<dyn Any + Send + Sync>, ExtensionError> {
             Ok(Arc::new(42u32))
@@ -334,7 +354,10 @@ mod tests {
 
     struct FailingProvider;
 
-    #[allow(clippy::unnecessary_literal_bound)]
+    #[allow(
+        clippy::unnecessary_literal_bound,
+        reason = "TlsConfigProvider trait methods return &str rather than &'static str"
+    )]
     impl TlsConfigProvider for FailingProvider {
         fn client_config(&self) -> Result<Arc<dyn Any + Send + Sync>, ExtensionError> {
             Err(ExtensionError::new("certificate file not found"))
@@ -473,7 +496,10 @@ mod tests {
         // TLS 1.1 must also be flagged as deprecated (not just TLS 1.0)
         struct Tls11Provider;
 
-        #[allow(clippy::unnecessary_literal_bound)]
+        #[allow(
+            clippy::unnecessary_literal_bound,
+            reason = "TlsConfigProvider trait methods return &str rather than &'static str"
+        )]
         impl TlsConfigProvider for Tls11Provider {
             fn client_config(&self) -> Result<Arc<dyn Any + Send + Sync>, ExtensionError> {
                 Ok(Arc::new(()))
@@ -505,7 +531,10 @@ mod tests {
     fn tls13_no_warnings() {
         struct Tls13Provider;
 
-        #[allow(clippy::unnecessary_literal_bound)]
+        #[allow(
+            clippy::unnecessary_literal_bound,
+            reason = "TlsConfigProvider trait methods return &str rather than &'static str"
+        )]
         impl TlsConfigProvider for Tls13Provider {
             fn client_config(&self) -> Result<Arc<dyn Any + Send + Sync>, ExtensionError> {
                 Ok(Arc::new(()))
@@ -536,7 +565,10 @@ mod tests {
         // Provider with valid TLS version but invalid certs accepted
         struct CertOnlyInsecure;
 
-        #[allow(clippy::unnecessary_literal_bound)]
+        #[allow(
+            clippy::unnecessary_literal_bound,
+            reason = "TlsConfigProvider trait methods return &str rather than &'static str"
+        )]
         impl TlsConfigProvider for CertOnlyInsecure {
             fn client_config(&self) -> Result<Arc<dyn Any + Send + Sync>, ExtensionError> {
                 Ok(Arc::new(()))

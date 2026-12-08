@@ -32,13 +32,13 @@ minimum_test_timeout = 30
 # changed file) into a full sweep. `exclude_globs` below still applies.
 
 # ── Features ─────────────────────────────────────────────────────────────────
-# Enable duckdb-1-5-4 (implies duckdb-1-5-3, which implies duckdb-1-5) so
-# feature-gated code paths and their tests are included in mutation testing —
-# including the duckdb-1-5-3 `TypeId` variants (Geometry / Variant) and the
-# duckdb-1-5-4 arrow bridge. Without this, mutants in
-# #[cfg(feature = "duckdb-1-5...")] blocks are untestable (the tests that kill
-# them are also feature-gated).
-features = ["duckdb-1-5-4"]
+# Enable duckdb-2-0 (which implies duckdb-1-5-4 -> duckdb-1-5-3 -> duckdb-1-5)
+# and capi-v2-unstable so every feature-gated code path and its unit tests are
+# included in mutation testing — including the duckdb-1-5-3 TypeId variants,
+# the duckdb-1-5-4 arrow bridge, the duckdb-2-0 TIMESTAMPTZ_NS helpers, and the
+# capi-v2-unstable entry-point / handle scaffold. Without this, mutants in
+# cfg-gated blocks are inert and reported as false MISSED.
+features = ["duckdb-2-0", "capi-v2-unstable"]
 
 # ── Exclusions ───────────────────────────────────────────────────────────────
 # Thin re-export modules and test-only code produce unproductive mutants.
@@ -51,12 +51,6 @@ exclude_globs = [
     "src/chunk_writer.rs",      # Drop calls FFI; row tracking tested via unit tests
     "src/vector/struct_writer.rs", # thin delegation to VectorWriter (requires DuckDB runtime)
     "src/vector/struct_reader.rs", # thin delegation to VectorReader (requires DuckDB runtime)
-    "src/testing/harness.rs",   # test harness infrastructure (FFI wiring)
-    "src/testing/in_memory_db.rs", # thin wrapper around DuckDB C API
-    "src/testing/mock_vector.rs",  # test-only vector stub
-    "src/testing/mock_vector/*.rs", # the same stub, split out of mock_vector.rs
-    "src/testing/mod.rs",       # re-exports only
-    "src/bin/**",               # binary entry points
     # DuckDB 1.5.x FFI wrapper modules: every public method calls a DuckDB C
     # function that panics in `cargo test` without a live runtime, so their
     # mutants cannot be killed by unit tests (same rationale as the entries
@@ -87,7 +81,6 @@ exclude_globs = [
     "src/query/bind.rs",
     "src/query/chunk.rs",
     "src/query/connection.rs",
-    "src/query/live_tests.rs",
     "src/query/prepared.rs",
     "src/query/result.rs",
     # Same rationale, added with the September 2026 audit fixes. Their pure
@@ -111,6 +104,12 @@ exclude_globs = [
     "src/catalog.rs",
     "src/client_context.rs",
     "src/config.rs",
+    # DuckDB 2.0.1 / V1 host-session FFI wrapper modules added in 0.21.0:
+    # every method calls DuckDB C API functions directly.
+    "src/database.rs",
+    "src/query/pending.rs",
+    "src/profiling.rs",
+    "src/task_state.rs",
 ]
 
 # Skip mutants whose full name matches, regardless of which file they are in.
@@ -260,4 +259,31 @@ exclude_re = [
     # where both branches give that same value.
     "list_builder.rs:.*replace < with <= in capacity_within",
     "vector/ops.rs:.*replace < with <= in max_capacity_within",
+    # Equivalent when QUACK_RS_STRICT_ABI_ONLY is unset at build time (same
+    # rationale as built_against_version -> None above); the -> true mutant
+    # stays in the gate and is killed by
+    # min_required_slots_and_default_api_version_cover_all_feature_modes.
+    "abi.rs.*replace strict_abi_required -> bool with false",
+    # FFI-only engine version cache populated after duckdb_library_version;
+    # cfg(not(test)) in --lib and exercised end to end in tests/ffi_roundtrip.
+    "abi.rs.*(record_cached_engine_version|cached_engine_version)",
+    # Delegates to cached_engine_version(), which is always None in --lib; the
+    # version-parameterized temporal_in_range_for_version and
+    # scaled_timestamp_in_range stay in the gate.
+    "temporal_checks.rs.*engine_is_2_0(_1)?_or_later",
+    # FFI-only delegation to register(db.as_raw()); OwnedDatabase requires a
+    # live DuckDB runtime. Covered by tests/ffi_roundtrip/log_storage_and_config_logical.rs.
+    "log_storage.rs:.*LogStorageBuilder::register_database",
+    # FFI-only Drop calling ListVector::set_size; started is only set after a
+    # live ListVector::set_entry call. Covered by tests/ffi_roundtrip/list_limits.rs.
+    "list_builder.rs:.*impl Drop for ListBuilder",
+    # Equivalent on 64-bit mutation hosts: DuckStringView::length is widened
+    # from u32, which is always < isize::MAX (guards 32-bit targets only).
+    "vector/string.rs:.*replace > with (==|>=) in DuckStringView",
+    # Frees a tagged Box<NestedNullState> allocated only inside FFI
+    # resolve_null_state; leak-checked under ASan/LSan, Valgrind, and Miri.
+    "vector/writer.rs:.*impl Drop for VectorWriter",
+    # Equivalent: no live allocation can have length == isize::MAX; > vs < and
+    # == stay in the gate and are killed by excessive_length_yields_empty_safely.
+    "v2/str.rs:.*replace > with >= in v2_str_as_bytes",
 ]

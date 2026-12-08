@@ -11,8 +11,10 @@ calls when it loads the extension. quack-rs generates it with the `entry_point_v
 *Added in v0.4.0.*
 
 The `v2` is the second version of quack-rs's macro, not DuckDB's C API v2: both macros
-generate a C API **v1** entry point, and quack-rs does not target DuckDB's separate C API v2
-(`duckdb_extension_v2.h`; see [Known Limitations](../reference/known-limitations.md)).
+generate a C API **v1** entry point. For DuckDB's separate unstable C API v2
+(`duckdb_extension_v2.h`), quack-rs offers an opt-in `v2_entry_point!` macro in
+`quack_rs::v2` behind the `capi-v2-unstable` feature (see
+[Known Limitations](../reference/known-limitations.md)).
 
 The `entry_point_v2!` macro gives your closure a `&Connection` instead of a raw
 `duckdb_connection`. The `Connection` type implements the `Registrar` trait, which

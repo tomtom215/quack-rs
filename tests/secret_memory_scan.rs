@@ -20,8 +20,10 @@
 //! thread of the test harness allocates the marker.
 
 #![cfg(target_os = "linux")]
-// A test harness: the casts narrow a clock reading and a region size to fit.
-#![allow(clippy::cast_possible_truncation)]
+#![allow(
+    clippy::cast_possible_truncation,
+    reason = "test harness narrows clock nanos, PRNG output, and memory region sizes to fit"
+)]
 
 use std::fs::File;
 use std::io::Read;
@@ -49,7 +51,10 @@ fn marker() -> [u8; LEN] {
     out
 }
 
-#[allow(non_upper_case_globals)]
+#[allow(
+    non_upper_case_globals,
+    reason = "address-only static anchor for runtime marker seeding"
+)]
 static seed_anchor: u8 = 0;
 
 /// A heap `String` holding the marker, built in place so no temporary copy of

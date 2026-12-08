@@ -1,8 +1,11 @@
+[workspace]
+
 [package]
 name = "hello-ext"
 version = "0.1.0"
 edition = "2021"
-rust-version = "1.86.0"
+rust-version = "1.88.0"
+resolver = "3"
 authors = ["Tom F"]
 license = "MIT"
 publish = false
@@ -16,6 +19,9 @@ crate-type = ["cdylib"]
 quack_rs = { path = "../..", package = "quack-rs" }
 libduckdb-sys = { version = ">=1.4.4, <1.20100", default-features = false, features = ["loadable-extension"] }
 
+[dev-dependencies]
+quack-rs-tools = { path = "../../crates/quack-rs-tools" }
+
 [profile.release]
 # `unwind`, not `abort`. quack-rs catches panics at every FFI boundary with
 # `std::panic::catch_unwind` and turns them into DuckDB errors; under
@@ -27,4 +33,7 @@ panic = "unwind"
 lto = true
 codegen-units = 1
 opt-level = 3
+# Integer overflow panics in release builds too, as in tests, instead of
+# wrapping (the panic becomes a SQL error). See the book's Numbers page.
+overflow-checks = true
 strip = true

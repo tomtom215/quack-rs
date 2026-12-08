@@ -2,8 +2,10 @@
 
 A fully-working DuckDB community extension built with [quack-rs] that exercises
 the SDK's function kinds — scalar, aggregate, table, cast, SQL macro and
-replacement scan — against the stable C API. Use it as a reference
-implementation or copy-paste starting point for your own extension. Features
+replacement scan — against the stable C API. Read it as a low-level reference
+implementation of the C API calls; **do not copy it as a project template** (use
+`quack_scaffold` from `quack-rs-tools` instead, which generates panic-guarded
+typed closures, CI workflows, `Makefile`, and `description.yml`). Features
 that need the `duckdb-1-5*` flags (copy functions, Arrow, config options, …)
 are not in it; their chapters in the book have examples.
 
@@ -107,10 +109,8 @@ SELECT * FROM 'hello:DuckDB';             -- → 'Hello, DuckDB!'
 
 ## Prerequisites
 
-- Rust 1.88 or later (`rustup update stable`) to build with the committed
-  `Cargo.lock`, whose `libduckdb-sys` requires it. The extension itself builds on
-  the crate's 1.86.0 MSRV once `CARGO_RESOLVER_INCOMPATIBLE_RUST_VERSIONS=fallback
-  cargo +1.86.0 update` has picked dependency versions that build there.
+- Rust 1.88.0 or later (`rustup update stable`) — quack-rs's MSRV and the minimum
+  required by the committed `Cargo.lock` (`libduckdb-sys 1.20001.0`).
 - DuckDB CLI 1.4.4 through 2.0.0 for live testing ([download][duckdb-releases])
 
 ## Build
@@ -272,29 +272,28 @@ SELECT value FROM gen_series_v2(3);                                  -- 0, 1, 2
 SELECT * FROM gen_series_v2(3, step := 4611686018427387904);         -- error
 ```
 
-## Adapting this for your own extension
+## Starting your own extension
 
-1. **Copy** this directory: `cp -r examples/hello-ext ../my-ext`
-2. **Rename** the crate in `Cargo.toml` (`name = "my_ext"` — underscores, not
-   hyphens: the name becomes the C entry-point symbol, and
-   `quack_rs::validate::validate_extension_name` rejects hyphens)
-3. **Replace** the functions in `src/lib.rs` — use the existing functions as
-   patterns for the type you need (scalar, aggregate, table, cast, etc.)
-4. **Update the entry point** — the symbol must be `<crate name>_init_c_api`,
-   here `my_ext_init_c_api`
-5. **Run** `cargo build --release`, stamp the library with `append_metadata`
-   and load it in DuckDB, as in [Live DuckDB testing](#live-duckdb-testing)
+Do **not** copy `examples/hello-ext` with `cp -r` as a starting template — its
+24 raw `unsafe extern "C" fn` callbacks deliberately omit panic guards to
+demonstrate raw C API mechanics. Instead, generate a panic-guarded project with
+`quack_scaffold`:
+
+```sh
+cargo install quack-rs-tools --bin quack_scaffold --bin append_metadata
+quack_scaffold my_ext --description "My DuckDB extension" --maintainer "Your Name" --github-repo yourorg/duckdb-my-ext
+```
 
 ### Checklist for a real extension
 
-- [ ] Replace placeholder functions with your logic
+- [ ] Replace placeholder functions with your logic (prefer `ScalarFunctionBuilder::map1`/`try_map1` and `*_callback!` macros)
 - [ ] Add `repository`, `homepage`, `documentation` to `Cargo.toml`
-- [ ] Add a `description.yml` (see `quack_rs::validate::parse_description_yml`)
+- [ ] Add a `description.yml` (see `quack_rs_tools::validate::parse_description_yml`)
 - [ ] Verify your `[profile.release]` has `panic = "unwind"` (never
       `"abort"`: it disables every panic guard quack-rs installs) and
-      `lto = true` (use `quack_rs::validate::validate_release_profile`)
-- [ ] Add SQL-level tests with quack-rs's `bundled-test` (or
-      `bundled-test-prebuilt`) feature and `quack_rs::testing::InMemoryDb`.
+      `lto = true` (use `quack_rs_tools::validate::validate_release_profile`)
+- [ ] Add SQL-level tests with `quack-rs-tools`'s `bundled-test` (or
+      `bundled-test-prebuilt`) feature and `quack_rs_tools::testing::InMemoryDb`.
       Not a `duckdb = { features = ["bundled"] }` dev-dependency: Cargo
       unifies it with this crate's `loadable-extension` feature and the first
       DuckDB call panics (Pitfall P9)

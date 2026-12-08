@@ -445,8 +445,6 @@ mod tests {
 
     #[test]
     fn projection_pushdown_after_build_is_refused_at_registration() {
-        use crate::connection::Registrar;
-        use crate::testing::MockRegistrar;
         let built = || {
             TableFunctionBuilder::new("demo")
                 .with_state::<DummyState, _>(|_bind| Ok(DummyState { _rows: 10 }))
@@ -454,13 +452,14 @@ mod tests {
                 .build()
                 .expect("build")
         };
-        let registrar = MockRegistrar::new();
-        // SAFETY: `MockRegistrar` never calls `DuckDB`.
-        let err = unsafe { registrar.register_table(built().projection_pushdown(true)) }
+        let err = built()
+            .projection_pushdown(true)
+            .validate_offline()
             .expect_err("pushdown after build");
         assert!(err.as_str().contains("after build()"), "{err}");
-        // SAFETY: as above.
-        unsafe { registrar.register_table(built().projection_pushdown(false)) }
+        built()
+            .projection_pushdown(false)
+            .validate_offline()
             .expect("pushdown off");
         // A raw builder keeps pushdown.
         let raw = TableFunctionBuilder::new("raw")
@@ -468,14 +467,11 @@ mod tests {
             .init(noop_init)
             .scan(noop_scan)
             .projection_pushdown(true);
-        // SAFETY: as above.
-        unsafe { registrar.register_table(raw) }.expect("raw pushdown");
+        raw.validate_offline().expect("raw pushdown");
     }
 
     #[test]
     fn replacing_a_typed_functions_callbacks_after_build_is_refused() {
-        use crate::connection::Registrar;
-        use crate::testing::MockRegistrar;
         let built = || {
             TableFunctionBuilder::new("demo")
                 .with_state::<DummyState, _>(|_bind| Ok(DummyState { _rows: 10 }))
@@ -483,19 +479,16 @@ mod tests {
                 .build()
                 .expect("build")
         };
-        let registrar = MockRegistrar::new();
         for (what, builder) in [
             ("bind", built().bind(noop_bind)),
             ("init", built().init(noop_init)),
             ("local_init", built().local_init(noop_init)),
             ("scan", built().scan(noop_scan)),
         ] {
-            // SAFETY: `MockRegistrar` never calls `DuckDB`.
-            let err = unsafe { registrar.register_table(builder) }.expect_err(what);
+            let err = builder.validate_offline().expect_err(what);
             assert!(err.as_str().contains(what), "{what}: {err}");
         }
-        // SAFETY: as above.
-        unsafe { registrar.register_table(built()) }.expect("untouched");
+        built().validate_offline().expect("untouched");
     }
 
     #[test]

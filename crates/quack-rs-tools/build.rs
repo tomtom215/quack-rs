@@ -1,0 +1,261 @@
+// SPDX-License-Identifier: MIT
+// Copyright 2026 Tom F. <https://github.com/tomtom215/>
+
+//! Build script for `quack-rs-tools`.
+//!
+//! When `bundled-test` or `bundled-test-prebuilt` is active, compiles a tiny
+//! shim that fills `duckdb_ext_api_v1` from the linked `DuckDB` symbols so
+//! `quack_rs_tools::testing::InMemoryDb::open()` can populate the
+//! `loadable-extension` dispatch table inside `cargo test`.
+
+use std::env;
+use std::path::{Path, PathBuf};
+
+fn main() {
+    let source_build = env::var("CARGO_FEATURE_BUNDLED_TEST").is_ok();
+    let prebuilt_feature = env::var("CARGO_FEATURE_BUNDLED_TEST_PREBUILT").is_ok();
+    if !source_build && !prebuilt_feature {
+        return;
+    }
+
+    // On Windows, statically bundled DuckDB uses the Restart Manager API
+    // (RmStartSession, RmEndSession, RmRegisterResources, RmGetList) in
+    // AdditionalLockInfo(). Only static source builds need this link directive.
+    if source_build && env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
+        println!("cargo:rustc-link-lib=rstrtmgr");
+    }
+
+    // If both features are active, `duckdb/bundled` (source build) wins.
+    let prebuilt = prebuilt_feature && !source_build;
+
+    let duckdb_include = resolve_duckdb_include(!prebuilt);
+
+    let mut build = cc::Build::new();
+    let extension_header = duckdb_include.join("duckdb_extension.h");
+    if extension_header.exists() {
+        let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR not set"));
+        let shim = out_dir.join("quack_rs_api_v1_fill.c");
+        let header = std::fs::read_to_string(&extension_header)
+            .unwrap_or_else(|e| panic!("reading {}: {e}", extension_header.display()));
+        let fields = ext_api_v1_fields(&header).unwrap_or_else(|e| {
+            panic!("quack-rs-tools: {}: {e}", extension_header.display());
+        });
+        std::fs::write(&shim, generated_c_shim(&fields, &duckdb_include))
+            .unwrap_or_else(|e| panic!("writing {}: {e}", shim.display()));
+        build.file(&shim);
+        println!("cargo:rerun-if-changed={}", extension_header.display());
+    } else {
+        build
+            .cpp(true)
+            .file("src/testing/bundled_api_init.cpp")
+            .flag_if_supported("-std=c++17")
+            .flag_if_supported("/std:c++17");
+        println!("cargo:rerun-if-changed=src/testing/bundled_api_init.cpp");
+    }
+    build.include(&duckdb_include).flag_if_supported("-w");
+    // Only define `DUCKDB_STATIC_BUILD` when linking statically against a
+    // source build; in dynamic prebuilt mode on Windows/MSVC, public symbols
+    // are imported from `duckdb.dll`.
+    if source_build {
+        build.define("DUCKDB_STATIC_BUILD", None);
+    }
+    build.compile("quack_rs_bundled_init");
+
+    if prebuilt {
+        emit_prebuilt_link_lib();
+    }
+}
+
+/// Extracts the function-pointer field names of `duckdb_ext_api_v1` in
+/// declaration order.
+///
+/// Anchors on `} duckdb_ext_api_v1;` first and searches backwards for the
+/// matching `typedef struct {`, so any earlier `typedef struct` in
+/// `duckdb_extension.h` cannot confuse the parser.
+fn ext_api_v1_fields(header: &str) -> Result<Vec<String>, String> {
+    let end = header
+        .find("} duckdb_ext_api_v1;")
+        .ok_or("no `} duckdb_ext_api_v1;` (is this duckdb_extension.h?)")?;
+    let start = header[..end]
+        .rfind("typedef struct {")
+        .ok_or("no `typedef struct {` preceding `} duckdb_ext_api_v1;`")?;
+    let body = &header[start..end];
+    for line in body.lines() {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("#else") || trimmed.starts_with("#elif") {
+            return Err(format!(
+                "duckdb_ext_api_v1 contains `{}`, which the test shim generator does not handle",
+                trimmed.trim_end()
+            ));
+        }
+    }
+    let mut fields = Vec::new();
+    let mut rest = body;
+    while let Some(at) = rest.find("(*") {
+        rest = &rest[at + 2..];
+        let name: String = rest
+            .trim_start()
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+            .collect();
+        if !name.starts_with("duckdb_") {
+            return Err(format!("unexpected function-pointer field name {name:?}"));
+        }
+        fields.push(name);
+    }
+    if fields.is_empty() {
+        return Err("duckdb_ext_api_v1 has no function-pointer fields".into());
+    }
+    Ok(fields)
+}
+
+fn generated_c_shim(fields: &[String], include: &Path) -> String {
+    use std::fmt::Write as _;
+    let origin = include.display().to_string();
+    let origin = if origin
+        .chars()
+        .all(|c| c.is_ascii() && !c.is_ascii_control())
+    {
+        format!("{:?}", format!("DuckDB C headers in {origin}"))
+    } else {
+        "\"DuckDB C headers (non-ASCII path)\"".to_string()
+    };
+    let mut c = String::new();
+    c.push_str(
+        "/* Generated by quack-rs-tools's build.rs from duckdb_extension.h. Do not edit. */\n\
+         #include \"duckdb.h\"\n#include <stddef.h>\n\n",
+    );
+    let _ = writeln!(
+        c,
+        "size_t quack_rs_api_v1_size(void) {{ return {} * sizeof(void *); }}\n",
+        fields.len()
+    );
+    let _ = writeln!(
+        c,
+        "const char *quack_rs_header_duckdb_version(void) {{ return {origin}; }}\n"
+    );
+    c.push_str("void quack_rs_fill_api_v1(void *out) {\n    void **slots = (void **)out;\n");
+    for (i, field) in fields.iter().enumerate() {
+        let _ = writeln!(c, "    slots[{i}] = (void *){field};");
+    }
+    c.push_str("}\n");
+    c
+}
+
+fn emit_prebuilt_link_lib() {
+    println!("cargo:rerun-if-env-changed=DUCKDB_DOWNLOAD_LIB");
+    println!("cargo:rerun-if-env-changed=DUCKDB_LIB_DIR");
+    println!("cargo:rerun-if-env-changed=DUCKDB_INCLUDE_DIR");
+    println!("cargo:rustc-link-lib=dylib=duckdb");
+}
+
+fn has_shim_headers(dir: &Path) -> bool {
+    dir.join("duckdb_extension.h").exists() || dir.join("duckdb.hpp").exists()
+}
+
+fn resolve_duckdb_include(bundled: bool) -> PathBuf {
+    let reported = env::var_os("DEP_DUCKDB_INCLUDE").map(PathBuf::from);
+    if let Some(p) = &reported {
+        if has_shim_headers(p) {
+            return p.clone();
+        }
+    }
+
+    if bundled {
+        find_duckdb_include_via_scan(reported.as_deref())
+    } else {
+        resolve_prebuilt_include_from_env()
+    }
+}
+
+fn resolve_prebuilt_include_from_env() -> PathBuf {
+    let mut inspected: Vec<(&str, PathBuf)> = Vec::new();
+    if let Some(inc) = env::var_os("DUCKDB_INCLUDE_DIR") {
+        let p = PathBuf::from(inc);
+        if has_shim_headers(&p) {
+            return p;
+        }
+        inspected.push(("DUCKDB_INCLUDE_DIR", p));
+    }
+    if let Some(lib) = env::var_os("DUCKDB_LIB_DIR") {
+        let p = PathBuf::from(lib);
+        if has_shim_headers(&p) {
+            return p;
+        }
+        inspected.push(("DUCKDB_LIB_DIR", p));
+    }
+    let inspected_report = if inspected.is_empty() {
+        "  (neither DUCKDB_INCLUDE_DIR nor DUCKDB_LIB_DIR was set)".to_string()
+    } else {
+        inspected
+            .iter()
+            .map(|(name, p)| {
+                format!(
+                    "  {name}={} (neither duckdb_extension.h nor duckdb.hpp here)",
+                    p.display()
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    panic!(
+        "quack-rs-tools: bundled-test-prebuilt could not locate the DuckDB headers\n\
+         (duckdb_extension.h or duckdb.hpp).\n\
+         Inspected:\n{inspected_report}\n\
+         Either upgrade libduckdb-sys to >= 1.10503 (which publishes the include\n\
+         directory via DEP_DUCKDB_INCLUDE), or point DUCKDB_INCLUDE_DIR /\n\
+         DUCKDB_LIB_DIR at the extracted DuckDB release archive."
+    );
+}
+
+fn find_duckdb_include_via_scan(reported: Option<&Path>) -> PathBuf {
+    let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR not set"));
+    let build_dir = out_dir
+        .parent()
+        .and_then(Path::parent)
+        .expect("could not navigate to Cargo build directory from OUT_DIR");
+
+    // Bounded retries: single scan when `DEP_DUCKDB_INCLUDE` was already
+    // reported; up to 24 × 5s (2 min) for pre-1.10503 parallel builds.
+    let attempts: u32 = if reported.is_some() { 1 } else { 24 };
+    for attempt in 0..attempts {
+        if let Some(path) = scan_for_duckdb_headers(build_dir) {
+            return path;
+        }
+        if attempt + 1 < attempts {
+            std::thread::sleep(std::time::Duration::from_secs(5));
+        }
+    }
+
+    if let Some(dir) = reported {
+        panic!(
+            "libduckdb-sys reported its include directory as {}, but neither \
+             duckdb_extension.h nor duckdb.hpp is there, and no libduckdb-sys-*/out/duckdb/src/include \
+             exists under {}.\n\
+             Clear the build cache (or run `cargo clean -p libduckdb-sys`) and build again.",
+            dir.display(),
+            build_dir.display()
+        );
+    }
+    panic!(
+        "Could not find DuckDB headers from libduckdb-sys build output.\n\
+         Ensure that `duckdb` is resolved with `features = [\"bundled\"]` and built."
+    );
+}
+
+fn scan_for_duckdb_headers(build_dir: &Path) -> Option<PathBuf> {
+    for entry in std::fs::read_dir(build_dir).ok()?.flatten() {
+        if !entry
+            .file_name()
+            .to_string_lossy()
+            .starts_with("libduckdb-sys-")
+        {
+            continue;
+        }
+        let candidate = entry.path().join("out/duckdb/src/include");
+        if candidate.is_dir() {
+            return Some(candidate);
+        }
+    }
+    None
+}

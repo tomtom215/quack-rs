@@ -18,9 +18,9 @@ use libduckdb_sys::{
 use super::overload::{AggregateOverloadBuilder, OverloadSpec};
 use crate::error::ExtensionError;
 use crate::scalar::builder::signature::{merged_params, reject_duplicate_overloads};
+use crate::sql_ident::validate_function_name;
 use crate::types::logical_type::SlotCheck;
 use crate::types::{LogicalType, NullHandling, TypeId};
-use crate::validate::validate_function_name;
 
 /// Builder for registering a `DuckDB` aggregate function set (multiple overloads).
 ///
@@ -195,7 +195,7 @@ impl AggregateFunctionSetBuilder {
 
     /// Returns the function set name.
     ///
-    /// Useful for introspection and for [`MockRegistrar`][crate::testing::MockRegistrar].
+    /// Useful for introspection and for `MockRegistrar` (in `quack-rs-tools`).
     pub fn name(&self) -> &str {
         self.name.to_str().unwrap_or("")
     }
@@ -313,9 +313,28 @@ impl AggregateFunctionSetBuilder {
         self
     }
 
+    /// Returns the number of overloads currently added to this set.
+    #[must_use]
+    pub const fn overload_count(&self) -> usize {
+        self.overloads.len()
+    }
+
+    /// Returns the simple [`TypeId`] parameter lists for each overload in order.
+    #[must_use]
+    pub fn overload_param_types(&self) -> Vec<Vec<TypeId>> {
+        self.overloads.iter().map(|o| o.params.clone()).collect()
+    }
+
+    /// Runs every completeness and type validation check that does not require
+    /// a live `DuckDB` connection.
+    pub fn validate_offline(&self) -> Result<(), ExtensionError> {
+        self.check_parts()?;
+        self.check_types(LogicalType::check_slot_offline)
+    }
+
     /// The completeness checks that need no `DuckDB` call: at least one
     /// overload, each with a return type (its own or the set's) and every
-    /// required callback. [`MockRegistrar`][crate::testing::MockRegistrar]
+    /// required callback. `MockRegistrar` (in `quack-rs-tools`)
     /// runs them too.
     pub(crate) fn check_parts(&self) -> Result<(), ExtensionError> {
         if self.overloads.is_empty() {
@@ -403,7 +422,10 @@ impl AggregateFunctionSetBuilder {
     /// - In each overload, the `state_size`, `init` and `destructor` callbacks,
     ///   and the ones that read the state, must describe the same state; see
     ///   [`AggregateOverloadBuilder::ffi_state`].
-    #[allow(clippy::too_many_lines)]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "registration validates inputs, configures each overload handle, and cleans up on error in one linear FFI sequence"
+    )]
     pub unsafe fn register(self, con: duckdb_connection) -> Result<(), ExtensionError> {
         // Validate everything before allocating any DuckDB handle. The checks
         // that need no DuckDB call come first, so a missing callback is
@@ -434,6 +456,12 @@ impl AggregateFunctionSetBuilder {
 
         // SAFETY: Creates a new aggregate function set handle.
         let mut set = unsafe { duckdb_create_aggregate_function_set(self.name.as_ptr()) };
+        if set.is_null() {
+            return Err(ExtensionError::new(format!(
+                "duckdb_create_aggregate_function_set returned null for '{}'",
+                self.name.to_string_lossy()
+            )));
+        }
 
         let mut register_error: Option<ExtensionError> = None;
 
@@ -474,6 +502,13 @@ impl AggregateFunctionSetBuilder {
 
             // SAFETY: Creates a new aggregate function handle for this overload.
             let mut func = unsafe { duckdb_create_aggregate_function() };
+            if func.is_null() {
+                register_error = Some(ExtensionError::new(format!(
+                    "duckdb_create_aggregate_function returned null for '{}' overload {i}",
+                    self.name.to_string_lossy()
+                )));
+                break;
+            }
 
             // PITFALL L6: CRITICAL — must call this on EACH function, not just the set.
             // Without this, duckdb_register_aggregate_function_set silently returns DuckDBError.
@@ -573,13 +608,19 @@ impl AggregateFunctionSetBuilder {
 
             // Add this function to the set
             // SAFETY: set and func are valid handles.
-            unsafe {
-                duckdb_add_aggregate_function_to_set(set, func);
-            }
+            let add_rc = unsafe { duckdb_add_aggregate_function_to_set(set, func) };
 
-            // SAFETY: func was created above and ownership transferred to the set.
+            // SAFETY: func was created above and must be destroyed whether or not add succeeded.
             unsafe {
                 duckdb_destroy_aggregate_function(&raw mut func);
+            }
+
+            if add_rc != DuckDBSuccess {
+                register_error = Some(ExtensionError::new(format!(
+                    "duckdb_add_aggregate_function_to_set failed for '{}' overload {i}",
+                    self.name.to_string_lossy()
+                )));
+                break;
             }
         }
 
@@ -616,5 +657,77 @@ impl core::fmt::Debug for AggregateFunctionSetBuilder {
             .field("return_logical", &self.return_logical)
             .field("overloads", &self.overloads.len())
             .finish()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use libduckdb_sys::{
+        duckdb_aggregate_state, duckdb_data_chunk, duckdb_function_info, duckdb_vector, idx_t,
+    };
+
+    use super::*;
+
+    unsafe extern "C" fn dummy_size(_: duckdb_function_info) -> idx_t {
+        8
+    }
+    unsafe extern "C" fn dummy_init(_: duckdb_function_info, _: duckdb_aggregate_state) {}
+    unsafe extern "C" fn dummy_update(
+        _: duckdb_function_info,
+        _: duckdb_data_chunk,
+        _: *mut duckdb_aggregate_state,
+    ) {
+    }
+    unsafe extern "C" fn dummy_combine(
+        _: duckdb_function_info,
+        _: *mut duckdb_aggregate_state,
+        _: *mut duckdb_aggregate_state,
+        _: idx_t,
+    ) {
+    }
+    unsafe extern "C" fn dummy_finalize(
+        _: duckdb_function_info,
+        _: *mut duckdb_aggregate_state,
+        _: duckdb_vector,
+        _: idx_t,
+        _: idx_t,
+    ) {
+    }
+
+    fn complete_overload(params: &[TypeId]) -> AggregateOverloadBuilder {
+        let mut b = AggregateOverloadBuilder::new()
+            .state_size(dummy_size)
+            .init(dummy_init)
+            .update(dummy_update)
+            .combine(dummy_combine)
+            .finalize(dummy_finalize);
+        for &p in params {
+            b = b.param(p);
+        }
+        b
+    }
+
+    #[test]
+    fn offline_accessors_and_validation_cover_set_overloads() {
+        let empty = AggregateFunctionSetBuilder::new("my_agg");
+        assert_eq!(empty.overload_count(), 0);
+        assert_eq!(empty.overload_param_types(), Vec::<Vec<TypeId>>::new());
+        assert!(empty.validate_offline().is_err());
+
+        let valid = AggregateFunctionSetBuilder::new("my_agg")
+            .returns(TypeId::BigInt)
+            .overload(complete_overload(&[TypeId::BigInt]))
+            .overload(complete_overload(&[TypeId::BigInt, TypeId::Double]));
+        assert_eq!(valid.overload_count(), 2);
+        assert_eq!(
+            valid.overload_param_types(),
+            vec![vec![TypeId::BigInt], vec![TypeId::BigInt, TypeId::Double],]
+        );
+        assert!(valid.validate_offline().is_ok());
+
+        let bad_type = AggregateFunctionSetBuilder::new("my_agg")
+            .returns(TypeId::BigInt)
+            .overload(complete_overload(&[TypeId::List]));
+        assert!(bad_type.validate_offline().is_err());
     }
 }

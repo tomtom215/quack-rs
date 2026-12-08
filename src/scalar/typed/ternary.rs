@@ -120,19 +120,32 @@ impl ScalarFunctionBuilder {
                 // SAFETY: three parameters were declared, so all three columns
                 // exist with the types named at registration.
                 let (a, b, c) = unsafe { (chunk.reader(0), chunk.reader(1), chunk.reader(2)) };
-                for row in 0..chunk.size() {
-                    // SAFETY: `row` is within the chunk.
-                    if unsafe { a.is_valid(row) && b.is_valid(row) && c.is_valid(row) } {
-                        // SAFETY: the columns' types were declared as `A`, `B`
-                        // and `C`.
+                let row_count = chunk.size();
+                if a.all_valid() && b.all_valid() && c.all_valid() {
+                    for row in 0..row_count {
+                        // SAFETY: all three columns were declared as `A`, `B`, `C`
+                        // and have no NULLs.
                         let value =
                             unsafe { f(A::read(&a, row), B::read(&b, row), C::read(&c, row)) }
                                 .map_err(|e| user_error(&e))?;
                         // SAFETY: the result vector's type was declared as `R`.
                         unsafe { R::write(writer, row, value) };
-                    } else {
-                        // SAFETY: `row` is within the output vector.
-                        unsafe { writer.set_null(row) };
+                    }
+                } else {
+                    for row in 0..row_count {
+                        // SAFETY: `row` is within the chunk.
+                        if unsafe { a.is_valid(row) && b.is_valid(row) && c.is_valid(row) } {
+                            // SAFETY: the columns' types were declared as `A`, `B`
+                            // and `C`.
+                            let value =
+                                unsafe { f(A::read(&a, row), B::read(&b, row), C::read(&c, row)) }
+                                    .map_err(|e| user_error(&e))?;
+                            // SAFETY: the result vector's type was declared as `R`.
+                            unsafe { R::write(writer, row, value) };
+                        } else {
+                            // SAFETY: `row` is within the output vector.
+                            unsafe { writer.set_null(row) };
+                        }
                     }
                 }
                 Ok(())

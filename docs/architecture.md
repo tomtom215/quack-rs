@@ -61,9 +61,14 @@ quack_rs
 ├── expression       Expression — bound expression inspection / constant folding (requires `duckdb-1-5`)
 ├── file_system      FileSystem, FileHandle, FileOpenOptions, FileFlag — DuckDB virtual file system (requires `duckdb-1-5`)
 ├── instance_cache   InstanceCache — shared database instance cache (requires `duckdb-1-5`)
+├── log_storage      LogStorageBuilder, LogEntry — custom log storage registration (requires `duckdb-1-5`)
 ├── selection_vector SelectionVector — zero-copy row-index selection vectors (requires `duckdb-1-5`)
 ├── replacement_scan ReplacementScanBuilder — SELECT * FROM 'file.xyz' patterns
-├── query            QueryResult, PreparedStatement, OwnedConnection — running SQL from inside an extension
+├── database         OwnedDatabase — RAII wrapper for duckdb_database (`duckdb_open` / `duckdb_open_ext` / `duckdb_close`)
+├── profiling        ProfilingInfo — query profiling tree and metrics inspection
+├── task_state       TaskState — cooperative DuckDB task scheduler execution
+├── query            QueryResult, PreparedStatement, PendingResult, OwnedConnection — running SQL from inside an extension
+├── v2               Opt-in DuckDB 2.0 C API v2 entry point, error/string/handle wrappers, and static descriptor v2 (requires `capi-v2-unstable`)
 ├── data_chunk       DataChunk — ergonomic wrapper for duckdb_data_chunk
 ├── value            Value — RAII wrapper for duckdb_value with typed extraction
 ├── vector
@@ -83,6 +88,7 @@ quack_rs
 │   └── null_handling NullHandling — NULL propagation behaviour
 ├── datetime         Date, Time, TimeTz, Timestamp, Decimal — calendar conversions for temporal types
 ├── table_description TableDescription — table metadata queries (column_count/column_type need `duckdb-1-5`)
+├── sql_ident        SQL function and macro parameter name validation + keyword tables
 ├── sql_macro        SqlMacro — SQL macro registration (scalar and table macros)
 ├── interval         DuckInterval, interval_to_micros (checked + saturating)
 ├── config           DbConfig — RAII wrapper for duckdb_config
@@ -90,15 +96,9 @@ quack_rs
 ├── secrets          SecretsManager, SecretEntry, DuckDbSecretInfo — credential handling
 ├── tls              TlsConfigProvider, TlsVersion — type-erased TLS configuration provider
 ├── warning          ExtensionWarning, WarningSeverity, WarningCollector — structured security warnings
-├── validate         Validation utilities for community extension compliance
-├── scaffold         Project scaffolding for DuckDB Rust extensions
-├── prelude          Convenience re-exports for common extension development
-└── testing
-    ├── harness          AggregateTestHarness<S> — pure-Rust aggregate testing
-    ├── mock_vector      MockVectorReader, MockVectorWriter, MockDuckValue
-    ├── mock_registrar   MockRegistrar, CastRecord — registration verification
-    └── in_memory_db     InMemoryDb — real DuckDB for SQL-level tests (requires `bundled-test` or `bundled-test-prebuilt`)
+└── prelude          Convenience re-exports for common extension development
 ```
+(Non-SDK tooling — `validate`, `scaffold`, `testing`, `append_metadata`, and `quack_scaffold` — lives in the companion workspace crate `crates/quack-rs-tools`.)
 
 ### Module responsibilities
 
@@ -137,10 +137,15 @@ quack_rs
 | `expression` | `Expression` — inspect/constant-fold scalar-function argument expressions at bind time (requires `duckdb-1-5`) | Yes |
 | `file_system` | `FileSystem`, `FileHandle`, `FileOpenOptions`, `FileFlag` — read/write via DuckDB's virtual file system (requires `duckdb-1-5`) | Yes |
 | `instance_cache` | `InstanceCache` — share one database instance across opens of the same path (requires `duckdb-1-5`) | Yes |
+| `log_storage` | `LogStorageBuilder`, `LogEntry` — custom log storage registration with duplicate-name double-free guard (requires `duckdb-1-5`) | Yes |
 | `selection_vector` | `SelectionVector` — allocate/fill zero-copy row-index vectors (requires `duckdb-1-5`) | Yes |
 | `table_description` | `TableDescription` — query a table's column names and defaults at runtime; `column_count` and `column_type` need `duckdb-1-5` | Yes |
 | `replacement_scan` | `ReplacementScanBuilder` — `SELECT * FROM 'file.xyz'` registration | Yes |
-| `query` | `QueryResult`, `PreparedStatement`, `OwnedConnection` — RAII handles for running SQL from inside an extension | Yes |
+| `database` | `OwnedDatabase` — RAII wrapper for `duckdb_database` (`duckdb_open` / `duckdb_open_ext` / `duckdb_close`) | Yes |
+| `profiling` | `ProfilingInfo` — query profiling tree and metrics inspection | Yes |
+| `task_state` | `TaskState` — cooperative DuckDB task scheduler execution | Yes |
+| `query` | `QueryResult`, `PreparedStatement`, `PendingResult`, `OwnedConnection` — RAII handles for running SQL from inside an extension | Yes |
+| `v2` | Opt-in DuckDB 2.0 C API v2 entry point, error/string/handle wrappers, and static extension descriptor v2 (requires `capi-v2-unstable`) | Yes |
 | `data_chunk` | `DataChunk` — safe access to a `duckdb_data_chunk`'s vectors and metadata | Yes |
 | `value` | `Value` — RAII wrapper for `duckdb_value` with typed extraction (`display_string`, `time_ns`, `as_time_ns` need `duckdb-1-5`) | Yes |
 | `vector::reader` | Typed reads with correct alignment and boolean semantics | Yes |
@@ -159,17 +164,12 @@ quack_rs
 | `config` | `DbConfig` — RAII wrapper for `duckdb_config` | Yes |
 | `interval` | Fixed-point microsecond arithmetic with overflow detection | No |
 | `error` | `std::error::Error` + `CString` conversion | No |
+| `sql_ident` | SQL function and macro parameter name validation + DuckDB keyword tables | No |
 | `sql_macro` | `SqlMacro` — register scalar and table SQL macros via `CREATE MACRO` | Yes |
 | `secrets` | `SecretsManager`, `SecretEntry`, `DuckDbSecretInfo` — credential handling for extensions (reads `duckdb_secrets()` through `query`) | Yes |
 | `tls` | `TlsConfigProvider`, `TlsVersion` — type-erased TLS configuration provider for HTTP-capable extensions | No |
 | `warning` | `ExtensionWarning`, `WarningSeverity`, `WarningCollector` — structured security warnings | No |
-| `validate` | Validation utilities for community extension compliance (names, SPDX, semver, etc.) | No |
-| `scaffold` | Project scaffolding — generates the full file set for a DuckDB Rust extension | No |
 | `prelude` | Convenience re-exports for the most commonly used items | No |
-| `testing::harness` | Simulate DuckDB aggregate lifecycle in pure Rust | No |
-| `testing::mock_vector` | In-memory `MockVectorReader` / `MockVectorWriter` for callback testing | No |
-| `testing::mock_registrar` | `MockRegistrar` — records registrations without a DuckDB connection | No |
-| `testing::in_memory_db` | `InMemoryDb` — real DuckDB for SQL-level tests (requires `bundled-test` or `bundled-test-prebuilt`) | Yes |
 
 ---
 
@@ -472,9 +472,8 @@ values, renamed symbols, or a shifted unstable region.
 functions) is unchanged across all of them. The unstable region differs between
 releases and is checked at load by the ABI guard (`abi.rs`). `libduckdb-sys` numbers
 DuckDB 2.0.0 `1.20000.0` (the crate version is `1.(10000·major + 100·minor + patch).N`),
-which the range admits. That release was published on 2026-10-22 and declares
-`rust-version` 1.88, so a Rust 1.86 build stays on `1.10506.x` under MSRV-aware
-resolution.
+which the range admits. Those bindings declare `rust-version` 1.88, matching quack-rs's 1.88.0 MSRV
+(`resolver = "3"`).
 
 The upper bound was `<2` until 0.19, which did not exclude the DuckDB 2.0 bindings and
 admitted every later one. It is now `<1.20100`, the DuckDB 2.1 bindings, because the
@@ -557,5 +556,5 @@ The original reason no longer holds: `duckdb-loadable-macros` 1.20000.1 uses
 2026-10-29 against the published crate). The decision stands for other reasons.
 The macro's host crate wraps only scalar and table functions; quack-rs wraps
 more function kinds; it guards callbacks against panics and checks the C API
-layout at load; and it stays on the stable C API v1. The macros crate also has
-a `neo` feature that emits the C API v2 entry point, which quack-rs does not.
+layout at load; and it defaults to the stable C API v1 (with an opt-in C API v2 scaffold,
+`v2_entry_point!`, behind `capi-v2-unstable`).

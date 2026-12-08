@@ -6,7 +6,7 @@
 //! Benchmarks for interval conversion utilities.
 //!
 //! Run with: `cargo bench`
-#![allow(missing_docs)]
+#![allow(missing_docs, reason = "criterion benchmark binary is not public API")]
 use criterion::{criterion_group, criterion_main, Criterion};
 use quack_rs::interval::{interval_to_micros, interval_to_micros_saturating, DuckInterval};
 use std::hint::black_box;

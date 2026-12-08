@@ -134,7 +134,7 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends python3-yaml make git
-      - run: cargo test --all-targets
+      - run: cargo test --workspace --all-targets
         env:
           QUACK_REQUIRE_TOOLS: ${{ runner.os == 'Linux' && '1' || '' }}
       # Every other job builds tests in debug or with the repository's release
@@ -145,7 +145,7 @@ jobs:
       # and every aggregate state was lost; four existing unit tests fail that
       # way, and only this build runs them so.
       - name: Unit tests with 16 codegen units and no fat LTO
-        run: cargo test --release --lib --features duckdb-1-5-4
+        run: cargo test -p quack-rs --release --lib --features duckdb-2-0,capi-v2-unstable
         env:
           CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
           CARGO_PROFILE_RELEASE_LTO: "false"
@@ -154,7 +154,9 @@ jobs:
       # rustdoc were never compiled by CI -- and for an SDK the rustdoc is the
       # product. Linux only: doctests are platform-independent here.
       - if: runner.os == 'Linux'
-        run: cargo test --doc --features duckdb-1-5-4
+        run: |
+          cargo test --workspace --doc --features duckdb-2-0
+          cargo test -p quack-rs --doc --features capi-v2-unstable
 
   test-bundled:
     name: Test bundled-test (${{ matrix.os }})
@@ -176,22 +178,22 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       # --no-fail-fast: cargo otherwise stops at the first failing test
       # binary, hiding failures in the ones after it.
-      - run: cargo test --all-targets --features bundled-test --no-fail-fast
+      - run: cargo test -p quack-rs-tools --all-targets --features bundled-test --no-fail-fast
       # Formerly release.yml's `test · <OS>` command (release.yml now runs this
       # whole workflow as its gate instead). Without it, nothing ran
-      # the `duckdb-1-5*` tests against a real DuckDB on macOS or Windows
+      # the `duckdb-1-5*` / `duckdb-2-0` tests against a real DuckDB on macOS or Windows
       # before a tag, and v0.18.0's first tag failed on Windows while main was
       # green (LESSONS.md, "Why macOS looked different", is the first time this
       # happened). The extra quack-rs features leave the duckdb/libduckdb-sys
       # features unchanged, so the DuckDB built by the step above is reused.
       - name: Test --all-features
         if: ${{ !cancelled() }}
-        run: cargo test --all-targets --all-features --no-fail-fast
+        run: cargo test -p quack-rs-tools --all-targets --all-features --no-fail-fast
 
   # Exercises the `bundled-test-prebuilt` path: link a pre-built libduckdb
-  # instead of compiling DuckDB from C++ source. Combined with duckdb-1-5-4 this
-  # is also the only job that runs the DuckDB 1.5.x FFI wrapper tests (appender,
-  # selection_vector, instance_cache, ...) against a real DuckDB runtime.
+  # instead of compiling DuckDB from C++ source. Combined with duckdb-2-0 this
+  # runs the DuckDB 1.5.x / 2.0.x FFI wrapper tests (appender,
+  # selection_vector, instance_cache, log_storage, ...) against a real DuckDB runtime.
   # Linux only — the pre-built release archive is published per-platform.
   test-bundled-prebuilt:
     name: Test bundled-test-prebuilt (prebuilt libduckdb)
@@ -214,7 +216,7 @@ jobs:
         # libduckdb one release older than the bindings it was generating.
         # scripts/fetch-duckdb.sh picks the release's asset (1.x and 2.x name
         # them differently); the test shim is generated from the
-        # duckdb_extension.h both ship (build.rs).
+        # duckdb_extension.h both ship (crates/quack-rs-tools/build.rs).
         run: |
           set -euo pipefail
           DUCKDB_TAG=$(scripts/duckdb-version-from-lock.sh)
@@ -227,30 +229,54 @@ jobs:
           # by libduckdb-sys does not propagate to this downstream test binary).
           DUCKDB_LIB_DIR: ${{ runner.temp }}/libduckdb
           LD_LIBRARY_PATH: ${{ runner.temp }}/libduckdb
-        run: cargo test --all-targets --features bundled-test-prebuilt,duckdb-1-5-4
+        run: cargo test -p quack-rs-tools --all-targets --features bundled-test-prebuilt,duckdb-2-0
+      # A build made with QUACK_RS_REQUIRE_STRICT_ABI=1 applies AbiPolicy::Strict
+      # at every entry point (F-06, AUDIT.md section 17). The two files expect
+      # every policy to be refused in such a build, so this run fails if the
+      # setting stops taking effect. It recompiles quack-rs (the variable is a
+      # rerun-if-env-changed input), not DuckDB.
+      - name: A strict-only build refuses every permissive policy
+        env:
+          DUCKDB_LIB_DIR: ${{ runner.temp }}/libduckdb
+          LD_LIBRARY_PATH: ${{ runner.temp }}/libduckdb
+          QUACK_RS_REQUIRE_STRICT_ABI: "1"
+        run: |
+          cargo test -p quack-rs --features duckdb-2-0 --test engine_identity
+          cargo test -p quack-rs-tools --features bundled-test-prebuilt,duckdb-2-0 --test abi_policy_enforced
       # Every Rust block in book/src and README.md, compiled as a doctest
       # against this checkout (and run, unless marked `no_run`). Before this,
       # no CI job compiled the book's examples. (`mdbook test -L target/...`
       # is not a substitute: it passes no `--extern`, so under edition 2021
       # every `use quack_rs::...` is unresolved.)
+      #
+      # Derive libduckdb from book/doctest/Cargo.lock (not root Cargo.lock) so
+      # a Dependabot PR bumping book/doctest never links mismatched bindings.
       - name: Book and README code blocks
-        env:
-          DUCKDB_LIB_DIR: ${{ runner.temp }}/libduckdb
-          LD_LIBRARY_PATH: ${{ runner.temp }}/libduckdb
-        run: cargo test --doc --manifest-path book/doctest/Cargo.toml
-      # `tests/ffi_roundtrip.rs` is `#![cfg(feature = "_duckdb-testing")]`, so
-      # the plain `clippy` job compiles it away to nothing and never lints the
+        run: |
+          set -euo pipefail
+          ROOT_TAG=$(scripts/duckdb-version-from-lock.sh)
+          BOOK_TAG=$(scripts/duckdb-version-from-lock.sh book/doctest/Cargo.lock)
+          if [ "$BOOK_TAG" = "$ROOT_TAG" ]; then
+            BOOK_LIB="${{ runner.temp }}/libduckdb"
+          else
+            BOOK_LIB="${{ runner.temp }}/libduckdb-book"
+            scripts/fetch-duckdb.sh "$BOOK_TAG" lib "$BOOK_LIB"
+          fi
+          DUCKDB_LIB_DIR="$BOOK_LIB" LD_LIBRARY_PATH="$BOOK_LIB" \
+            cargo test --doc --manifest-path book/doctest/Cargo.toml
+      # `crates/quack-rs-tools/tests/ffi_roundtrip.rs` is `#![cfg(feature = "_duckdb-testing")]`,
+      # so the plain `clippy` job compiles it away to nothing and never lints the
       # largest test file in the repo. Lint it where it is actually built.
       #
       # The env block is repeated rather than shared: `build.rs` needs
-      # DUCKDB_LIB_DIR to find `duckdb.hpp` for the C++ shim on *every*
+      # DUCKDB_LIB_DIR to find `duckdb_extension.h` for the test shim on *every*
       # invocation, clippy included, and a step without it panics in the build
       # script before clippy ever runs.
       - name: Clippy (including the end-to-end tests)
         env:
           DUCKDB_LIB_DIR: ${{ runner.temp }}/libduckdb
           LD_LIBRARY_PATH: ${{ runner.temp }}/libduckdb
-        run: cargo clippy --all-targets --features bundled-test-prebuilt,duckdb-1-5-4 -- -D warnings
+        run: cargo clippy -p quack-rs-tools --all-targets --features bundled-test-prebuilt,duckdb-2-0 -- -D warnings
 
   test-older-engines:
     # Every other test job runs against the DuckDB release Cargo.lock pins
@@ -290,9 +316,12 @@ jobs:
           - engine: v1.5.4
             crate: 1.10504.0
             features: bundled-test-prebuilt,duckdb-1-5-4
-          # The release Cargo.lock pinned until it moved to v1.5.6.
+          # The releases before Cargo.lock moved to v2.0.1.
           - engine: v1.5.5
             crate: 1.10505.0
+            features: bundled-test-prebuilt,duckdb-1-5-4
+          - engine: v1.5.6
+            crate: 1.10506.1
             features: bundled-test-prebuilt,duckdb-1-5-4
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -325,25 +354,18 @@ jobs:
           DUCKDB_LIB_DIR: ${{ runner.temp }}/libduckdb
           LD_LIBRARY_PATH: ${{ runner.temp }}/libduckdb
           FEATURES: ${{ matrix.features }}
-        run: cargo test --all-targets --features "$FEATURES"
+        run: cargo test -p quack-rs-tools --all-targets --features "$FEATURES"
 
   test-duckdb-2-0:
     # The whole live suite against each DuckDB 2.0 release, with that release's
     # own bindings: v2.0.0 with `libduckdb-sys` / `duckdb` 1.20000.1 (their
     # bundled C API headers are byte-identical to the v2.0.0 tag's), and v2.0.1
-    # with 1.20001.0, the exact pair a fresh `cargo update` resolves today
-    # (QRS-005, AUDIT.md section 16). Separate from `test-older-engines` only
-    # because Cargo.lock stays on the 1.5.6 bindings: the 2.0 bindings need
-    # Rust 1.88.
+    # with 1.20001.0 (the root Cargo.lock target). On v2.0.1 this also compiles
+    # and live-loads a `capi-v2-unstable` extension into the v2.0.1 CLI.
     #
     # 1.20000.1, not 1.20000.0: the .0 release's bundled engine reports itself
     # as "v2.0.0-dev88614" (`pragma_version.cpp`), which the ABI check refuses
-    # as unverifiable, so every `bundled-test` job on .0 failed. A fresh
-    # `cargo update` selects .1, so .1 is what a user gets.
-    #
-    # Besides the live suite this runs what the other jobs run on the 1.5.6
-    # bindings and nothing else covers on the 2.0 ones: clippy, rustdoc and the
-    # doctests. (`test-bundled-duckdb-2-0` covers the source-build path.)
+    # as unverifiable, so every `bundled-test` job on .0 failed.
     name: Test against DuckDB ${{ matrix.duckdb }}
     runs-on: ubuntu-24.04
     timeout-minutes: 60
@@ -383,29 +405,80 @@ jobs:
         env:
           DUCKDB_LIB_DIR: ${{ runner.temp }}/libduckdb
           LD_LIBRARY_PATH: ${{ runner.temp }}/libduckdb
-        run: cargo test --all-targets --features bundled-test-prebuilt,duckdb-1-5-4
+        run: cargo test -p quack-rs-tools --all-targets --features bundled-test-prebuilt,duckdb-2-0
       - name: Doctests
         env:
           DUCKDB_LIB_DIR: ${{ runner.temp }}/libduckdb
           LD_LIBRARY_PATH: ${{ runner.temp }}/libduckdb
-        run: cargo test --doc --features bundled-test-prebuilt,duckdb-1-5-4
+        run: cargo test --workspace --doc --features duckdb-2-0
       - name: Clippy
         run: |
-          cargo clippy --all-targets -- -D warnings
-          cargo clippy --all-targets --features duckdb-1-5-4 -- -D warnings
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo clippy --workspace --all-targets --features duckdb-2-0 -- -D warnings
       - name: Rustdoc
-        run: RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --features duckdb-1-5-4
+        run: RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --features duckdb-2-0
+      - name: C API v2 scaffold checks and live DuckDB v2.0.1 load probe
+        if: matrix.duckdb == 'v2.0.1'
+        run: |
+          set -euo pipefail
+          cargo test -p quack-rs --all-targets --all-features
+          cargo test -p quack-rs --doc --all-features
+          cargo clippy -p quack-rs --all-targets --all-features -- -D warnings
+          RUSTDOCFLAGS="-D warnings" cargo doc -p quack-rs --no-deps --all-features
+          cargo build --release -p quack-rs-tools --bin append_metadata
+          scripts/fetch-duckdb.sh v2.0.1 cli "$RUNNER_TEMP/duckdb-v2-cli"
+          mkdir -p /tmp/v2_probe/src
+          cat > /tmp/v2_probe/Cargo.toml <<EOF
+          [package]
+          name = "v2_probe"
+          version = "0.1.0"
+          edition = "2021"
 
-  # DuckDB 2.0 compiled from source (`bundled-test`), on the 2.0 bindings. The
-  # path a contributor takes with no libduckdb on hand, and the one the
-  # prebuilt job above does not touch. Informational (`continue-on-error`, and
-  # so outside `ci-ok`) until it has a run history: a C++ build of DuckDB is
-  # slow, and a failure here has so far been the bindings' own build, not
-  # quack-rs.
+          [lib]
+          crate-type = ["cdylib"]
+
+          [dependencies]
+          quack-rs = { path = "$(pwd)", features = ["capi-v2-unstable"] }
+          libduckdb-sys = { version = "=1.20001.0", default-features = false, features = ["loadable-extension"] }
+
+          [profile.release]
+          opt-level = 1
+          panic = "unwind"
+
+          [workspace]
+          EOF
+          cat > /tmp/v2_probe/src/lib.rs <<'EOF'
+          use quack_rs::v2::{library_version, ContextHandle, ExtensionHandle, V2Error};
+
+          fn register(_ext: ExtensionHandle<'_>, ctx: ContextHandle<'_>) -> Result<(), V2Error> {
+              let _factory = ctx.factory()?;
+              // SAFETY: `register` runs only after `init_extension_v2` initialised the V2 table.
+              let ver = unsafe { library_version() }?;
+              if ver.is_empty() {
+                  return Err(V2Error::api("empty library_version"));
+              }
+              Ok(())
+          }
+
+          quack_rs::v2_entry_point!(v2_probe_init_c_api_v2, |ext, ctx| register(ext, ctx));
+          EOF
+          (cd /tmp/v2_probe && cargo build --release)
+          ./target/release/append_metadata \
+            /tmp/v2_probe/target/release/libv2_probe.so \
+            /tmp/v2_probe/v2_probe.duckdb_extension \
+            --abi-type C_STRUCT_UNSTABLE --extension-version v0.1.0 \
+            --duckdb-version v2.0.1 --platform linux_amd64 --dump
+          out=$("$RUNNER_TEMP/duckdb-v2-cli/duckdb" -unsigned -csv -noheader -c \
+            "LOAD '/tmp/v2_probe/v2_probe.duckdb_extension'; SELECT 42;")
+          test "$out" = "42" || { echo "::error::v2 probe expected 42, got '$out'"; exit 1; }
+
+  # DuckDB 2.0.1 compiled from source (`bundled-test`), on the 1.20001.0 bindings.
+  # The path a contributor takes with no libduckdb on hand, and the one the
+  # prebuilt job above does not touch. Blocking since 0.21.0 now that root
+  # Cargo.lock targets 1.20001.0.
   test-bundled-duckdb-2-0:
-    name: Test bundled-test on the DuckDB 2.0 bindings (informational)
+    name: Test bundled-test on DuckDB 2.0.1 (1.20001.0)
     runs-on: ubuntu-24.04
-    continue-on-error: true
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -416,7 +489,7 @@ jobs:
           toolchain: 1.99.1
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          # The 1.20000 bindings unpack DuckDB's sources into target/duckdb-sources/,
+          # The 1.2000x bindings unpack DuckDB's sources into target/duckdb-sources/,
           # outside the directories the cache keeps for a build script; a restored
           # target/ then holds the build record without the sources, and the build
           # script (run 705, run 711) stops with "neither duckdb_extension.h nor
@@ -424,17 +497,16 @@ jobs:
           # from scratch each time.
           cache-targets: "false"
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: Pin the DuckDB 2.0 bindings
+      - name: Verify Cargo.lock targets DuckDB 2.0.1 bindings
         run: |
           set -euo pipefail
-          cargo update -p duckdb --precise 1.20000.1
           DUCKDB_TAG=$(scripts/duckdb-version-from-lock.sh)
-          test "$DUCKDB_TAG" = "v2.0.0" || { echo "::error::bindings are ${DUCKDB_TAG}, not v2.0.0"; exit 1; }
+          test "$DUCKDB_TAG" = "v2.0.1" || { echo "::error::bindings are ${DUCKDB_TAG}, not v2.0.1"; exit 1; }
       - name: Test
-        run: cargo test --features bundled-test,duckdb-1-5-4 --lib --test ffi_roundtrip
+        run: cargo test -p quack-rs-tools --features bundled-test,duckdb-2-0 --lib --test ffi_roundtrip
 
   test-duckdb-1-5:
-    name: Test duckdb-1-5 / duckdb-1-5-3 / duckdb-1-5-4 features
+    name: Test feature matrix (duckdb-1-5 .. capi-v2-unstable)
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -447,12 +519,16 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - run: cargo test --all-targets --features duckdb-1-5
-      - run: cargo clippy --all-targets --features duckdb-1-5 -- -D warnings
-      - run: cargo test --all-targets --features duckdb-1-5-3
-      - run: cargo clippy --all-targets --features duckdb-1-5-3 -- -D warnings
-      - run: cargo test --all-targets --features duckdb-1-5-4
-      - run: cargo clippy --all-targets --features duckdb-1-5-4 -- -D warnings
+      - run: cargo test -p quack-rs --all-targets --features duckdb-1-5
+      - run: cargo clippy -p quack-rs --all-targets --features duckdb-1-5 -- -D warnings
+      - run: cargo test -p quack-rs --all-targets --features duckdb-1-5-3
+      - run: cargo clippy -p quack-rs --all-targets --features duckdb-1-5-3 -- -D warnings
+      - run: cargo test -p quack-rs --all-targets --features duckdb-1-5-4
+      - run: cargo clippy -p quack-rs --all-targets --features duckdb-1-5-4 -- -D warnings
+      - run: cargo test -p quack-rs --all-targets --features duckdb-2-0
+      - run: cargo clippy -p quack-rs --all-targets --features duckdb-2-0 -- -D warnings
+      - run: cargo test -p quack-rs --all-targets --features capi-v2-unstable
+      - run: cargo clippy -p quack-rs --all-targets --features capi-v2-unstable -- -D warnings
 
   wasm:
     name: WASM (wasm32-unknown-emscripten)
@@ -473,8 +549,9 @@ jobs:
       # loadable-extension mode libduckdb-sys is headers-only, so `cargo check`
       # needs no emscripten toolchain. `--all-targets` is intentionally avoided —
       # it would pull the bundled-DuckDB test path, which requires em++.
-      - run: cargo check --lib --target wasm32-unknown-emscripten
-      - run: cargo check --lib --features duckdb-1-5-4 --target wasm32-unknown-emscripten
+      - run: cargo check -p quack-rs --lib --target wasm32-unknown-emscripten
+      - run: cargo check -p quack-rs --lib --features duckdb-2-0 --target wasm32-unknown-emscripten
+      - run: cargo check -p quack-rs --lib --features capi-v2-unstable --target wasm32-unknown-emscripten
       # Checking is not running. wasm32 is the one 32-bit target quack-rs
       # supports, and the 32-bit size limits (`vector::ops::MAX_CAPACITY`,
       # `ListBuilder`'s reservation, the Arrow row-count bound) only take their
@@ -513,8 +590,9 @@ jobs:
         run: |
           set -euo pipefail
           source "$RUNNER_TEMP/emsdk/emsdk_env.sh"
-          cargo test --lib --target wasm32-unknown-emscripten
-          cargo test --lib --features duckdb-1-5-4 --target wasm32-unknown-emscripten
+          cargo test -p quack-rs --lib --target wasm32-unknown-emscripten
+          cargo test -p quack-rs --lib --features duckdb-2-0 --target wasm32-unknown-emscripten
+          cargo test -p quack-rs --lib --features capi-v2-unstable --target wasm32-unknown-emscripten
 
   clippy:
     name: Clippy
@@ -531,7 +609,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo clippy --workspace --all-targets -- -D warnings
 
   # Informational early-warning for clippy lints graduating to stable.
   # `beta` becomes `stable` ~6 weeks later, so a failure here gives a heads-up
@@ -554,9 +632,10 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       # `+beta` for the same reason as the MSRV job above: without it this ran
       # stable clippy and duplicated the `clippy` job.
-      - run: cargo +beta clippy --all-targets --features duckdb-1-5-4 -- -D warnings
-      # The end-to-end tests (`tests/ffi_roundtrip.rs` and the `live_tests`
-      # modules) only compile with `bundled-test-prebuilt`, so the run above
+      - run: cargo +beta clippy --workspace --all-targets --features duckdb-2-0 -- -D warnings
+      - run: cargo +beta clippy -p quack-rs --all-targets --all-features -- -D warnings
+      # The end-to-end tests (`crates/quack-rs-tools/tests/ffi_roundtrip.rs` and
+      # `live_unit`) only compile with `bundled-test-prebuilt`, so the run above
       # never lints them: beta's `assert_is_empty` fired on four of them while
       # this job stayed green. Lint them too, against the same pre-built
       # libduckdb (version derived from Cargo.lock) as `test-bundled-prebuilt`.
@@ -570,7 +649,7 @@ jobs:
         env:
           DUCKDB_LIB_DIR: ${{ runner.temp }}/libduckdb
           LD_LIBRARY_PATH: ${{ runner.temp }}/libduckdb
-        run: cargo +beta clippy --all-targets --features bundled-test-prebuilt,duckdb-1-5-4 -- -D warnings
+        run: cargo +beta clippy -p quack-rs-tools --all-targets --features bundled-test-prebuilt,duckdb-2-0 -- -D warnings
 
   # Informational: the current stable Rust, whatever rust-toolchain.toml pins.
   # Every blocking job builds with the pinned release, so a new stable cannot
@@ -601,10 +680,11 @@ jobs:
       - name: The stable release this run checks
         run: rustc +stable --version
       - run: cargo +stable fmt -- --check
-      - run: cargo +stable clippy --all-targets -- -D warnings
-      - run: cargo +stable clippy --all-targets --features duckdb-1-5-4 -- -D warnings
-      - run: cargo +stable doc --no-deps --features duckdb-1-5-4
-      - run: cargo +stable test --lib --features duckdb-1-5-4
+      - run: cargo +stable clippy --workspace --all-targets -- -D warnings
+      - run: cargo +stable clippy --workspace --all-targets --features duckdb-2-0 -- -D warnings
+      - run: cargo +stable clippy -p quack-rs --all-targets --all-features -- -D warnings
+      - run: cargo +stable doc --workspace --no-deps --features duckdb-2-0
+      - run: cargo +stable test --workspace --lib --features duckdb-2-0
 
   fmt:
     name: Format
@@ -634,27 +714,27 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      # --features duckdb-1-5-4 (implies duckdb-1-5-3, which implies
-      # duckdb-1-5) rather than --all-features, which would compile DuckDB
-      # from source.
-      - run: cargo doc --no-deps --features duckdb-1-5-4
+      # --features duckdb-2-0 (implies duckdb-1-5-4..duckdb-1-5) for the
+      # workspace, plus --all-features on quack-rs (adding capi-v2-unstable)
+      # without compiling DuckDB from source.
+      - run: cargo doc --workspace --no-deps --features duckdb-2-0
         env:
           RUSTDOCFLAGS: "-D warnings"
-      # The `_duckdb-testing` items (`testing::InMemoryDb`), which nothing else
-      # documents. This gives quack-rs the same cfg set as --all-features
-      # without compiling DuckDB (the step below proves no `src/` item depends
-      # on `bundled-test*`, the only features it leaves out). Until November
-      # 2026 `test-bundled` ran `cargo doc --all-features` for this, about ten
-      # minutes of compiling DuckDB's C++ on every cold run.
+      - run: cargo doc -p quack-rs --no-deps --all-features
+        env:
+          RUSTDOCFLAGS: "-D warnings"
+      # The `_duckdb-testing` items (`quack_rs_tools::testing::InMemoryDb`),
+      # which nothing else documents. This gives quack-rs-tools the same cfg
+      # set as --all-features without compiling DuckDB.
       - name: Rustdoc of the testing helpers (the --all-features cfg set, without DuckDB)
-        run: cargo doc --no-deps --features _duckdb-testing,duckdb-1-5-4
+        run: cargo doc -p quack-rs-tools --no-deps --features _duckdb-testing,duckdb-2-0
         env:
           RUSTDOCFLAGS: "-D warnings"
       - name: No src/ item is gated on the bundled-test features
         run: |
           set -euo pipefail
           # grep exits 1 on no match, which is the passing case here.
-          if hits=$(grep -rnE 'feature *= *"bundled-test' src); then
+          if hits=$(grep -rnE 'feature *= *"bundled-test' src crates/quack-rs-tools/src); then
             echo "::error::src/ has items gated on bundled-test*, which the rustdoc step above does not enable:"
             echo "$hits"
             exit 1
@@ -662,7 +742,7 @@ jobs:
           echo "no src/ item is gated on bundled-test or bundled-test-prebuilt"
       # A dependent crate documents quack-rs with *its* feature set, usually
       # the default one, where a link to a feature-gated item is broken.
-      - run: cargo doc --no-deps
+      - run: cargo doc --workspace --no-deps
         env:
           RUSTDOCFLAGS: "-D warnings"
       # The book's changelog page is a mirror of CHANGELOG.md. Kept by hand it
@@ -712,7 +792,7 @@ jobs:
         run: python3 scripts/check-pitfalls-parity.py
 
   msrv:
-    name: MSRV (1.86.0)
+    name: MSRV (1.88.0)
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -721,32 +801,16 @@ jobs:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
         with:
-          toolchain: "1.86.0"
+          toolchain: "1.88.0"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      # `+1.86.0` is not optional, for the same reason the `nightly` and `miri`
-      # jobs below use `+nightly`: `rust-toolchain.toml` pins the toolchain
-      # (`channel`), and a rustup toolchain file overrides the default this
-      # action sets. A bare `cargo check` here runs the pinned release and tests
-      # nothing -- the MSRV gate was inert. This matches `cargo +1.86.0 check`
-      # in CONTRIBUTING.
-      #
-      # Against what a 1.86.0 user's Cargo resolves, not the committed
-      # Cargo.lock: that carries the newest compatible releases, and
-      # `libduckdb-sys` 1.10506.1 (which moved off `zip` 6, RUSTSEC-2026-0367 /
-      # -0368 / -0369) declares `rust-version` 1.88. The rust-version-aware
-      # fallback picks the newest release each dependency has for 1.86.0
-      # (libduckdb-sys 1.10506.0 today), which is what the MSRV promises a
-      # dependant.
-      - name: Resolve dependencies for 1.86.0
-        env:
-          CARGO_RESOLVER_INCOMPATIBLE_RUST_VERSIONS: fallback
-        run: cargo +1.86.0 update
-      - run: cargo +1.86.0 check
-      # The `duckdb-1-5*` code, the arrow module included, is behind a feature
-      # the default check does not compile.
-      - run: cargo +1.86.0 check --features duckdb-1-5-4
+      # `+1.88.0` is not optional: `rust-toolchain.toml` pins a newer release,
+      # and a rustup toolchain file overrides the default this action sets.
+      # With MSRV 1.88.0 + `resolver = "3"`, the committed `Cargo.lock`
+      # (`libduckdb-sys 1.20001.0`, zero `zip < 9` downgrade) compiles `--locked`.
+      - run: cargo +1.88.0 check --workspace --locked
+      - run: cargo +1.88.0 check -p quack-rs --all-features --locked
 
   dependency-floor:
     # Cargo.toml declares `duckdb` / `libduckdb-sys` `>=1.4.4, <1.20100`, but every
@@ -754,12 +818,9 @@ jobs:
     # declared floor and runs the library tests there, so the lower bound is a
     # tested claim rather than a hope.
     #
-    # On stable, not 1.86.0: at the 1.4.4 floor the resolver picks `icu` 2.3
-    # crates (libduckdb-sys 1.4.4 -> reqwest -> url -> idna -> icu_normalizer),
-    # which need rustc 1.88, so `cargo +1.86.0` fails there before reaching
-    # quack-rs. The MSRV
-    # job above covers 1.86.0 with the locked dependencies; this covers the
-    # dependency floor with a current compiler.
+    # On the pinned toolchain, not MSRV: this covers the 1.4.4 dependency floor
+    # with a current compiler, while the `msrv` job above covers Rust 1.88.0
+    # with the locked workspace dependencies.
     name: Dependency floor (duckdb / libduckdb-sys 1.4.4)
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -779,7 +840,7 @@ jobs:
           cargo update -p duckdb --precise 1.4.4
           cargo update -p libduckdb-sys --precise 1.4.4
           grep -A1 -E '^name = "(duckdb|libduckdb-sys)"$' Cargo.lock
-      - run: cargo test --lib
+      - run: cargo test --workspace --lib
 
   bench-compile:
     name: Benchmark (compile check)
@@ -852,7 +913,7 @@ jobs:
       - name: Verify scaffold output compiles
         run: |
           set -euo pipefail
-          cargo test --test integration_test scaffold_generated_code_compiles -- --exact --nocapture | tee /tmp/scaffold-compile.log
+          cargo test -p quack-rs-tools --test tools_integration scaffold_generated_code_compiles -- --exact --nocapture | tee /tmp/scaffold-compile.log
           grep -qE '^test result: ok\. 1 passed;' /tmp/scaffold-compile.log
 
   symbol-check:
@@ -1042,7 +1103,7 @@ jobs:
       # mdBook checks neither `#anchor`s nor docs.rs links. Rustdoc with the
       # docs.rs feature set (Cargo.toml [package.metadata.docs.rs]) gives the
       # pages the docs.rs links must resolve to once released.
-      - run: cargo doc --no-deps --features duckdb-1-5-4
+      - run: cargo doc --workspace --no-deps --features duckdb-2-0,capi-v2-unstable
       - name: Book and README links resolve
         run: python3 scripts/check-book-links.py
       # What docs.yml deploys: every release line from its tag, main as
@@ -1110,7 +1171,7 @@ jobs:
       - name: Build hello-ext as cdylib
         run: cargo build --manifest-path examples/hello-ext/Cargo.toml --release
       - name: Build append_metadata
-        run: cargo build --release --bin append_metadata
+        run: cargo build --release -p quack-rs-tools --bin append_metadata
       - name: Install DuckDB CLI
         run: |
           set -euo pipefail
@@ -1217,8 +1278,8 @@ jobs:
         # actually means.
         run: |
           set -euo pipefail
-          cargo build --release --bin append_metadata
-          cargo run --release --example scaffold_to_dir -- my_analytics /tmp/scaffolded
+          cargo build --release -p quack-rs-tools --bin append_metadata
+          cargo run --release -p quack-rs-tools --example scaffold_to_dir -- my_analytics /tmp/scaffolded
           # Build against this working copy rather than the published crate.
           python3 - <<'PY'
           import re, pathlib
@@ -1283,7 +1344,7 @@ jobs:
           # trip clippy::doc_lazy_continuation or become a doctest that does
           # not compile; with the rlib crate type, `cargo test` runs doctests.
           cd "$GITHUB_WORKSPACE"
-          cargo run --release --example scaffold_to_dir -- md_desc /tmp/md_desc \
+          cargo run --release -p quack-rs-tools --example scaffold_to_dir -- md_desc /tmp/md_desc \
             --description "$(printf 'Functions:\n- one\nand more\n> quote\nlazy\n```rust\n    let x = ;\n1. first')"
           sed -i "s|quack-rs = { version = \"[^\"]*\" }|quack-rs = { path = \"$GITHUB_WORKSPACE\" }|" /tmp/md_desc/Cargo.toml
           grep -q "quack-rs = { path = " /tmp/md_desc/Cargo.toml
@@ -1344,7 +1405,7 @@ jobs:
           GIT_COMMITTER_EMAIL: ci@example.invalid
         run: |
           set -euo pipefail
-          cargo run --release --example scaffold_to_dir -- my_capi /tmp/scaffolded_capi --c-api v1.5.6
+          cargo run --release -p quack-rs-tools --example scaffold_to_dir -- my_capi /tmp/scaffolded_capi --c-api v1.5.6
           python3 - "$GITHUB_WORKSPACE" <<'PY'
           import pathlib, re, sys
           d = pathlib.Path("/tmp/scaffolded_capi")
@@ -1438,7 +1499,7 @@ jobs:
           QUACK_RS_TARGET_DUCKDB_VERSION: v1.2.0
         run: |
           set -euo pipefail
-          cargo build --release --bin append_metadata
+          cargo build --release -p quack-rs-tools --bin append_metadata
           mkdir -p /tmp/abi_demo/src
           cat > /tmp/abi_demo/Cargo.toml <<EOF
           [package]
@@ -1452,7 +1513,7 @@ jobs:
 
           [dependencies]
           quack-rs = { path = "$(pwd)", features = ["duckdb-1-5"] }
-          libduckdb-sys = { version = "=1.10500.0", features = ["loadable-extension"] }
+          libduckdb-sys = { version = "=1.10500.0", default-features = false, features = ["loadable-extension"] }
 
           [profile.release]
           opt-level = 1
@@ -1542,7 +1603,7 @@ jobs:
           unset QUACK_RS_TARGET_DUCKDB_VERSION
           sys=$(awk '/^name = "libduckdb-sys"$/ { getline; sub(/^version = "/, ""); sub(/"$/, ""); print; exit }' Cargo.lock)
           echo "libduckdb-sys pinned in Cargo.lock: $sys (DuckDB $(scripts/duckdb-version-from-lock.sh))"
-          cargo build --release --bin append_metadata
+          cargo build --release -p quack-rs-tools --bin append_metadata
           mkdir -p /tmp/abi_layout/src
           cat > /tmp/abi_layout/Cargo.toml <<EOF
           [package]
@@ -1555,7 +1616,7 @@ jobs:
 
           [dependencies]
           quack-rs = { path = "$(pwd)", features = ["duckdb-1-5"] }
-          libduckdb-sys = { version = "=$sys", features = ["loadable-extension"] }
+          libduckdb-sys = { version = "=$sys", default-features = false, features = ["loadable-extension"] }
 
           [profile.release]
           opt-level = 1
@@ -1616,19 +1677,19 @@ jobs:
           probe v1.5.0 refuse
           probe v1.4.4 refuse
           probe "$matching" load
-      - name: Stamped C_STRUCT + C API v1.5.6, loaded by DuckDB v1.5.6 and v2.0.0
+      - name: Stamped C_STRUCT + C API v1.5.6, loaded by DuckDB v1.5.6, v2.0.0 and v2.0.1
         # The stamping quack-rs documents for a duckdb-1-5 build since DuckDB
         # 2.0, which loads a C_STRUCT_UNSTABLE binary only through the C API v2
         # entry point. DuckDB before v1.5.6 must refuse it itself (its C API
-        # is v1.2.0); v1.5.6 and v2.0.0 must load it, v2.0.0 because its
-        # 548-slot layout only appends to the 546-slot one these bindings
-        # have (src/abi.rs, PREFIX_LAYOUTS). Valid while Cargo.lock is on the
-        # v1.5.2 - v1.5.6 bindings, which the first check asserts.
+        # is v1.2.0); v1.5.6, v2.0.0 and v2.0.1 must load it — including when
+        # built against the 548-slot v2.0.1 bindings without `duckdb-2-0`,
+        # because slots 0..546 are ABI-identical and min_required_slots is 546
+        # (FFI-04, src/abi.rs).
         run: |
           set -euo pipefail
           case "$(scripts/duckdb-version-from-lock.sh)" in
-            v1.5.[2-6]) ;;
-            *) echo "::error::Cargo.lock is not on v1.5.2 - v1.5.6 bindings; update this step"; exit 1 ;;
+            v1.5.[2-6]|v2.0.[0-1]) ;;
+            *) echo "::error::Cargo.lock is not on v1.5.2 - v2.0.1 bindings; update this step"; exit 1 ;;
           esac
           ./target/release/append_metadata \
             /tmp/abi_layout/target/release/libabi_layout.so \
@@ -1660,6 +1721,7 @@ jobs:
           probe v1.5.5 refuse
           probe v1.5.6 load
           probe v2.0.0 load
+          probe v2.0.1 load
 
   publish-dry-run:
     name: Publish dry-run
@@ -1679,8 +1741,12 @@ jobs:
       # it a Cargo.toml version bump that left Cargo.lock behind passed here
       # (cargo quietly rewrote the lock file) and failed only at release time.
       # No `--allow-dirty`: a clean checkout is what is being packaged.
-      - name: cargo publish --dry-run
-        run: cargo publish --dry-run --locked
+      # `--workspace` (Cargo 1.90+) packages and verifies both `quack-rs` and
+      # `quack-rs-tools` together via Cargo's local overlay registry so
+      # `quack-rs-tools`'s dependency on the unreleased `quack-rs` version
+      # resolves without querying crates.io.
+      - name: cargo publish --workspace --dry-run
+        run: cargo publish --workspace --dry-run --locked
 
   security:
     name: Security (cargo-deny)
@@ -1706,9 +1772,12 @@ jobs:
           # a new rustc warning in any of their dependencies would
           # break CI for a reason unrelated to this repo.
           RUSTFLAGS: ""
-        run: cargo install cargo-deny --locked --version "0.20.2"
+        run: cargo install cargo-deny --locked --version "0.22.1"
+      # `--workspace` includes every workspace member (`quack-rs` and
+      # `quack-rs-tools`); without it, cargo-deny treats a non-virtual root
+      # manifest as the sole root and skips `quack-rs-tools`'s dependency tree.
       - name: Run cargo-deny check
-        run: cargo deny check
+        run: cargo deny --workspace check
       # The other committed graphs (hello-ext, the fuzz crate, the book's
       # doctest crate and benches/engine) had their advisories read by the OSV
       # job only. deny.toml cannot be applied
@@ -1742,9 +1811,9 @@ jobs:
           toolchain: 1.99.1
       - name: Install osv-scanner (pinned, checksum-verified)
         run: |
-          VER=2.7.0
+          VER=2.7.1
           # From the release's osv-scanner_SHA256SUMS (linux_amd64).
-          SHA=160c6253e2922e9e0a6a9771c5c4c40a4b3c6090b34a3cdd5e80c96cc2e4218b
+          SHA=fb7dab19a8bd9bbe5c3189f09d4b7ee1820c9553a23bac202648a56efd2f6ee8
           curl -fsSL --retry 5 --retry-connrefused --connect-timeout 20 --max-time 600 -o osv-scanner \
             "https://github.com/google/osv-scanner/releases/download/v${VER}/osv-scanner_linux_amd64"
           echo "${SHA}  osv-scanner" | sha256sum -c -
@@ -1761,7 +1830,7 @@ jobs:
       - name: Confirm the suppressed advisories are still test-only
         run: |
           set -euo pipefail
-          prod=$(cargo tree --locked --target all -e normal,build --features duckdb-1-5-4)
+          prod=$(cargo tree -p quack-rs --locked --target all -e normal,build --all-features)
           if ! grep -qE '(^|[^a-z_-])libduckdb-sys v[0-9]' <<<"$prod"; then
             echo "::error::libduckdb-sys is absent from the production tree; chrono reachability is unverified"
             exit 1
@@ -1772,7 +1841,7 @@ jobs:
             exit 1
           fi
           # `-i chrono` fails outright when chrono is not in the graph at all.
-          if ! test_tree=$(cargo tree --locked --target all -e normal --features bundled-test-prebuilt -i chrono 2>&1); then
+          if ! test_tree=$(cargo tree -p quack-rs-tools --locked --target all -e normal --features bundled-test-prebuilt -i chrono 2>&1); then
             echo "::error::chrono is not in the test dependency graph (cargo tree output below)."
             echo "::error::If that is so, remove the RUSTSEC-2026-0543 entries from osv-scanner.toml, deny.toml and deny.ci-crates.toml."
             echo "$test_tree"
@@ -1865,7 +1934,7 @@ jobs:
       # action sets, so a bare `cargo` here runs that release and this job
       # tests nothing new.
       - name: Test (nightly, informational)
-        run: cargo +nightly test --all-targets
+        run: cargo +nightly test --workspace --all-targets
 
   miri:
     name: Miri (undefined behaviour, ${{ matrix.leg }})
@@ -1941,12 +2010,11 @@ jobs:
         # `rust-toolchain.toml` pins a stable release and overrides this action's
         # default, so a bare `cargo miri` resolves to that release, where the
         # `miri` component does not exist.
-        # `--features duckdb-1-5-4` matters: without it every `duckdb-1-5*`
-        # module is cfg'd out, including `src/arrow.rs` -- the largest block of
-        # pure-Rust `unsafe` in the crate, and exactly what Miri is here for.
-        # `.cargo/mutants.toml` already sets the same features for the same reason.
-        # The native leg passes no `--target`, exactly as before the split.
-        run: cargo +nightly miri test ${{ matrix.target-args }} --lib --features duckdb-1-5-4
+        # `--all-features` on `-p quack-rs` enables `duckdb-2-0` and
+        # `capi-v2-unstable` (no DuckDB C++ build — `bundled-test` lives in
+        # `quack-rs-tools`), so `src/arrow.rs` and `src/v2/` are both verified
+        # under Miri on native and big-endian s390x.
+        run: cargo +nightly miri test ${{ matrix.target-args }} -p quack-rs --lib --all-features
 
   # AddressSanitizer, with its built-in LeakSanitizer on. Two questions, one
   # instrumented build and one pass over the end-to-end suite:
@@ -1993,7 +2061,7 @@ jobs:
       # requires the job to notice). A two-frame stack is useless for
       # attributing a leak to a missing destructor; 30 is enough to name the
       # quack-rs frame.
-      LSAN_OPTIONS: "suppressions=lsan-suppressions.txt:print_suppressions=0:malloc_context_size=30"
+      LSAN_OPTIONS: "suppressions=${{ github.workspace }}/lsan-suppressions.txt:print_suppressions=0:malloc_context_size=30"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -2024,8 +2092,8 @@ jobs:
       - name: Run the end-to-end suite under AddressSanitizer and LeakSanitizer
         run: |
           # `+nightly` is not optional -- see the note in the `nightly` job.
-          cargo +nightly test -Zbuild-std --target x86_64-unknown-linux-gnu \
-            --features bundled-test-prebuilt,duckdb-1-5-4 --test ffi_roundtrip
+          cargo +nightly test -p quack-rs-tools -Zbuild-std --target x86_64-unknown-linux-gnu \
+            --features bundled-test-prebuilt,duckdb-2-0 --test ffi_roundtrip
       # A leak check is only as good as its ability to fail. tests/lsan_probe.rs
       # leaks, on request, a Rust allocation (the control), a LogicalType and a
       # Value, and the run must fail with a leak report each time; with nothing
@@ -2037,8 +2105,8 @@ jobs:
         run: |
           set -u
           probe() {
-            PROBE="$1" cargo +nightly test -Zbuild-std --target x86_64-unknown-linux-gnu \
-              --features bundled-test-prebuilt,duckdb-1-5-4 --test lsan_probe 2>&1 \
+            PROBE="$1" cargo +nightly test -p quack-rs-tools -Zbuild-std --target x86_64-unknown-linux-gnu \
+              --features bundled-test-prebuilt,duckdb-2-0 --test lsan_probe 2>&1 \
               | tee "$RUNNER_TEMP/probe-$1.log"
             return "${PIPESTATUS[0]}"
           }
@@ -2101,8 +2169,10 @@ jobs:
         # `testing` module, so the API compared is the same; no shim is built.
         run: |
           set -euo pipefail
-          cargo semver-checks check-release --only-explicit-features \
-            --features duckdb-1-5-4,_duckdb-testing 2>&1 | tee /tmp/semver.log
+          # Use `--features duckdb-1-5-4` (present on both 0.20.0 baseline and
+          # 0.21.0; `_duckdb-testing` moved to `quack-rs-tools`).
+          cargo semver-checks check-release --package quack-rs --only-explicit-features \
+            --features duckdb-1-5-4 2>&1 | tee /tmp/semver.log
           if grep -q "(major change)" /tmp/semver.log; then
             echo "::notice::the version bump is breaking, so the published-baseline comparison enforces nothing; review the origin/main comparison for the changelog"
           elif grep -qE "Checked \[[^]]*\] 0 checks" /tmp/semver.log; then
@@ -2119,8 +2189,8 @@ jobs:
         run: |
           set -uo pipefail
           # Same feature set as the step above, for the same reason.
-          cargo semver-checks check-release --baseline-rev origin/main --release-type patch \
-            --only-explicit-features --features duckdb-1-5-4,_duckdb-testing 2>&1 \
+          cargo semver-checks check-release --package quack-rs --baseline-rev origin/main --release-type patch \
+            --only-explicit-features --features duckdb-1-5-4 2>&1 \
             | tee /tmp/semver-main.log
           {
             echo "### Public API changes since origin/main"
@@ -2285,6 +2355,7 @@ jobs:
       - test-bundled-prebuilt
       - test-older-engines
       - test-duckdb-2-0
+      - test-bundled-duckdb-2-0
       - test-duckdb-1-5
       - wasm
       - clippy

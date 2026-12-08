@@ -215,10 +215,34 @@ impl CopyBindInfo {
         }
     }
 
+    /// Returns the client context for this callback, or `None` if `DuckDB`
+    /// returned a null handle.
+    ///
+    /// # Safety
+    ///
+    /// The inner handle must be valid (requires `DuckDB` runtime), and the
+    /// returned context must not be used after the connection running this
+    /// query is closed — see
+    /// [`ClientContext`](crate::client_context::ClientContext#lifetime).
+    #[must_use]
+    pub unsafe fn try_get_client_context(&self) -> Option<crate::client_context::ClientContext> {
+        // SAFETY: self.info is a valid copy-bind-info handle per this fn's contract.
+        let ctx = unsafe { duckdb_copy_function_bind_get_client_context(self.info) };
+        if ctx.is_null() {
+            return None;
+        }
+        // SAFETY: `ctx` is a non-null client-context handle returned by DuckDB.
+        Some(unsafe { crate::client_context::ClientContext::from_raw(ctx) })
+    }
+
     /// Returns the client context for this callback.
     ///
     /// The returned [`ClientContext`][crate::client_context::ClientContext] provides
     /// access to the connection's catalog, configuration, and connection ID.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `DuckDB` returns a null client-context handle.
     ///
     /// # Safety
     ///
@@ -227,10 +251,9 @@ impl CopyBindInfo {
     /// query is closed — see
     /// [`ClientContext`](crate::client_context::ClientContext#lifetime).
     pub unsafe fn get_client_context(&self) -> crate::client_context::ClientContext {
-        // SAFETY: self.info is a valid copy-bind-info handle per this fn's contract.
-        let ctx = unsafe { duckdb_copy_function_bind_get_client_context(self.info) };
-        // SAFETY: `ctx` is a client-context handle returned by DuckDB.
-        unsafe { crate::client_context::ClientContext::from_raw(ctx) }
+        // SAFETY: forwarded from this fn's contract.
+        unsafe { self.try_get_client_context() }
+            .expect("duckdb_copy_function_bind_get_client_context returned a null client context")
     }
 
     /// Returns the underlying raw handle.
@@ -411,7 +434,31 @@ impl CopyGlobalInitInfo {
         }
     }
 
+    /// Returns the client context for this callback, or `None` if `DuckDB`
+    /// returned a null handle.
+    ///
+    /// # Safety
+    ///
+    /// The inner handle must be valid (requires `DuckDB` runtime), and the
+    /// returned context must not be used after the connection running this
+    /// query is closed — see
+    /// [`ClientContext`](crate::client_context::ClientContext#lifetime).
+    #[must_use]
+    pub unsafe fn try_get_client_context(&self) -> Option<crate::client_context::ClientContext> {
+        // SAFETY: self.info is a valid copy-global-init-info handle per this fn's contract.
+        let ctx = unsafe { duckdb_copy_function_global_init_get_client_context(self.info) };
+        if ctx.is_null() {
+            return None;
+        }
+        // SAFETY: `ctx` is a non-null client-context handle returned by DuckDB.
+        Some(unsafe { crate::client_context::ClientContext::from_raw(ctx) })
+    }
+
     /// Returns the client context for this callback.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `DuckDB` returns a null client-context handle.
     ///
     /// # Safety
     ///
@@ -420,10 +467,10 @@ impl CopyGlobalInitInfo {
     /// query is closed — see
     /// [`ClientContext`](crate::client_context::ClientContext#lifetime).
     pub unsafe fn get_client_context(&self) -> crate::client_context::ClientContext {
-        // SAFETY: self.info is a valid copy-global-init-info handle per this fn's contract.
-        let ctx = unsafe { duckdb_copy_function_global_init_get_client_context(self.info) };
-        // SAFETY: `ctx` is a client-context handle returned by DuckDB.
-        unsafe { crate::client_context::ClientContext::from_raw(ctx) }
+        // SAFETY: forwarded from this fn's contract.
+        unsafe { self.try_get_client_context() }.expect(
+            "duckdb_copy_function_global_init_get_client_context returned a null client context",
+        )
     }
 
     /// Returns the underlying raw handle.
@@ -542,7 +589,31 @@ impl CopySinkInfo {
         }
     }
 
+    /// Returns the client context for this callback, or `None` if `DuckDB`
+    /// returned a null handle.
+    ///
+    /// # Safety
+    ///
+    /// The inner handle must be valid (requires `DuckDB` runtime), and the
+    /// returned context must not be used after the connection running this
+    /// query is closed — see
+    /// [`ClientContext`](crate::client_context::ClientContext#lifetime).
+    #[must_use]
+    pub unsafe fn try_get_client_context(&self) -> Option<crate::client_context::ClientContext> {
+        // SAFETY: self.info is a valid copy-sink-info handle per this fn's contract.
+        let ctx = unsafe { duckdb_copy_function_sink_get_client_context(self.info) };
+        if ctx.is_null() {
+            return None;
+        }
+        // SAFETY: `ctx` is a non-null client-context handle returned by DuckDB.
+        Some(unsafe { crate::client_context::ClientContext::from_raw(ctx) })
+    }
+
     /// Returns the client context for this callback.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `DuckDB` returns a null client-context handle.
     ///
     /// # Safety
     ///
@@ -551,10 +622,9 @@ impl CopySinkInfo {
     /// query is closed — see
     /// [`ClientContext`](crate::client_context::ClientContext#lifetime).
     pub unsafe fn get_client_context(&self) -> crate::client_context::ClientContext {
-        // SAFETY: self.info is a valid copy-sink-info handle per this fn's contract.
-        let ctx = unsafe { duckdb_copy_function_sink_get_client_context(self.info) };
-        // SAFETY: `ctx` is a client-context handle returned by DuckDB.
-        unsafe { crate::client_context::ClientContext::from_raw(ctx) }
+        // SAFETY: forwarded from this fn's contract.
+        unsafe { self.try_get_client_context() }
+            .expect("duckdb_copy_function_sink_get_client_context returned a null client context")
     }
 
     /// Returns the underlying raw handle.
@@ -670,7 +740,31 @@ impl CopyFinalizeInfo {
         }
     }
 
+    /// Returns the client context for this callback, or `None` if `DuckDB`
+    /// returned a null handle.
+    ///
+    /// # Safety
+    ///
+    /// The inner handle must be valid (requires `DuckDB` runtime), and the
+    /// returned context must not be used after the connection running this
+    /// query is closed — see
+    /// [`ClientContext`](crate::client_context::ClientContext#lifetime).
+    #[must_use]
+    pub unsafe fn try_get_client_context(&self) -> Option<crate::client_context::ClientContext> {
+        // SAFETY: self.info is a valid copy-finalize-info handle per this fn's contract.
+        let ctx = unsafe { duckdb_copy_function_finalize_get_client_context(self.info) };
+        if ctx.is_null() {
+            return None;
+        }
+        // SAFETY: `ctx` is a non-null client-context handle returned by DuckDB.
+        Some(unsafe { crate::client_context::ClientContext::from_raw(ctx) })
+    }
+
     /// Returns the client context for this callback.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `DuckDB` returns a null client-context handle.
     ///
     /// # Safety
     ///
@@ -679,10 +773,10 @@ impl CopyFinalizeInfo {
     /// query is closed — see
     /// [`ClientContext`](crate::client_context::ClientContext#lifetime).
     pub unsafe fn get_client_context(&self) -> crate::client_context::ClientContext {
-        // SAFETY: self.info is a valid copy-finalize-info handle per this fn's contract.
-        let ctx = unsafe { duckdb_copy_function_finalize_get_client_context(self.info) };
-        // SAFETY: `ctx` is a client-context handle returned by DuckDB.
-        unsafe { crate::client_context::ClientContext::from_raw(ctx) }
+        // SAFETY: forwarded from this fn's contract.
+        unsafe { self.try_get_client_context() }.expect(
+            "duckdb_copy_function_finalize_get_client_context returned a null client context",
+        )
     }
 
     /// Returns the underlying raw handle.
@@ -718,18 +812,5 @@ mod tests {
             assert_eq!(CopySinkInfo::new(raw.cast()).as_raw().cast(), raw);
             assert_eq!(CopyFinalizeInfo::new(raw.cast()).as_raw().cast(), raw);
         }
-    }
-
-    /// A null bind info reports no columns, so `column_type` refuses every
-    /// index before reaching `duckdb_copy_function_bind_get_column_type`.
-    #[test]
-    #[cfg(feature = "_duckdb-testing")]
-    fn column_type_is_none_out_of_range() {
-        let _db = crate::testing::InMemoryDb::open().expect("dispatch table");
-        // SAFETY: DuckDB null-checks the bind info in both calls.
-        let info = unsafe { CopyBindInfo::new(std::ptr::null_mut()) };
-        assert_eq!(info.column_count(), 0);
-        // SAFETY: as above.
-        assert!(unsafe { info.column_type(0) }.is_none());
     }
 }

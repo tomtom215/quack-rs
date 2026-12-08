@@ -23,9 +23,9 @@ use libduckdb_sys::{
 };
 
 use crate::error::ExtensionError;
+use crate::sql_ident::validate_function_name;
 use crate::types::logical_type::SlotCheck;
 use crate::types::{LogicalType, NullHandling, TypeId};
-use crate::validate::validate_function_name;
 
 /// The scalar function bind callback signature (`DuckDB` 1.5.0+).
 ///
@@ -183,7 +183,7 @@ impl ScalarFunctionBuilder {
 
     /// Returns the function name.
     ///
-    /// Useful for introspection and for [`MockRegistrar`][crate::testing::MockRegistrar].
+    /// Useful for introspection and for `MockRegistrar` (in `quack-rs-tools`).
     pub fn name(&self) -> &str {
         self.name.to_str().unwrap_or("")
     }
@@ -378,8 +378,38 @@ impl ScalarFunctionBuilder {
     /// the diagnostic names the offending slot instead of surfacing as an
     /// opaque `duckdb_register_scalar_function failed`. See
     /// `TypeId::is_composite`.
+    /// Returns the simple [`TypeId`] parameters added via [`param`][Self::param].
+    ///
+    /// Useful for offline signature inspection (e.g., `MockRegistrar`).
+    #[must_use]
+    pub fn params(&self) -> &[TypeId] {
+        &self.params
+    }
+
+    /// Returns the simple [`TypeId`] return type set via [`returns`][Self::returns], if any.
+    #[must_use]
+    pub const fn return_type(&self) -> Option<TypeId> {
+        self.return_type
+    }
+
+    /// Returns `true` if a variadic argument type was configured.
+    #[must_use]
+    pub const fn is_varargs(&self) -> bool {
+        self.varargs.is_some()
+    }
+
+    /// Runs every completeness and type validation check that does not require
+    /// a live `DuckDB` connection.
+    ///
+    /// Used by `MockRegistrar` (in `quack-rs-tools`) and useful for offline
+    /// unit tests.
+    pub fn validate_offline(&self) -> Result<(), ExtensionError> {
+        self.check_parts()?;
+        self.check_types(LogicalType::check_slot_offline)
+    }
+
     /// The completeness checks that need no `DuckDB` call: a return type and
-    /// a function callback. [`MockRegistrar`][crate::testing::MockRegistrar]
+    /// a function callback. `MockRegistrar` (in `quack-rs-tools`)
     /// runs them too, so a builder it accepts is not refused at `LOAD` for a
     /// missing part.
     pub(crate) fn check_parts(&self) -> Result<(), ExtensionError> {
@@ -522,6 +552,11 @@ impl ScalarFunctionBuilder {
 
         // SAFETY: duckdb_create_scalar_function allocates a new function handle.
         let mut func = unsafe { duckdb_create_scalar_function() };
+        if func.is_null() {
+            return Err(ExtensionError::new(format!(
+                "duckdb_create_scalar_function returned null for '{name}'"
+            )));
+        }
 
         // SAFETY: func is a valid newly created function handle.
         unsafe {
@@ -690,5 +725,46 @@ mod tests {
                 })
             )]
         );
+    }
+
+    #[test]
+    fn offline_accessors_and_validation_cover_scalar_builder() {
+        use libduckdb_sys::{duckdb_data_chunk, duckdb_function_info, duckdb_vector};
+
+        unsafe extern "C" fn dummy_fn(
+            _: duckdb_function_info,
+            _: duckdb_data_chunk,
+            _: duckdb_vector,
+        ) {
+        }
+
+        let empty = ScalarFunctionBuilder::new("f");
+        assert_eq!(empty.params(), []);
+        assert_eq!(empty.return_type(), None);
+        assert!(!empty.is_varargs());
+        assert!(empty.validate_offline().is_err());
+
+        let no_callback = ScalarFunctionBuilder::new("f").returns(TypeId::BigInt);
+        assert!(no_callback.validate_offline().is_err());
+
+        let valid = ScalarFunctionBuilder::new("f")
+            .param(TypeId::BigInt)
+            .param(TypeId::Varchar)
+            .returns(TypeId::Double)
+            .function(dummy_fn);
+        assert_eq!(valid.params(), &[TypeId::BigInt, TypeId::Varchar]);
+        assert_eq!(valid.return_type(), Some(TypeId::Double));
+        assert!(!valid.is_varargs());
+        assert!(valid.validate_offline().is_ok());
+
+        let varargs_builder = valid.varargs(TypeId::Boolean);
+        assert!(varargs_builder.is_varargs());
+        assert!(varargs_builder.validate_offline().is_ok());
+
+        let bad_type = ScalarFunctionBuilder::new("f")
+            .param(TypeId::List)
+            .returns(TypeId::BigInt)
+            .function(dummy_fn);
+        assert!(bad_type.validate_offline().is_err());
     }
 }

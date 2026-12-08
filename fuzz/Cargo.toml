@@ -5,12 +5,16 @@
 # Deliberately a separate, unpublished crate rather than a workspace member:
 # `cargo-fuzz` requires nightly and libFuzzer, and the root crate's MSRV job
 # must stay able to build the whole workspace on stable.
+[workspace]
+
 [package]
 name = "quack-rs-fuzz"
 version = "0.0.0"
 publish = false
 license = "MIT"
 edition = "2021"
+rust-version = "1.88.0"
+resolver = "3"
 
 [package.metadata]
 cargo-fuzz = true
@@ -23,6 +27,9 @@ libduckdb-sys = { version = ">=1.4.4, <1.20100", default-features = false, featu
 
 [dependencies.quack-rs]
 path = ".."
+
+[dependencies.quack-rs-tools]
+path = "../crates/quack-rs-tools"
 
 [[bin]]
 name = "description_yml"
@@ -40,7 +47,7 @@ bench = false
 
 [features]
 # Targets that call into a real DuckDB: needs a libduckdb (`DUCKDB_LIB_DIR`).
-live = ["quack-rs/bundled-test-prebuilt", "quack-rs/duckdb-1-5-4"]
+live = ["quack-rs-tools/bundled-test-prebuilt", "quack-rs/duckdb-2-0", "quack-rs-tools/duckdb-2-0"]
 
 [[bin]]
 name = "value_render"

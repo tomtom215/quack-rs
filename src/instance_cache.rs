@@ -21,9 +21,10 @@
 //!
 //! # fn demo() -> Result<(), quack_rs::error::ExtensionError> {
 //! let cache = InstanceCache::new();
-//! // Returns a duckdb_database the caller owns and must close with duckdb_close.
+//! // Returns an RAII OwnedDatabase that closes itself on drop.
 //! let db = cache.get_or_create(c"my.db", None)?;
-//! # let _ = db;
+//! let con = db.connect()?;
+//! # let _ = con;
 //! # Ok(())
 //! # }
 //! ```
@@ -37,6 +38,7 @@ use libduckdb_sys::{
 };
 
 use crate::config::DbConfig;
+use crate::database::OwnedDatabase;
 use crate::error::ExtensionError;
 
 /// RAII wrapper for a `duckdb_instance_cache`.
@@ -99,8 +101,11 @@ impl InstanceCache {
     /// An empty `path` (or `:memory:`) is never cached: each call creates a new,
     /// separate in-memory database.
     ///
-    /// The returned `duckdb_database` is owned by the caller and **must** be
-    /// closed with `duckdb_close` when no longer needed.
+    /// Returns an RAII [`OwnedDatabase`] handle that closes itself on drop.
+    ///
+    /// Takes `Option<&mut DbConfig>` because `DuckDB`'s
+    /// `duckdb_get_or_create_from_cache` mutates the underlying `DBConfig`
+    /// (`ACID-I5`).
     ///
     /// # Errors
     ///
@@ -110,13 +115,13 @@ impl InstanceCache {
     pub fn get_or_create(
         &self,
         path: &CStr,
-        config: Option<&DbConfig>,
-    ) -> Result<duckdb_database, ExtensionError> {
+        config: Option<&mut DbConfig>,
+    ) -> Result<OwnedDatabase, ExtensionError> {
         let mut out_db: duckdb_database = std::ptr::null_mut();
         let mut out_err: *mut c_char = std::ptr::null_mut();
-        let cfg: duckdb_config = config.map_or(std::ptr::null_mut(), DbConfig::as_raw);
+        let cfg: duckdb_config = config.map_or(std::ptr::null_mut(), |c| c.as_raw());
         // SAFETY: self.cache and path are valid; out_db and out_err are valid
-        // out-pointers; cfg is either null or a valid duckdb_config.
+        // out-pointers; cfg is either null or a uniquely borrowed duckdb_config.
         let state = unsafe {
             duckdb_get_or_create_from_cache(
                 self.cache,
@@ -127,16 +132,24 @@ impl InstanceCache {
             )
         };
         if state == DuckDBSuccess && !out_db.is_null() {
-            return Ok(out_db);
+            if !out_err.is_null() {
+                // SAFETY: out_err was allocated by DuckDB.
+                unsafe { duckdb_free(out_err.cast()) };
+            }
+            // SAFETY: out_db is a newly obtained owned handle from the cache.
+            return Ok(unsafe { OwnedDatabase::from_raw(out_db) });
+        }
+        if !out_db.is_null() {
+            // SAFETY: clean up any partially initialized database handle on error.
+            unsafe { libduckdb_sys::duckdb_close(&raw mut out_db) };
         }
         let message = if out_err.is_null() {
             "failed to open database from instance cache".to_owned()
         } else {
             // SAFETY: out_err is a valid null-terminated string allocated by DuckDB.
             let msg = unsafe { CStr::from_ptr(out_err) }
-                .to_str()
-                .unwrap_or("failed to open database from instance cache")
-                .to_owned();
+                .to_string_lossy()
+                .into_owned();
             // SAFETY: out_err was allocated by DuckDB and must be freed.
             unsafe { duckdb_free(out_err.cast()) };
             msg
@@ -164,81 +177,6 @@ impl Drop for InstanceCache {
             // SAFETY: self.cache is a valid handle that we own.
             unsafe { duckdb_destroy_instance_cache(&raw mut self.cache) };
         }
-    }
-}
-
-#[cfg(all(test, feature = "_duckdb-testing"))]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn open_in_memory_via_cache() {
-        // Ensure the dispatch table is populated.
-        let _db = crate::testing::InMemoryDb::open().unwrap();
-
-        let cache = InstanceCache::new();
-        // Empty path opens an in-memory database.
-        let result = cache.get_or_create(c"", None);
-        assert!(result.is_ok(), "get_or_create failed: {:?}", result.err());
-        let mut db = result.unwrap();
-        // SAFETY: db is a valid duckdb_database returned from the cache.
-        unsafe { libduckdb_sys::duckdb_close(&raw mut db) };
-    }
-
-    /// Scratch database path unique to this test process.
-    fn scratch_db(tag: &str) -> std::ffi::CString {
-        let path = std::env::temp_dir().join(format!(
-            "quack_rs_instance_cache_{tag}_{}.duckdb",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_file(&path);
-        std::ffi::CString::new(path.to_str().expect("utf-8 temp dir")).expect("no NUL")
-    }
-
-    /// TBL-13: the doc said a different config for an existing instance is
-    /// ignored; `DuckDB` rejects it.
-    #[test]
-    fn a_different_config_for_a_cached_instance_is_an_error() {
-        let _dispatch = crate::testing::InMemoryDb::open().unwrap();
-        let cache = InstanceCache::new();
-        let path = scratch_db("config");
-        let mut first = cache.get_or_create(&path, None).expect("first open");
-        let config = DbConfig::new().unwrap().set("threads", "1").unwrap();
-        let err = cache
-            .get_or_create(&path, Some(&config))
-            .expect_err("a conflicting config must be refused");
-        assert!(err.as_str().contains("different configuration"), "{err}");
-        // SAFETY: `first` came from the cache and is closed once.
-        unsafe { libduckdb_sys::duckdb_close(&raw mut first) };
-        let _ = std::fs::remove_file(path.to_str().unwrap_or_default());
-    }
-
-    /// TBL-25: a cache can be shared across threads.
-    #[test]
-    fn one_cache_serves_concurrent_threads() {
-        fn assert_send_sync<T: Send + Sync>() {}
-        assert_send_sync::<InstanceCache>();
-
-        let _dispatch = crate::testing::InMemoryDb::open().unwrap();
-        let cache = InstanceCache::new();
-        let path = scratch_db("threads");
-        // Every thread opens, then waits until all have opened before any
-        // closes: closing the last handle while another thread opens the
-        // same path is a DuckDB-level conflict (see "Threads").
-        let opened = std::sync::Barrier::new(4);
-        std::thread::scope(|scope| {
-            for _ in 0..4 {
-                scope.spawn(|| {
-                    let mut db = cache
-                        .get_or_create(&path, None)
-                        .expect("open from a thread");
-                    opened.wait();
-                    // SAFETY: `db` came from the cache and is closed once.
-                    unsafe { libduckdb_sys::duckdb_close(&raw mut db) };
-                });
-            }
-        });
-        let _ = std::fs::remove_file(path.to_str().unwrap_or_default());
     }
 }
 

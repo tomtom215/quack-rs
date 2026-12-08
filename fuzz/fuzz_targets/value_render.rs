@@ -19,12 +19,18 @@
 use std::sync::OnceLock;
 
 use libfuzzer_sys::fuzz_target;
-use quack_rs::testing::InMemoryDb;
 use quack_rs::types::{LogicalType, TypeId};
 use quack_rs::value::Value;
+use quack_rs_tools::testing::InMemoryDb;
 
 /// Keeps the `DuckDB` the dispatch table was populated from alive.
-struct Live(#[allow(dead_code)] InMemoryDb);
+struct Live(
+    #[allow(
+        dead_code,
+        reason = "held only to keep the live DuckDB instance alive for the fuzz run"
+    )]
+    InMemoryDb,
+);
 // SAFETY: never used after construction; it only has to outlive the run.
 unsafe impl Send for Live {}
 // SAFETY: as above.
@@ -48,11 +54,21 @@ fn raw_value(kind: u8, payload: i64, extra: i64) -> (TypeId, Value) {
     // owned value, whatever the payload; `Value` takes ownership.
     unsafe {
         let (id, raw) = match kind % 10 {
-            0 => (TypeId::Date, ffi::duckdb_create_date(ffi::duckdb_date { days: payload as i32 })),
-            1 => (TypeId::Time, ffi::duckdb_create_time(ffi::duckdb_time { micros: payload })),
+            0 => (
+                TypeId::Date,
+                ffi::duckdb_create_date(ffi::duckdb_date {
+                    days: payload as i32,
+                }),
+            ),
+            1 => (
+                TypeId::Time,
+                ffi::duckdb_create_time(ffi::duckdb_time { micros: payload }),
+            ),
             2 => (
                 TypeId::TimeTz,
-                ffi::duckdb_create_time_tz_value(ffi::duckdb_time_tz { bits: payload as u64 }),
+                ffi::duckdb_create_time_tz_value(ffi::duckdb_time_tz {
+                    bits: payload as u64,
+                }),
             ),
             3 => (
                 TypeId::TimeNs,
@@ -98,12 +114,30 @@ fn exercise(v: &Value) {
     let _ = format!("{v:?}");
     let _ = v.type_id();
     let _ = v.is_sql_null();
-    let _ = (v.as_bool(), v.as_i8(), v.as_i16(), v.as_i32(), v.as_i64(), v.as_i128());
+    let _ = (
+        v.as_bool(),
+        v.as_i8(),
+        v.as_i16(),
+        v.as_i32(),
+        v.as_i64(),
+        v.as_i128(),
+    );
     let _ = (v.as_u8(), v.as_u16(), v.as_u32(), v.as_u64(), v.as_u128());
-    let _ = (v.as_f32(), v.as_f64(), v.as_date(), v.as_time(), v.as_time_tz());
+    let _ = (
+        v.as_f32(),
+        v.as_f64(),
+        v.as_date(),
+        v.as_time(),
+        v.as_time_tz(),
+    );
     let _ = (v.as_time_ns(), v.as_timestamp(), v.as_timestamp_tz());
     let _ = (v.as_timestamp_s(), v.as_timestamp_ms(), v.as_timestamp_ns());
-    let _ = (v.as_interval(), v.as_uuid(), v.as_decimal(), v.as_enum_index());
+    let _ = (
+        v.as_interval(),
+        v.as_uuid(),
+        v.as_decimal(),
+        v.as_enum_index(),
+    );
 }
 
 fuzz_target!(|data: &[u8]| {

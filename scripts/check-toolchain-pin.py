@@ -89,7 +89,13 @@ def jobs_of(text: str) -> list[tuple[str, bool, list[tuple[int, str]]]]:
 
 def main() -> int:
     pin = tomllib.loads((ROOT / "rust-toolchain.toml").read_text(encoding="utf-8"))["toolchain"]["channel"]
-    msrv = tomllib.loads((ROOT / "Cargo.toml").read_text(encoding="utf-8"))["package"]["rust-version"]
+    cargo_toml = tomllib.loads((ROOT / "Cargo.toml").read_text(encoding="utf-8"))
+    pkg_msrv = cargo_toml["package"]["rust-version"]
+    msrv = (
+        cargo_toml["workspace"]["package"]["rust-version"]
+        if isinstance(pkg_msrv, dict) and pkg_msrv.get("workspace")
+        else pkg_msrv
+    )
     problems: list[str] = []
     if not EXACT.match(pin):
         problems.append(f"rust-toolchain.toml channel is {pin!r}, not an exact X.Y.Z release")

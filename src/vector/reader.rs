@@ -45,6 +45,7 @@ use libduckdb_sys::{
 /// while a `VectorReader` that references it is live.
 #[derive(Debug)]
 pub struct VectorReader {
+    vector: duckdb_vector,
     data: *const u8,
     validity: *mut u64,
     row_count: usize,
@@ -67,6 +68,7 @@ impl VectorReader {
         // SAFETY: may be null if all values are valid (no NULLs); checked in is_valid.
         let validity = unsafe { duckdb_vector_get_validity(vector) };
         Self {
+            vector,
             data,
             validity,
             row_count,
@@ -92,10 +94,18 @@ impl VectorReader {
         // non-flat, non-constant vector) is handled by `is_valid`.
         let validity = unsafe { duckdb_vector_get_validity(vector) };
         Self {
+            vector,
             data,
             validity,
             row_count,
         }
+    }
+
+    /// Returns the raw underlying `duckdb_vector` handle.
+    #[inline]
+    #[must_use]
+    pub const fn as_raw(&self) -> duckdb_vector {
+        self.vector
     }
 
     /// Returns the number of rows in this vector.
@@ -283,7 +293,10 @@ impl VectorReader {
         // 16-byte value; `read_unaligned` needs no alignment.
         let upper = unsafe { core::ptr::read_unaligned(base.add(8).cast::<i64>()) };
         // Widening casts: u64→i128 and i64→i128 are always lossless.
-        #[allow(clippy::cast_lossless)]
+        #[allow(
+            clippy::cast_lossless,
+            reason = "const fn cannot use i128::from; widening i64/u64 to i128 is lossless"
+        )]
         let result = (upper as i128) << 64 | (lower as i128);
         result
     }
@@ -459,6 +472,25 @@ impl VectorReader {
         unsafe { crate::vector::string::read_duck_string(self.data, idx) }
     }
 
+    /// Reads a `VARCHAR` value at row `idx`, returning `Err(Utf8Error)` instead
+    /// of silently returning `""` if the stored bytes are not valid UTF-8
+    /// (`PREC-05`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`core::str::Utf8Error`] if the underlying byte slice is not
+    /// valid UTF-8.
+    ///
+    /// # Safety
+    ///
+    /// Same preconditions as [`read_str`][Self::read_str].
+    pub unsafe fn try_read_str(&self, idx: usize) -> Result<&str, core::str::Utf8Error> {
+        // SAFETY: caller guarantees `self.data` is a VARCHAR/string vector,
+        // `idx < self.row_count()`, and row `idx` is non-NULL.
+        let bytes = unsafe { crate::vector::string::read_duck_blob(self.data, idx) };
+        core::str::from_utf8(bytes)
+    }
+
     /// Reads a `BLOB` (binary) value at row `idx`.
     ///
     /// `DuckDB` stores BLOBs using the same 16-byte `duckdb_string_t` layout as
@@ -552,6 +584,19 @@ impl VectorReader {
         unsafe { self.read_i64(idx) }
     }
 
+    /// Reads a `TIME_NS` value at row `idx` as nanoseconds since midnight
+    /// (`DuckDB` 1.5.0+).
+    ///
+    /// # Safety
+    ///
+    /// - `idx` must be less than `self.row_count()`.
+    /// - The column must contain `TIME_NS` data.
+    #[inline]
+    pub const unsafe fn read_time_ns(&self, idx: usize) -> i64 {
+        // SAFETY: TIME_NS is stored as i64 (nanoseconds since midnight).
+        unsafe { self.read_i64(idx) }
+    }
+
     /// Reads an `INTERVAL` value at row `idx`.
     ///
     /// Returns a [`DuckInterval`][crate::interval::DuckInterval] struct.
@@ -570,6 +615,151 @@ impl VectorReader {
         // SAFETY: data is a valid INTERVAL vector and idx is in bounds.
         unsafe { crate::interval::read_interval_at(self.data, idx) }
     }
+
+    /// Reads a Well-Known Binary (`WKB`) payload from a `GEOMETRY` vector at
+    /// row `idx` (`DuckDB` 1.5.3+).
+    ///
+    /// # Safety
+    ///
+    /// Same preconditions as [`read_blob`][Self::read_blob] for a `GEOMETRY`
+    /// column.
+    #[inline]
+    pub unsafe fn read_wkb(&self, idx: usize) -> &[u8] {
+        // SAFETY: GEOMETRY stores WKB bytes in `duckdb_string_t`.
+        unsafe { self.read_blob(idx) }
+    }
+
+    /// Reads the raw `BIT` payload (leading padding byte `0..=7` followed by
+    /// bit bytes) at row `idx`.
+    ///
+    /// # Safety
+    ///
+    /// Same preconditions as [`read_blob`][Self::read_blob] for a `BIT` column.
+    #[inline]
+    pub unsafe fn read_bit(&self, idx: usize) -> &[u8] {
+        // SAFETY: BIT stores its payload in `duckdb_string_t`.
+        unsafe { self.read_blob(idx) }
+    }
+
+    /// Reads the raw `BIGNUM` (`VARINT`) binary payload at row `idx`.
+    ///
+    /// # Safety
+    ///
+    /// Same preconditions as [`read_blob`][Self::read_blob] for a `BIGNUM`
+    /// column.
+    #[inline]
+    pub unsafe fn read_bignum(&self, idx: usize) -> &[u8] {
+        // SAFETY: BIGNUM stores its payload in `duckdb_string_t`.
+        unsafe { self.read_blob(idx) }
+    }
+
+    /// Reads an `ENUM` dictionary index at row `idx`, selecting the physical
+    /// integer width (`u8`, `u16`, or `u32`) from `dict_size` to match
+    /// `DuckDB`'s `EnumType::GetPhysicalType`.
+    ///
+    /// # Safety
+    ///
+    /// - `idx` must be less than `self.row_count()`.
+    /// - The column must have `ENUM` type with dictionary size `dict_size`.
+    #[inline]
+    pub const unsafe fn read_enum(&self, idx: usize, dict_size: u32) -> u32 {
+        // SAFETY: physical enum width follows DuckDB's thresholds.
+        unsafe {
+            if dict_size <= u8::MAX as u32 {
+                self.read_u8(idx) as u32
+            } else if dict_size <= u16::MAX as u32 {
+                self.read_u16(idx) as u32
+            } else {
+                self.read_u32(idx)
+            }
+        }
+    }
+
+    /// Reads the active member tag (`0..member_count`) of a `UNION` vector at
+    /// row `idx` (child 0 of the underlying `STRUCT` vector).
+    ///
+    /// # Safety
+    ///
+    /// - `idx` must be less than `self.row_count()`.
+    /// - The column must be a valid `UNION` vector (with non-null `as_raw()`).
+    #[inline]
+    pub unsafe fn read_union_tag(&self, idx: usize) -> u8 {
+        // SAFETY: a UNION vector is physically a STRUCT whose child 0 is the UTINYINT tag.
+        let tags = unsafe { libduckdb_sys::duckdb_struct_vector_get_child(self.vector, 0) };
+        // SAFETY: `tags` is the UTINYINT child vector covering `self.row_count` rows.
+        let tag_reader = unsafe { Self::from_vector(tags, self.row_count) };
+        // SAFETY: `idx < self.row_count` per caller's contract.
+        unsafe { tag_reader.read_u8(idx) }
+    }
+
+    /// Returns a bulk slice over the vector's flat data buffer for all
+    /// `self.row_count()` rows as `T` (`P7`).
+    ///
+    /// # Safety
+    ///
+    /// - The column must be a flat vector whose physical element layout matches
+    ///   `T` (e.g., `i32` for `INTEGER`, `i64` for `BIGINT`, `f64` for
+    ///   `DOUBLE`) and is aligned to `align_of::<T>()`.
+    /// - Reading `bool` via `as_slice::<bool>` is **unsound** (Pitfall L5:
+    ///   `DuckDB` may store non-0/1 bytes); read `as_slice::<u8>` instead.
+    /// - Do **not** use `i128` or `u128` (`HUGEINT` / `UHUGEINT` / `UUID`):
+    ///   `DuckDB` stores 128-bit integers as 8-byte-aligned `{ lower: u64, upper: i64/u64 }`
+    ///   (which can violate `align_of::<i128>() == 16` and swaps halves on
+    ///   big-endian targets); use [`read_i128`][Self::read_i128] /
+    ///   [`read_u128`][Self::read_u128] instead.
+    #[inline]
+    pub unsafe fn as_slice<T: Copy>(&self) -> &[T] {
+        if self.row_count == 0 || self.data.is_null() {
+            return &[];
+        }
+        let ptr = self.data.cast::<T>();
+        debug_assert!(
+            ptr.is_aligned(),
+            "VectorReader::as_slice: vector data buffer is not aligned for T"
+        );
+        // SAFETY: `ptr` is non-null, aligned, and readable for `self.row_count`
+        // elements of `T` per caller's contract.
+        unsafe { core::slice::from_raw_parts(ptr, self.row_count) }
+    }
+
+    /// Returns the validity bitmap as a slice of 64-bit words covering
+    /// `self.row_count()` rows, or `None` if all rows are valid (`P7`).
+    ///
+    /// # Safety
+    ///
+    /// The underlying vector must remain valid for the lifetime of the returned
+    /// slice.
+    #[inline]
+    pub const unsafe fn validity_words(&self) -> Option<&[u64]> {
+        if self.validity.is_null() {
+            return None;
+        }
+        let words = self.row_count.div_ceil(64);
+        if words == 0 {
+            return Some(&[]);
+        }
+        // SAFETY: `self.validity` is non-null and readable for `words` u64 words.
+        Some(unsafe { core::slice::from_raw_parts(self.validity, words) })
+    }
+
+    /// Returns `true` if this vector has no validity mask (every row is valid).
+    #[inline]
+    #[must_use]
+    pub const fn all_valid(&self) -> bool {
+        self.validity.is_null()
+    }
+
+    /// A reader attached to no vector, for layout and accessor tests that never
+    /// call FFI.
+    #[cfg(test)]
+    pub(crate) const fn detached(row_count: usize) -> Self {
+        Self {
+            vector: core::ptr::null_mut(),
+            data: core::ptr::null(),
+            validity: core::ptr::null_mut(),
+            row_count,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -584,6 +774,7 @@ mod tests {
     fn read_bool_treats_every_non_zero_byte_as_true() {
         let data: [u8; 4] = [0, 1, 2, 255];
         let reader = VectorReader {
+            vector: std::ptr::null_mut(),
             data: data.as_ptr(),
             validity: std::ptr::null_mut(),
             row_count: data.len(),
@@ -599,6 +790,7 @@ mod tests {
     fn row_count_is_zero_for_empty_state() {
         // This exercises the struct layout; actual DuckDB integration is in tests/
         let reader = VectorReader {
+            vector: std::ptr::null_mut(),
             data: std::ptr::null(),
             validity: std::ptr::null_mut(),
             row_count: 0,
@@ -609,6 +801,7 @@ mod tests {
     #[test]
     fn contains_bounds_checks_against_row_count() {
         let reader = VectorReader {
+            vector: std::ptr::null_mut(),
             data: std::ptr::null(),
             validity: std::ptr::null_mut(),
             row_count: 3,
@@ -628,6 +821,7 @@ mod tests {
         let mut buf = [0u8; 16];
         buf[..2].copy_from_slice(&(-1234_i16).to_ne_bytes());
         let reader = VectorReader {
+            vector: std::ptr::null_mut(),
             data: buf.as_ptr(),
             validity: std::ptr::null_mut(),
             row_count: 1,
@@ -638,6 +832,7 @@ mod tests {
         let mut buf = [0u8; 16];
         buf[..4].copy_from_slice(&(-123_456_789_i32).to_ne_bytes());
         let reader = VectorReader {
+            vector: std::ptr::null_mut(),
             data: buf.as_ptr(),
             validity: std::ptr::null_mut(),
             row_count: 1,
@@ -648,6 +843,7 @@ mod tests {
         let mut buf = [0u8; 16];
         buf[..8].copy_from_slice(&(-1_234_567_890_123_456_789_i64).to_ne_bytes());
         let reader = VectorReader {
+            vector: std::ptr::null_mut(),
             data: buf.as_ptr(),
             validity: std::ptr::null_mut(),
             row_count: 1,
@@ -659,9 +855,14 @@ mod tests {
         );
 
         let value: i128 = -170_141_183_460_469_231_731_687_303_715_884_105_727;
-        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        #[allow(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "splitting i128 into low and high u64 halves for raw hugeint byte buffer"
+        )]
         let buf = hugeint_bytes(value as u64, (value >> 64) as u64);
         let reader = VectorReader {
+            vector: std::ptr::null_mut(),
             data: buf.as_ptr(),
             validity: std::ptr::null_mut(),
             row_count: 1,
@@ -684,6 +885,7 @@ mod tests {
         let value: u128 = (0xdead_beef_u128 << 64) | 0x1234_5678;
         let buf = hugeint_bytes(0x1234_5678, 0xdead_beef);
         let reader = VectorReader {
+            vector: std::ptr::null_mut(),
             data: buf.as_ptr(),
             validity: std::ptr::null_mut(),
             row_count: 1,
@@ -696,6 +898,7 @@ mod tests {
     fn is_valid_when_validity_null() {
         // When validity is null, all rows are considered valid
         let reader = VectorReader {
+            vector: std::ptr::null_mut(),
             data: std::ptr::null(),
             validity: std::ptr::null_mut(),
             row_count: 5,
@@ -731,6 +934,7 @@ mod tests {
         for words in masks {
             let mut mask = words; // the reader aliases `mask`; the oracle reads `words`
             let reader = VectorReader {
+                vector: std::ptr::null_mut(),
                 data: std::ptr::null(),
                 validity: mask.as_mut_ptr(),
                 row_count: 192,
@@ -742,5 +946,20 @@ mod tests {
                 assert_eq!(got, documented, "row {row}, mask {words:x?}");
             }
         }
+    }
+
+    #[test]
+    fn all_valid_reflects_whether_validity_mask_is_null() {
+        let no_mask = VectorReader::detached(4);
+        assert!(no_mask.all_valid());
+
+        let mut mask = [u64::MAX];
+        let with_mask = VectorReader {
+            vector: std::ptr::null_mut(),
+            data: std::ptr::null(),
+            validity: mask.as_mut_ptr(),
+            row_count: 4,
+        };
+        assert!(!with_mask.all_valid());
     }
 }

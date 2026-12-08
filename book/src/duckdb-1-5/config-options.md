@@ -49,7 +49,7 @@ the extension's connection. You can also call `register(con)` yourself on a raw
 | `description(text)` | The text `duckdb_settings()` shows | Errors on a NUL byte |
 | `option_type(type_id)` | The value type, a `TypeId` | Required |
 | `default_value(text)` | The default, written as SQL text | Required; errors on a NUL byte |
-| `scope(scope)` | `ConfigOptionScope::Global` (the default), `Session` or `Local` | |
+| `scope(scope)` | `ConfigOptionScope::Session` (the default), `Global`, or `Local` (unimplemented in DuckDB) | |
 
 `default_value` takes a string. `register` converts it to the option's type
 with the same SQL cast `SET` uses, so `"100"` becomes the `BIGINT` 100.
@@ -75,7 +75,7 @@ with the same SQL cast `SET` uses, so `"100"` becomes the `BIGINT` 100.
 # use quack_rs::config_option::ConfigOptionBuilder;
 # use quack_rs::query::OwnedConnection;
 # use quack_rs::types::TypeId;
-# std::mem::forget(quack_rs::testing::InMemoryDb::open().unwrap());
+# std::mem::forget(quack_rs_tools::testing::InMemoryDb::open().unwrap());
 # let mut db = std::ptr::null_mut();
 # unsafe { assert_eq!(libduckdb_sys::duckdb_open(std::ptr::null(), &mut db), libduckdb_sys::DuckDBSuccess); }
 # let con = unsafe { OwnedConnection::open(db) }.unwrap();
@@ -136,7 +136,7 @@ both ways:
 # use quack_rs::config_option::ConfigOptionBuilder;
 # use quack_rs::query::OwnedConnection;
 # use quack_rs::types::TypeId;
-# std::mem::forget(quack_rs::testing::InMemoryDb::open().unwrap());
+# std::mem::forget(quack_rs_tools::testing::InMemoryDb::open().unwrap());
 # let mut db = std::ptr::null_mut();
 # unsafe { assert_eq!(libduckdb_sys::duckdb_open(std::ptr::null(), &mut db), libduckdb_sys::DuckDBSuccess); }
 # let con = unsafe { OwnedConnection::open(db) }.unwrap();

@@ -265,7 +265,7 @@ impl<'a> DuckStringView<'a> {
             // `self.bytes`; `read_unaligned` needs no alignment, and any bit
             // pattern is a valid raw pointer.
             let ptr_val = unsafe { slot.as_ptr().cast::<*const u8>().read_unaligned() };
-            if ptr_val.is_null() {
+            if ptr_val.is_null() || self.length > isize::MAX as usize {
                 return None;
             }
             // SAFETY: `ptr_val` is a DuckDB-managed pointer; the caller guarantees
@@ -567,7 +567,10 @@ mod tests {
     }
 
     #[test]
-    #[allow(deprecated)]
+    #[allow(
+        deprecated,
+        reason = "intentionally tests deprecated DuckStringView::from_bytes"
+    )]
     fn deprecated_constructor_no_longer_dereferences() {
         // The old safe `from_bytes` used to follow this pointer. It must not.
         let mut bytes = [0u8; DUCK_STRING_SIZE];

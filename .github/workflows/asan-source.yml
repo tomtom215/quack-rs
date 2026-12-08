@@ -1,0 +1,70 @@
+# SPDX-License-Identifier: MIT
+# Copyright 2026 Tom F.
+#
+# Weekly AddressSanitizer + UndefinedBehaviorSanitizer sweep against a
+# source-built DuckDB compiled WITHOUT jemalloc (QRS-020).
+#
+# The PR `asan` job in ci.yml links the prebuilt release `libduckdb.so`, which
+# allocates DuckDB vector data buffers and LIST child arrays from its own
+# bundled jemalloc arena — invisible to ASan/LSan. Building DuckDB from source
+# with jemalloc disabled routes every vector buffer allocation through the
+# system allocator intercepted by ASan/UBSan so out-of-bounds writes, UAFs, and
+# leaks in DuckDB-owned vector memory are caught.
+#
+# Kept in its own workflow (rather than a conditional job in ci.yml) so `ci-ok`
+# never sees a skipped job on pull requests.
+
+name: ASan + UBSan (source-built DuckDB, no jemalloc)
+
+on:
+  schedule:
+    # Sunday 05:17 UTC — away from Dependabot (Mon-Wed) and ci.yml (Thu).
+    - cron: "17 5 * * 0"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: asan-source-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+  CARGO_NET_RETRY: "10"
+  CARGO_HTTP_MULTIPLEXING: "false"
+
+jobs:
+  asan-source:
+    name: ASan + UBSan (source-built DuckDB, no jemalloc)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    env:
+      RUSTFLAGS: "-Zsanitizer=address"
+      CFLAGS: "-fno-omit-frame-pointer"
+      CXXFLAGS: "-fno-omit-frame-pointer"
+      # Disable DuckDB's bundled jemalloc so vector/LIST/string buffers use
+      # malloc/free and are tracked by ASan/LSan.
+      DUCKDB_NO_JEMALLOC: "1"
+      DUCKDB_BUILD_DISABLE_JEMALLOC: "1"
+      CMAKE_ARGS: "-DSKIP_EXTENSIONS=jemalloc -DENABLE_EXTENSION_AUTOLOADING=0"
+      ASAN_OPTIONS: "detect_leaks=1:detect_stack_use_after_return=1:strict_string_checks=1"
+      LSAN_OPTIONS: "suppressions=${{ github.workspace }}/lsan-suppressions.txt:print_suppressions=0:malloc_context_size=30"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with:
+          toolchain: nightly
+          components: rust-src
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cache-targets: false
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Run ffi_roundtrip under ASan + LSan against source-built DuckDB
+        run: |
+          set -euo pipefail
+          cargo +nightly test -p quack-rs-tools -Zbuild-std --target x86_64-unknown-linux-gnu \
+            --features bundled-test,duckdb-2-0 --test ffi_roundtrip

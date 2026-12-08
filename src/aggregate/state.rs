@@ -99,6 +99,37 @@ impl core::hash::Hasher for Fnv1a {
     }
 }
 
+/// Clears the low bit of `raw` so `TAG_KEY ^ salt` stays odd, and returns `2`
+/// in the 1-in-2^(bits-1) case that `raw & !1 == 0` so the salt is always
+/// nonzero and even.
+const fn mask_process_salt(raw: usize) -> usize {
+    let masked = raw & !1;
+    if masked == 0 {
+        2
+    } else {
+        masked
+    }
+}
+
+/// Per-process random salt mixed into every [`FfiState`] tag so that
+/// uninitialised or attacker-controlled bytes cannot predict a valid tag across
+/// runs (`FFI-08`). Its low bit is always 0 so `TAG_KEY ^ salt` stays odd and
+/// nonzero.
+fn process_salt() -> usize {
+    use core::hash::{BuildHasher, Hasher};
+    static SALT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *SALT.get_or_init(|| {
+        let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+        h.write_u64(0xA5A5_5A5A_C3C3_3C3C);
+        #[allow(
+            clippy::cast_possible_truncation,
+            reason = "truncating the 64-bit random hash to usize on 32-bit targets keeps the low bits as salt"
+        )]
+        let raw = h.finish() as usize;
+        mask_process_salt(raw)
+    })
+}
+
 /// A generic FFI-compatible state wrapper for use with `DuckDB` aggregate functions.
 ///
 /// `FfiState<T>` describes the bytes `DuckDB` allocates for each aggregate
@@ -171,7 +202,7 @@ impl core::hash::Hasher for Fnv1a {
 /// dropped. A `T` stored inline costs nothing more: its bytes belong to
 /// `DuckDB`'s hash table, which `DuckDB` frees. What leaks is whatever `T`
 /// itself owns on the heap (a `Vec`, a `String`, a `HashMap`), and, for a
-/// boxed `T`, the box. `DuckDB` 2.0.0 still behaves this way (pinned by
+/// boxed `T`, the box. `DuckDB` 2.0.0 and 2.0.1 still behave this way (pinned by
 /// `tests/aggregate_leaks.rs`). Before 2.0.0 the same holds for a window
 /// frame with an `EXCLUDE` clause, whose segment tree initialises one extra
 /// state per row and never destroys it (item 35; 5000 `T`s undropped over a
@@ -273,7 +304,7 @@ impl<T: AggregateState> FfiState<T> {
     /// default release profile (16 codegen units, no fat LTO) `init`,
     /// `with_state` and `destroy` could each see a different address.
     fn tag_for(boxed: *const T) -> usize {
-        (boxed as usize) ^ Self::TAG_KEY ^ Self::salt(Self::type_hash())
+        (boxed as usize) ^ Self::TAG_KEY ^ Self::salt(Self::type_hash()) ^ process_salt()
     }
 
     /// FNV-1a over `T`'s `TypeId`, as its `Hash` impl feeds it: the same
@@ -281,9 +312,10 @@ impl<T: AggregateState> FfiState<T> {
     fn type_hash() -> usize {
         let mut hasher = Fnv1a::new();
         core::hash::Hash::hash(&core::any::TypeId::of::<T>(), &mut hasher);
-        // Truncation on 32-bit targets keeps the low half, which is as good a
-        // salt as any.
-        #[allow(clippy::cast_possible_truncation)]
+        #[allow(
+            clippy::cast_possible_truncation,
+            reason = "truncation on 32-bit targets keeps the low half as salt"
+        )]
         let hash = core::hash::Hasher::finish(&hasher) as usize;
         hash
     }
@@ -385,6 +417,18 @@ impl<T: AggregateState> FfiState<T> {
         info: duckdb_function_info,
         state: duckdb_aggregate_state,
     ) {
+        if state.is_null() {
+            if !info.is_null() {
+                let c_msg = crate::callback::message_to_c_string(
+                    "quack-rs: aggregate state initialiser received a null state pointer",
+                );
+                // SAFETY: `info` is non-null and valid per DuckDB's callback contract.
+                unsafe {
+                    libduckdb_sys::duckdb_aggregate_function_set_error(info, c_msg.as_ptr());
+                }
+            }
+            return;
+        }
         let payload = Self::payload(state);
         // SAFETY: `state` is `size()` writable bytes aligned to `usize`, so
         // the tag word and (for a boxed `T`) the pointer word after it are in
@@ -526,6 +570,9 @@ impl<T: AggregateState> FfiState<T> {
     ///
     /// `state` must be a slot [`init_callback`][Self::init_callback] has run on.
     unsafe fn value(state: duckdb_aggregate_state) -> Option<*mut T> {
+        if state.is_null() {
+            return None;
+        }
         let payload = Self::payload(state);
         // SAFETY: `init_callback` wrote the tag word, and for a boxed `T` the
         // pointer word.
@@ -640,7 +687,10 @@ mod tests {
     impl AggregateState for Big {}
 
     /// Aligned more strictly than `usize`.
-    #[allow(dead_code)] // only its layout matters
+    #[allow(
+        dead_code,
+        reason = "test state type; only its size and alignment matter"
+    )]
     #[derive(Default)]
     #[repr(align(32))]
     struct Aligned(u8);
@@ -650,12 +700,18 @@ mod tests {
     struct Zst;
     impl AggregateState for Zst {}
 
-    #[allow(dead_code)] // only its layout matters
+    #[allow(
+        dead_code,
+        reason = "test state type; only its size and alignment matter"
+    )]
     #[derive(Default)]
     struct Odd([u8; 3]);
     impl AggregateState for Odd {}
 
-    #[allow(dead_code)] // only its layout matters
+    #[allow(
+        dead_code,
+        reason = "test state type; only its size and alignment matter"
+    )]
     struct AtLimit([u8; INLINE_LIMIT]);
     impl Default for AtLimit {
         fn default() -> Self {
@@ -664,7 +720,10 @@ mod tests {
     }
     impl AggregateState for AtLimit {}
 
-    #[allow(dead_code)] // only its layout matters
+    #[allow(
+        dead_code,
+        reason = "test state type; only its size and alignment matter"
+    )]
     struct OverLimit([u8; INLINE_LIMIT + 1]);
     impl Default for OverLimit {
         fn default() -> Self {
@@ -751,21 +810,33 @@ mod tests {
     /// (no box) is the key itself.
     #[test]
     fn a_tag_is_the_box_address_xor_the_types_key() {
-        // Pin the whole structure `addr ^ TAG_KEY ^ salt` against `TAG_KEY`
-        // and the salt directly. Asserting only `tag ^ key == addr` is weaker:
-        // it also holds when the second XOR is an AND and `addr` is a submask
-        // of the salt.
+        // Pin the whole structure `addr ^ TAG_KEY ^ salt ^ process_salt`
+        // against `TAG_KEY` and the salts directly. Asserting only
+        // `tag ^ key == addr` is weaker: it also holds when the second XOR is
+        // an AND and `addr` is a submask of the salt.
         let salt = FfiState::<Counter>::salt(FfiState::<Counter>::type_hash());
-        let key = FfiState::<Counter>::TAG_KEY ^ salt;
+        let psalt = process_salt();
+        assert_eq!(psalt & 1, 0);
+        let key = FfiState::<Counter>::TAG_KEY ^ salt ^ psalt;
+        assert_eq!(key & 1, 1);
+        assert_ne!(key, 0);
         // An inline state (null box) carries the key itself.
         assert_eq!(FfiState::<Counter>::tag_for(core::ptr::null()), key);
         for addr in [0x10_usize, 0x1000, 0xFFFF_FFF0, usize::MAX & !0xF] {
             let boxed = core::ptr::without_provenance::<Counter>(addr);
             let tag = FfiState::<Counter>::tag_for(boxed);
-            assert_eq!(tag, addr ^ FfiState::<Counter>::TAG_KEY ^ salt, "{addr:#x}");
+            assert_eq!(
+                tag,
+                addr ^ FfiState::<Counter>::TAG_KEY ^ salt ^ psalt,
+                "{addr:#x}"
+            );
             // And two tags of one type differ exactly where the addresses do.
             assert_eq!(tag ^ key, addr, "{addr:#x}");
         }
+        // Null state pointer returns None without dereferencing.
+        assert!(unsafe { FfiState::<Counter>::with_state(core::ptr::null_mut()) }.is_none());
+        assert!(unsafe { FfiState::<Counter>::with_state_mut(core::ptr::null_mut()) }.is_none());
+        unsafe { FfiState::<Counter>::init_callback(core::ptr::null_mut(), core::ptr::null_mut()) };
     }
 
     /// The key is odd, whatever the type hash, so no zeroed slot and no
@@ -1115,5 +1186,17 @@ mod tests {
         let first = unsafe { FfiState::<TrackedBig>::with_state(states[0]) }.map(|t| t.values[0]);
         assert_eq!(first, Some(7));
         destroy::<TrackedBig>(&mut states);
+    }
+
+    #[test]
+    fn process_salt_is_even_nonzero_and_stable() {
+        assert_eq!(mask_process_salt(0), 2);
+        assert_eq!(mask_process_salt(1), 2);
+        assert_eq!(mask_process_salt(0x1234), 0x1234);
+        assert_eq!(mask_process_salt(0x1235), 0x1234);
+        let salt = process_salt();
+        assert_ne!(salt, 0);
+        assert_eq!(salt & 1, 0);
+        assert_eq!(process_salt(), salt);
     }
 }

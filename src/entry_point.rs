@@ -245,7 +245,7 @@ macro_rules! entry_point {
 /// This is the recommended alternative to [`entry_point!`][crate::entry_point!]. The `v2` is
 /// quack-rs's own: this is the second version of *its* entry-point macro, and it is a C API
 /// **v1** entry point like `entry_point!`, not an entry point for `DuckDB`'s separate C API v2
-/// (`duckdb_extension_v2.h`), which quack-rs does not target. The registration
+/// (`duckdb_extension_v2.h`; for that, enable `capi-v2-unstable` and use `v2_entry_point!`). The registration
 /// callback receives a <code>&[Connection]</code> instead of a raw `duckdb_connection`,
 /// giving access to the [`Registrar`][crate::connection::Registrar] trait and to
 /// both the connection and database handles.
@@ -318,7 +318,10 @@ macro_rules! __quack_rs_entry_point_fn {
         // `unsafe { … }` a registration closure rightly writes around its own
         // unsafe calls would otherwise warn as nested (`unused_unsafe`), and
         // fail a `-D warnings` build of the extension.
-        #[allow(unused_unsafe)]
+        #[allow(
+            unused_unsafe,
+            reason = "macro expands $register inside an unsafe block in an unsafe fn, which would otherwise trigger nested unused_unsafe"
+        )]
         pub unsafe extern "C" fn $fn_name(
             info: ::libduckdb_sys::duckdb_extension_info,
             access: *const ::libduckdb_sys::duckdb_extension_access,
@@ -330,7 +333,7 @@ macro_rules! __quack_rs_entry_point_fn {
                 $crate::entry_point::$helper(
                     info,
                     access,
-                    $crate::DUCKDB_API_VERSION,
+                    $crate::abi::default_api_version(),
                     $options,
                     || $register,
                 )
@@ -442,7 +445,9 @@ where
 /// `C_STRUCT` with C API v1.5.6 ([`DUCKDB_API_VERSION_1_5_6`][crate::DUCKDB_API_VERSION_1_5_6]),
 /// built against the v1.5.6 bindings, which `DuckDB` before v1.5.6 refuses, or
 /// `C_STRUCT_UNSTABLE` on `DuckDB` 1.x, which pins the binary to one release
-/// (`DuckDB` 2.0 cannot load a `C_STRUCT_UNSTABLE` binary built by quack-rs).
+/// (`DuckDB` 2.0 routes `C_STRUCT_UNSTABLE` to the C API v2 entry point
+/// `<name>_init_c_api_v2`, so it cannot load a V1 `C_STRUCT_UNSTABLE` binary;
+/// for C API v2, enable `capi-v2-unstable` and use `v2_entry_point!`).
 ///
 /// # Safety
 ///
@@ -477,15 +482,32 @@ pub unsafe fn init_extension_with_options<F>(
 where
     F: FnOnce(duckdb_connection) -> Result<(), ExtensionError>,
 {
-    // SAFETY: `init_extension_internal`'s `# Safety` is "same invariants as
-    // `init_extension`", which this function's own `# Safety` ("same invariants as
-    // `init_extension`") passes on unchanged: `info` and `access` are the pointers DuckDB
-    // passed to the entry point, valid for the duration of this call.
-    match unsafe { init_extension_internal(info, access, api_version, options, register) } {
-        Ok(result) => result,
-        Err(e) => {
-            // SAFETY: access is a valid pointer per the caller's contract.
-            unsafe { report_error(info, access, &e) };
+    let effective_api_version = options.get_api_version().unwrap_or(api_version);
+    // Catch any panic anywhere in entry-point initialization so nothing can
+    // unwind across the `extern "C"` boundary (`FFI-10`).
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        // SAFETY: `init_extension_internal`'s `# Safety` is "same invariants as
+        // `init_extension`", which this function's own `# Safety` passes on unchanged.
+        unsafe { init_extension_internal(info, access, effective_api_version, options, register) }
+    }));
+    match outcome {
+        Ok(Ok(result)) => result,
+        Ok(Err(e)) => {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                // SAFETY: access is a valid pointer per the caller's contract.
+                unsafe { report_error(info, access, &e) };
+            }));
+            false
+        }
+        Err(panic) => {
+            let err = ExtensionError::new(format!(
+                "extension initialization panicked: {}",
+                crate::callback::take_panic_message(panic)
+            ));
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                // SAFETY: access is a valid pointer per the caller's contract.
+                unsafe { report_error(info, access, &err) };
+            }));
             false
         }
     }
@@ -593,15 +615,34 @@ pub unsafe fn init_extension_v2_with_options<F>(
 where
     F: FnOnce(&Connection) -> Result<(), crate::error::ExtensionError>,
 {
-    // SAFETY: `init_extension_v2_internal`'s `# Safety` is "same invariants as
-    // `init_extension_v2`", which this function's own `# Safety` ("same invariants as
-    // `init_extension_v2`") passes on unchanged: `info` and `access` are the pointers
-    // DuckDB passed to the entry point, valid for the duration of this call.
-    match unsafe { init_extension_v2_internal(info, access, api_version, options, register) } {
-        Ok(result) => result,
-        Err(e) => {
-            // SAFETY: access is a valid pointer per the caller's contract.
-            unsafe { report_error(info, access, &e) };
+    let effective_api_version = options.get_api_version().unwrap_or(api_version);
+    // Catch any panic anywhere in entry-point initialization so nothing can
+    // unwind across the `extern "C"` boundary (`FFI-10`).
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        // SAFETY: `init_extension_v2_internal`'s `# Safety` is "same invariants as
+        // `init_extension_v2`", which this function's own `# Safety` passes on unchanged.
+        unsafe {
+            init_extension_v2_internal(info, access, effective_api_version, options, register)
+        }
+    }));
+    match outcome {
+        Ok(Ok(result)) => result,
+        Ok(Err(e)) => {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                // SAFETY: access is a valid pointer per the caller's contract.
+                unsafe { report_error(info, access, &e) };
+            }));
+            false
+        }
+        Err(panic) => {
+            let err = ExtensionError::new(format!(
+                "extension initialization panicked: {}",
+                crate::callback::take_panic_message(panic)
+            ));
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                // SAFETY: access is a valid pointer per the caller's contract.
+                unsafe { report_error(info, access, &err) };
+            }));
             false
         }
     }
@@ -645,8 +686,13 @@ where
     // bindings' own initialiser, which reads past the end of an older engine's
     // table: see `api_init`.
     let have_api = unsafe {
-        api_init::init_dispatch_table(info, access, api_version, options.get_abi_policy())
-            .map_err(|e| crate::error::ExtensionError::new(e.to_string()))?
+        api_init::init_dispatch_table(
+            info,
+            access,
+            api_version,
+            options.get_abi_policy().effective(),
+        )
+        .map_err(crate::error::ExtensionError::new)?
     };
 
     if !have_api {
@@ -657,7 +703,7 @@ where
     // stable prefix. See `crate::abi` for why this matters.
     //
     // SAFETY: the dispatch table was initialised by the call above.
-    unsafe { enforce_abi_policy(info, access, options.get_abi_policy())? };
+    unsafe { enforce_abi_policy(info, access, options.get_abi_policy().effective())? };
 
     // Step 2: Get the database handle. `None` means DuckDB failed and has
     // already recorded why; reporting again would overwrite its message.
@@ -735,8 +781,13 @@ where
     // bindings' own initialiser, which reads past the end of an older engine's
     // table: see `api_init`.
     let have_api = unsafe {
-        api_init::init_dispatch_table(info, access, api_version, options.get_abi_policy())
-            .map_err(|e| ExtensionError::new(e.to_string()))?
+        api_init::init_dispatch_table(
+            info,
+            access,
+            api_version,
+            options.get_abi_policy().effective(),
+        )
+        .map_err(ExtensionError::new)?
     };
 
     if !have_api {
@@ -750,7 +801,7 @@ where
     // stable prefix. See `crate::abi` for why this matters.
     //
     // SAFETY: the dispatch table was initialised by the call above.
-    unsafe { enforce_abi_policy(info, access, options.get_abi_policy())? };
+    unsafe { enforce_abi_policy(info, access, options.get_abi_policy().effective())? };
 
     // Step 2: Get the database handle. `None` means DuckDB failed and has
     // already recorded why; reporting again would overwrite its message.

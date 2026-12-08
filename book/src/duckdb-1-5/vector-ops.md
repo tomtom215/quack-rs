@@ -54,7 +54,7 @@ use quack_rs::types::{LogicalType, TypeId};
 use quack_rs::vector::ops::copy_selected;
 use quack_rs::vector::{OwnedVector, VectorReader, VectorWriter};
 
-# std::mem::forget(quack_rs::testing::InMemoryDb::open().unwrap());
+# std::mem::forget(quack_rs_tools::testing::InMemoryDb::open().unwrap());
 # fn demo() -> Result<(), quack_rs::error::ExtensionError> {
 let ty = LogicalType::new(TypeId::BigInt);
 let src = OwnedVector::new(&ty, 8)?;

@@ -85,7 +85,7 @@ use crate::table::TableFunctionBuilder;
 /// implement it around any handle, so a safe method could not rely on the
 /// handle being valid. Making them safe would mean `unsafe trait Registrar`, a
 /// breaking change for every implementor (including test doubles like
-/// [`MockRegistrar`][crate::testing::MockRegistrar]) that buys nothing for the
+/// `MockRegistrar` in `quack-rs-tools`) that buys nothing for the
 /// one implementation the entry point hands out.
 ///
 /// # Example
@@ -118,7 +118,7 @@ pub trait Registrar {
     ///
     /// The default implementation hands the underlying builder to
     /// [`register_scalar`][Self::register_scalar], so existing implementations
-    /// (including [`MockRegistrar`][crate::testing::MockRegistrar]) need no
+    /// (including `MockRegistrar` in `quack-rs-tools`) need no
     /// change. An implementation must register that builder as it receives it:
     /// the closure's trampoline refuses to run, with a SQL error, if the
     /// signature was edited on the way.
@@ -361,7 +361,10 @@ impl Connection {
     /// # Safety
     ///
     /// The underlying connection must be valid for the duration of this call.
-    pub unsafe fn query(&self, sql: &str) -> Result<crate::query::QueryResult, ExtensionError> {
+    pub unsafe fn query(
+        &self,
+        sql: &str,
+    ) -> Result<crate::query::QueryResult<'static>, ExtensionError> {
         // SAFETY: self.con is valid per Connection invariant.
         unsafe { crate::query::query(self.con, sql) }
     }
@@ -380,6 +383,39 @@ impl Connection {
         unsafe { crate::query::execute(self.con, sql) }
     }
 
+    /// Parses, prepares, and executes `sql` as **exactly one** SQL statement
+    /// on this connection (`ACID-A3`).
+    ///
+    /// # Errors
+    ///
+    /// See [`query::query_one`][crate::query::query_one].
+    ///
+    /// # Safety
+    ///
+    /// The underlying connection must be valid for the duration of this call.
+    pub unsafe fn query_one(
+        &self,
+        sql: &str,
+    ) -> Result<crate::query::QueryResult<'static>, ExtensionError> {
+        // SAFETY: self.con is valid per Connection invariant.
+        unsafe { crate::query::query_one(self.con, sql) }
+    }
+
+    /// Parses, prepares, and executes `sql` as **exactly one** SQL statement
+    /// for its side effects, returning the number of rows changed (`ACID-A3`).
+    ///
+    /// # Errors
+    ///
+    /// See [`query::execute_one`][crate::query::execute_one].
+    ///
+    /// # Safety
+    ///
+    /// The underlying connection must be valid for the duration of this call.
+    pub unsafe fn execute_one(&self, sql: &str) -> Result<u64, ExtensionError> {
+        // SAFETY: self.con is valid per Connection invariant.
+        unsafe { crate::query::execute_one(self.con, sql) }
+    }
+
     /// Prepares `sql` on this connection.
     ///
     /// Use this rather than interpolating values into SQL text.
@@ -394,7 +430,7 @@ impl Connection {
     pub unsafe fn prepare(
         &self,
         sql: &str,
-    ) -> Result<crate::query::PreparedStatement, ExtensionError> {
+    ) -> Result<crate::query::PreparedStatement<'static>, ExtensionError> {
         // SAFETY: self.con is valid per Connection invariant.
         unsafe { crate::query::prepare(self.con, sql) }
     }

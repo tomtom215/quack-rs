@@ -120,7 +120,7 @@ impl Value {
         // SAFETY: `target` is a live handle (a `LogicalType` invariant), and
         // a non-null `Value` means the C API is initialised.
         let target_id = unsafe { target.try_get_type_id() }?;
-        if !self.is_sql_null() && !self.payload_casts_safely(target_id) {
+        if !self.is_sql_null() && !self.payload_casts_safely(target) {
             return None;
         }
         let copy = self.cast_into(target)?;
@@ -129,30 +129,179 @@ impl Value {
 
     /// Whether every payload inside this (non-NULL) value is one `DuckDB`
     /// converts without throwing through the C API or overflowing: the
-    /// `renderable` check (`render_guard.rs`), element by element, with an
-    /// `ARRAY` first turned into a `LIST` of its own element type so that its
-    /// elements can be checked too. Then, as in the scalar getters, a
-    /// timestamp-to-time pair `DuckDB` converts with a throwing loop is
-    /// checked against the exact condition it fails on.
+    /// `renderable` check (`render_guard.rs`), element by element (including
+    /// nested `ARRAY`s), followed by recursive `cast_guard` checks across both
+    /// scalar and nested container targets (`PREC-05`).
     // Every path past the null-handle check calls DuckDB, so a `--lib` mutation run
     // with no engine cannot reach it; covered end to end in tests/ffi_roundtrip.
     #[cfg_attr(test, mutants::skip)]
-    fn payload_casts_safely(&self, target: TypeId) -> bool {
+    fn payload_casts_safely(&self, target: &LogicalType) -> bool {
+        if !self.renderable() {
+            return false;
+        }
+        self.nested_cast_guards_pass(target, 0)
+    }
+
+    /// Recursively checks [`cast_guard`] at the current value and across any
+    /// nested `LIST`, `ARRAY`, `MAP`, or `STRUCT` children matching `target`.
+    ///
+    /// Fails closed (returns `false`) if nesting exceeds 64 levels or if child
+    /// types/elements cannot be inspected.
+    #[cfg_attr(test, mutants::skip)]
+    fn nested_cast_guards_pass(&self, target: &LogicalType, depth: usize) -> bool {
+        const MAX_DEPTH: usize = 64;
+        if depth >= MAX_DEPTH {
+            return false;
+        }
+        if self.raw.is_null() || self.is_sql_null() {
+            return true;
+        }
         let Some(source) = self.type_id() else {
             return false;
         };
-        let checked = if source == TypeId::Array {
-            self.array_as_list().is_some_and(|list| list.renderable())
-        } else {
-            self.renderable()
+        // SAFETY: `target` is a live `LogicalType`.
+        let Some(target_id) = (unsafe { target.try_get_type_id() }) else {
+            return false;
         };
-        if !checked {
+        if let Some(guard) = cast_guard(source, target_id) {
+            if !self
+                .temporal_payload(source)
+                .is_some_and(|v| guard.accepts(v))
+            {
+                return false;
+            }
+        }
+        match (source, target_id) {
+            (TypeId::List | TypeId::Array, TypeId::List | TypeId::Array) => {
+                self.list_or_array_cast_guards_pass(target, target_id, depth + 1)
+            }
+            (TypeId::Map, TypeId::Map) => self.map_cast_guards_pass(target, depth + 1),
+            (TypeId::Struct, TypeId::Struct) => self.struct_cast_guards_pass(target, depth + 1),
+            _ => true,
+        }
+    }
+
+    /// Recursively verifies [`cast_guard`] on every element of a `LIST`/`ARRAY`
+    /// cast target. Fails closed if the child type or elements cannot be read.
+    #[cfg_attr(test, mutants::skip)]
+    fn list_or_array_cast_guards_pass(
+        &self,
+        target: &LogicalType,
+        target_id: TypeId,
+        next_depth: usize,
+    ) -> bool {
+        let raw_child = if target_id == TypeId::List {
+            // SAFETY: `target` is a live LIST logical type.
+            unsafe { libduckdb_sys::duckdb_list_type_child_type(target.as_raw()) }
+        } else {
+            // SAFETY: `target` is a live ARRAY logical type.
+            unsafe { duckdb_array_type_child_type(target.as_raw()) }
+        };
+        if raw_child.is_null() {
             return false;
         }
-        cast_guard(source, target).is_none_or(|guard| {
-            self.temporal_payload(source)
-                .is_some_and(|v| guard.accepts(v))
+        // SAFETY: `raw_child` is a non-null owned logical type.
+        let child_ty = unsafe { LogicalType::from_raw(raw_child) };
+        let Some(items) = self.array_items() else {
+            return false;
+        };
+        items
+            .iter()
+            .all(|item| item.nested_cast_guards_pass(&child_ty, next_depth))
+    }
+
+    /// Recursively verifies [`cast_guard`] on every key/value entry of a `MAP`
+    /// cast target. Fails closed if the target key/value types are unavailable.
+    #[cfg_attr(test, mutants::skip)]
+    fn map_cast_guards_pass(&self, target: &LogicalType, next_depth: usize) -> bool {
+        // SAFETY: `target` is a live MAP logical type.
+        let raw_k = unsafe { libduckdb_sys::duckdb_map_type_key_type(target.as_raw()) };
+        // SAFETY: `target` is a live MAP logical type.
+        let raw_v = unsafe { libduckdb_sys::duckdb_map_type_value_type(target.as_raw()) };
+        if raw_k.is_null() || raw_v.is_null() {
+            return false;
+        }
+        // SAFETY: `raw_k` and `raw_v` are non-null owned logical types.
+        let k_ty = unsafe { LogicalType::from_raw(raw_k) };
+        // SAFETY: as above.
+        let v_ty = unsafe { LogicalType::from_raw(raw_v) };
+        (0..self.map_len()).all(|i| {
+            self.map_key(i)
+                .is_none_or(|k| k.nested_cast_guards_pass(&k_ty, next_depth))
+                && self
+                    .map_value(i)
+                    .is_none_or(|v| v.nested_cast_guards_pass(&v_ty, next_depth))
         })
+    }
+
+    /// Recursively verifies [`cast_guard`] on every field of a `STRUCT` cast
+    /// target (matching by case-insensitive field name when both structs are
+    /// named, or positionally otherwise). Fails closed if any target child type
+    /// cannot be read.
+    #[cfg_attr(test, mutants::skip)]
+    fn struct_cast_guards_pass(&self, target: &LogicalType, next_depth: usize) -> bool {
+        // SAFETY: `target` is a live STRUCT logical type.
+        let tgt_count = usize::try_from(unsafe {
+            libduckdb_sys::duckdb_struct_type_child_count(target.as_raw())
+        })
+        .unwrap_or(0);
+        let src_names = self.struct_field_names();
+        let mut tgt_fields = Vec::with_capacity(tgt_count);
+        for idx in 0..tgt_count {
+            // SAFETY: `idx < tgt_count`.
+            let raw_ty = unsafe {
+                libduckdb_sys::duckdb_struct_type_child_type(
+                    target.as_raw(),
+                    idx as libduckdb_sys::idx_t,
+                )
+            };
+            if raw_ty.is_null() {
+                return false;
+            }
+            // SAFETY: `raw_ty` is a non-null owned logical type.
+            let ty = unsafe { LogicalType::from_raw(raw_ty) };
+            // SAFETY: `idx < tgt_count`; DuckDB allocates the name with duckdb_malloc.
+            let name_ptr = unsafe {
+                libduckdb_sys::duckdb_struct_type_child_name(
+                    target.as_raw(),
+                    idx as libduckdb_sys::idx_t,
+                )
+            };
+            let name = if name_ptr.is_null() {
+                String::new()
+            } else {
+                // SAFETY: `name_ptr` is NUL-terminated and owned by us.
+                let s = unsafe { std::ffi::CStr::from_ptr(name_ptr) }
+                    .to_string_lossy()
+                    .into_owned();
+                // SAFETY: freed once here.
+                unsafe { libduckdb_sys::duckdb_free(name_ptr.cast()) };
+                s
+            };
+            tgt_fields.push((name, ty));
+        }
+        let named_match = !src_names.is_empty()
+            && src_names.iter().all(|n| !n.is_empty())
+            && !tgt_fields.is_empty()
+            && tgt_fields.iter().all(|(n, _)| !n.is_empty());
+        for (i, src_name) in src_names.iter().enumerate() {
+            let tgt_ty = if named_match {
+                tgt_fields
+                    .iter()
+                    .find(|(tn, _)| tn.eq_ignore_ascii_case(src_name))
+                    .map(|(_, ty)| ty)
+            } else {
+                tgt_fields.get(i).map(|(_, ty)| ty)
+            };
+            if let Some(tgt_ty) = tgt_ty {
+                if let Some(child) = self.struct_child(i) {
+                    if !child.nested_cast_guards_pass(tgt_ty, next_depth) {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
     }
 
     /// An `ARRAY` value cast to a `LIST` of its own element type; `None` for
@@ -166,7 +315,7 @@ impl Value {
     // Every path past the null-handle check calls DuckDB, so a `--lib` mutation run
     // with no engine cannot reach it; covered end to end in tests/ffi_roundtrip.
     #[cfg_attr(test, mutants::skip)]
-    fn array_as_list(&self) -> Option<Self> {
+    pub(super) fn array_as_list(&self) -> Option<Self> {
         if self.type_id() != Some(TypeId::Array) {
             return None;
         }

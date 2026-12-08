@@ -35,9 +35,10 @@
 //! read the WKB to confirm) and any type this crate does not know are refused.
 //!
 //! The C API can read a `LIST`'s elements, a `STRUCT`'s fields and a `MAP`'s
-//! entries, so those are checked element by element. It exposes no way to
-//! read an `ARRAY`'s elements or a `UNION`'s member, so one of those is
-//! refused when its type contains anything that would need a check.
+//! entries, and `ARRAY` elements are inspected by casting to a `LIST` view via
+//! `duckdb_create_list_value`, so all four are checked element by element. It
+//! exposes no way to read a `UNION`'s active member, so a `UNION` is refused
+//! whenever any of its member types would need a check.
 
 use super::temporal_checks::{temporal_in_range, time_tz_in_range};
 use super::Value;
@@ -55,23 +56,9 @@ const fn is_checked_temporal(id: TypeId) -> bool {
             | TypeId::TimestampNs
             | TypeId::TimestampTzNs
             | TypeId::Time
+            | TypeId::TimeNs
             | TypeId::TimeTz
-    ) || is_time_ns(id)
-}
-
-/// `TIME_NS`, which only exists with `duckdb-1-5`. One function with a cfg'd
-/// body rather than two cfg'd functions, so every build compiles, and a
-/// mutation test can reach, the body that runs.
-const fn is_time_ns(id: TypeId) -> bool {
-    #[cfg(feature = "duckdb-1-5")]
-    {
-        matches!(id, TypeId::TimeNs)
-    }
-    #[cfg(not(feature = "duckdb-1-5"))]
-    {
-        let _ = id;
-        false
-    }
+    )
 }
 
 /// Whether `DuckDB` renders every payload of a value of type `id`, so that no
@@ -99,8 +86,6 @@ const fn renders_at_any_payload(id: TypeId) -> bool {
             | TypeId::Interval
             | TypeId::Uuid
             | TypeId::Enum
-            | TypeId::Bit
-            | TypeId::Varint
             | TypeId::SqlNull
     )
 }
@@ -140,16 +125,29 @@ impl Value {
                 self.map_key(i).is_none_or(|key| key.renderable())
                     && self.map_value(i).is_none_or(|value| value.renderable())
             }),
-            TypeId::Array | TypeId::Union => !self.type_contains_unchecked_payload(),
+            TypeId::Array => {
+                !self.type_contains_unchecked_payload()
+                    || self.array_as_list().is_some_and(|list| list.renderable())
+            }
+            TypeId::Union => !self.type_contains_unchecked_payload(),
             // `DuckDB`'s own `BIT` values are always well formed, but
             // `duckdb_create_bit` stores any bytes, and rendering a `BIT`
             // with no data byte writes 8 characters into a 0-byte buffer
             // (`Bit::ToString`). Reading the bytes of a non-NULL `BIT` is a
-            // plain copy, so the layout is checked here; inside an `ARRAY` or
-            // `UNION` it cannot be, and the allow-list below still applies.
+            // plain copy, so the layout is checked here; inside a `UNION` it
+            // cannot be (so `Bit` is excluded from `renders_at_any_payload`),
+            // while an `ARRAY` is inspected via its `LIST` copy above.
             TypeId::Bit => self
                 .bit_bytes()
                 .is_some_and(|bytes| super::bits::bit_layout_ok(&bytes)),
+            // An empty `BIGNUM` (0-byte payload built via raw
+            // `duckdb_create_bignum`) throws inside `DefaultCastAs(VARCHAR)` /
+            // `duckdb_get_bignum`. `cast_into` runs that cast inside DuckDB's
+            // C++ `try/catch` (`duckdb_create_list_value`), catching invalid
+            // payloads cleanly without aborting across FFI.
+            TypeId::Varint => self
+                .cast_into(&crate::types::LogicalType::new(TypeId::Varchar))
+                .is_some(),
             _ => renders_at_any_payload(id),
         }
     }
@@ -183,7 +181,7 @@ impl Value {
 
 #[cfg(test)]
 mod tests {
-    use super::{blocks_opaque_container, is_checked_temporal, is_time_ns, renders_at_any_payload};
+    use super::{blocks_opaque_container, is_checked_temporal, renders_at_any_payload};
     use crate::types::TypeId;
 
     /// Exactly the types `temporal_in_range` / `time_tz_in_range` judge are
@@ -199,10 +197,10 @@ mod tests {
             TypeId::TimestampNs,
             TypeId::TimestampTzNs,
             TypeId::Time,
+            TypeId::TimeNs,
             TypeId::TimeTz,
         ] {
             assert!(is_checked_temporal(id), "{id:?}");
-            assert!(!is_time_ns(id), "{id:?}");
         }
         for id in [
             TypeId::Date,
@@ -213,7 +211,6 @@ mod tests {
             TypeId::Struct,
         ] {
             assert!(!is_checked_temporal(id), "{id:?}");
-            assert!(!is_time_ns(id), "{id:?}");
         }
     }
 
@@ -241,8 +238,6 @@ mod tests {
             TypeId::Interval,
             TypeId::Uuid,
             TypeId::Enum,
-            TypeId::Bit,
-            TypeId::Varint,
             TypeId::SqlNull,
         ] {
             assert!(renders_at_any_payload(id), "{id:?}");
@@ -250,6 +245,8 @@ mod tests {
         }
         for id in [
             TypeId::Decimal,
+            TypeId::Bit,
+            TypeId::Varint,
             TypeId::Timestamp,
             TypeId::Time,
             TypeId::TimeTz,
@@ -291,10 +288,8 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "duckdb-1-5")]
     #[test]
     fn time_ns_is_checked() {
-        assert!(is_time_ns(TypeId::TimeNs));
         assert!(is_checked_temporal(TypeId::TimeNs));
     }
 }

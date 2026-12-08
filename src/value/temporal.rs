@@ -22,6 +22,8 @@
 //! `DATE` and `INTERVAL` stay infallible: `DuckDB` renders and converts every
 //! `i32` day count and every interval without throwing.
 
+#[cfg(feature = "duckdb-2-0")]
+use libduckdb_sys::duckdb_create_timestamp_tz_ns;
 use libduckdb_sys::{
     duckdb_create_date, duckdb_create_interval, duckdb_create_time, duckdb_create_time_tz_value,
     duckdb_create_timestamp, duckdb_create_timestamp_ms, duckdb_create_timestamp_ns,
@@ -227,39 +229,45 @@ impl Value {
     /// Pairs with [`as_timestamp_tz_ns`][Value::as_timestamp_tz_ns] and the
     /// [`TypeId::TimestampTzNs`] column type.
     ///
-    /// `DuckDB` 2.0.0 added `duckdb_create_timestamp_tz_ns` for this, but the
-    /// function sits in the two slots 2.0.0 appended to the C API struct, past
-    /// the 546 an extension built against the 1.5.2 - 1.5.6 bindings (and
-    /// every engine before 2.0.0) has. So this does not call it. It renders the
+    /// With the `duckdb-2-0` feature enabled, this calls `DuckDB`'s native
+    /// `duckdb_create_timestamp_tz_ns` (slot 546) directly with zero string
+    /// formatting or cast overhead. Without `duckdb-2-0`, it renders the
     /// `TIMESTAMP_NS` for `nanos` as text and casts the text to
-    /// `TIMESTAMPTZ_NS`, which works on any bindings; no cast reaches
-    /// `TIMESTAMPTZ_NS` from `TIMESTAMP_NS` directly in `DuckDB`'s default
-    /// cast set (`DefaultCasts::TimestampNsCastSwitch`), and the text form
-    /// carries all nine fractional digits.
+    /// `TIMESTAMPTZ_NS` so builds against 1.5.x bindings remain portable.
     ///
     /// # Errors
     ///
-    /// - `nanos` is below `-9_223_286_400_000_000_000` (`1677-09-22
-    ///   00:00:00`) and is not `-i64::MAX` (`-infinity`), as for
-    ///   [`timestamp_ns`][Self::timestamp_ns]. Every larger value is valid;
-    ///   `i64::MAX` is `infinity`.
-    /// - The engine is older than 2.0.0 and has no `TIMESTAMPTZ_NS` type.
+    /// - `nanos == i64::MIN` (not a valid finite instant or `±infinity`).
+    ///   Every value in `-i64::MAX..=i64::MAX` (`-infinity`,
+    ///   `1677-09-21 00:12:43.145224194`..`2262-04-11 23:47:16.854775806`,
+    ///   and `+infinity`) is accepted.
+    /// - Without `duckdb-2-0`, the engine is older than 2.0.0 and has no
+    ///   `TIMESTAMPTZ_NS` type.
     pub fn timestamp_tz_ns(nanos: i64) -> Result<Self, ExtensionError> {
         let nanos = check(
             TypeId::TimestampTzNs,
             nanos,
             "timestamp_tz_ns",
-            "TIMESTAMPTZ_NS 1677-09-22 00:00:00 to 2262-04-11 23:47:16.854775806, or ±infinity (±i64::MAX)",
+            "TIMESTAMPTZ_NS 1677-09-21 00:12:43.145224194 to 2262-04-11 23:47:16.854775806, or ±infinity (±i64::MAX)",
         )?;
-        let text = utc_text(Self::timestamp_ns(nanos)?.as_str()?, nanos);
-        Self::varchar(&text)
-            .cast_copy(TypeId::TimestampTzNs)
-            .ok_or_else(|| {
-                ExtensionError::new(
-                    "Value::timestamp_tz_ns: this DuckDB has no TIMESTAMPTZ_NS type \
-                     (it was added in DuckDB 2.0.0)",
-                )
-            })
+        #[cfg(feature = "duckdb-2-0")]
+        {
+            // SAFETY: a plain by-value struct, range-checked above (`nanos != i64::MIN`).
+            let raw = unsafe { duckdb_create_timestamp_tz_ns(duckdb_timestamp_ns { nanos }) };
+            Ok(Self { raw })
+        }
+        #[cfg(not(feature = "duckdb-2-0"))]
+        {
+            let text = utc_text(Self::timestamp_ns(nanos)?.as_str()?, nanos);
+            Self::varchar(&text)
+                .cast_copy(TypeId::TimestampTzNs)
+                .ok_or_else(|| {
+                    ExtensionError::new(
+                        "Value::timestamp_tz_ns: this DuckDB has no TIMESTAMPTZ_NS type \
+                         (it was added in DuckDB 2.0.0)",
+                    )
+                })
+        }
     }
 
     /// Creates an `INTERVAL` value.
@@ -294,6 +302,7 @@ impl Value {
 /// (the `TIMESTAMP_NS` for `nanos`) with the UTC offset a finite instant needs.
 /// A finite instant renders without an offset; say it is UTC, which is what the
 /// value means. The infinities render as words and take none.
+#[cfg(any(not(feature = "duckdb-2-0"), test))]
 fn utc_text(rendered: String, nanos: i64) -> String {
     if nanos == i64::MAX || nanos == -i64::MAX {
         rendered
@@ -358,11 +367,6 @@ mod tests {
             ("timestamp_ms", Value::timestamp_ms, i64::MIN),
             ("timestamp_ns", Value::timestamp_ns, i64::MIN),
             ("timestamp_tz_ns", Value::timestamp_tz_ns, i64::MIN),
-            (
-                "timestamp_tz_ns",
-                Value::timestamp_tz_ns,
-                -9_223_286_400_000_000_001,
-            ),
         ];
         #[cfg(feature = "duckdb-1-5")]
         let cases = {

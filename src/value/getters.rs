@@ -204,14 +204,24 @@ impl Value {
                 if self.is_sql_null() {
                     return None;
                 }
-                let copy = self.cast_copy(TypeId::TimestampNs)?;
-                // SAFETY: `cast_copy` returns a live, non-null, non-NULL
-                // `TIMESTAMP_NS` (it checks the type id and refuses null and
-                // SQL NULL), so `CAPIGetValue`'s unchecked `UnwrapValue` and
-                // `GetValue<T>` neither see null nor throw on NULL, and
-                // `duckdb_get_timestamp_ns`'s `DefaultTryCastAs` is a plain
-                // copy of a same-type value.
-                Some(unsafe { duckdb_get_timestamp_ns(copy.raw) }.nanos)
+                #[cfg(feature = "duckdb-2-0")]
+                {
+                    // SAFETY: `self.raw` is a live, non-null, non-NULL `TIMESTAMPTZ_NS`
+                    // value (verified by caller + `is_sql_null()` above), so
+                    // `duckdb_get_timestamp_tz_ns` reads its payload directly.
+                    Some(unsafe { libduckdb_sys::duckdb_get_timestamp_tz_ns(self.raw) }.nanos)
+                }
+                #[cfg(not(feature = "duckdb-2-0"))]
+                {
+                    let copy = self.cast_copy(TypeId::TimestampNs)?;
+                    // SAFETY: `cast_copy` returns a live, non-null, non-NULL
+                    // `TIMESTAMP_NS` (it checks the type id and refuses null and
+                    // SQL NULL), so `CAPIGetValue`'s unchecked `UnwrapValue` and
+                    // `GetValue<T>` neither see null nor throw on NULL, and
+                    // `duckdb_get_timestamp_ns`'s `DefaultTryCastAs` is a plain
+                    // copy of a same-type value.
+                    Some(unsafe { duckdb_get_timestamp_ns(copy.raw) }.nanos)
+                }
             }
             _ => None,
         }
@@ -224,9 +234,26 @@ impl Value {
             // SAFETY: `read_cast` passes a live, non-NULL handle of exactly
             // this type, so `duckdb_get_time`'s cast is a plain copy.
             TypeId::Time => self.read_cast(source, |v| unsafe { duckdb_get_time(v) }.micros),
-            #[cfg(feature = "duckdb-1-5")]
-            // SAFETY: as above, for `TIME_NS`.
-            TypeId::TimeNs => self.read_cast(source, |v| unsafe { duckdb_get_time_ns(v) }.nanos),
+            TypeId::TimeNs => {
+                #[cfg(feature = "duckdb-1-5")]
+                {
+                    // SAFETY: `read_cast` passes a live, non-NULL `TIME_NS` handle.
+                    self.read_cast(source, |v| unsafe { duckdb_get_time_ns(v) }.nanos)
+                }
+                #[cfg(not(feature = "duckdb-1-5"))]
+                {
+                    // Without `duckdb-1-5`, `duckdb_get_time_ns` is not linked;
+                    // `TIME_NS -> TIME` divides by 1000 without throwing, letting us
+                    // validate whether the time lies in 00:00:00..=24:00:00 (`PREC-04`).
+                    if self.is_sql_null() {
+                        return None;
+                    }
+                    let copy = self.cast_copy(TypeId::Time)?;
+                    // SAFETY: `copy` is a live, non-NULL `TIME` value.
+                    let micros = unsafe { duckdb_get_time(copy.raw) }.micros;
+                    micros.checked_mul(1_000)
+                }
+            }
             _ => self.timestamp_payload(source),
         }
     }
@@ -244,6 +271,7 @@ impl Value {
         match source {
             TypeId::TimeTz => self.time_tz_payload().is_some_and(time_tz_in_range),
             TypeId::Time
+            | TypeId::TimeNs
             | TypeId::Timestamp
             | TypeId::TimestampTz
             | TypeId::TimestampS
@@ -252,10 +280,9 @@ impl Value {
             | TypeId::TimestampTzNs => self
                 .temporal_payload(source)
                 .is_some_and(|v| temporal_in_range(source, v)),
-            #[cfg(feature = "duckdb-1-5")]
-            TypeId::TimeNs => self
-                .temporal_payload(source)
-                .is_some_and(|v| temporal_in_range(source, v)),
+            // Malformed 0-byte `BIGNUM` throws on cast; `renderable()` probes
+            // via `cast_into(VARCHAR)` inside DuckDB's C++ `try/catch`.
+            TypeId::Varint => self.renderable(),
             _ => true,
         }
     }

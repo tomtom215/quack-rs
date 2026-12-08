@@ -20,9 +20,76 @@
 //! forgotten.
 
 use libduckdb_sys::{
-    duckdb_validity_row_is_valid, duckdb_validity_set_row_invalid, duckdb_validity_set_row_valid,
     duckdb_vector, duckdb_vector_ensure_validity_writable, duckdb_vector_get_validity, idx_t,
 };
+
+/// Clears bits `[start, end)` in `mask` (marking those rows NULL) using
+/// word-level `u64` operations (`P6`).
+///
+/// # Safety
+///
+/// If `start < end` and `mask` is non-null, `mask` must be writable for words
+/// `(start >> 6)..=((end - 1) >> 6)`.
+#[inline]
+pub(crate) unsafe fn bitmap_clear_range(mask: *mut u64, start: usize, end: usize) {
+    if start >= end || mask.is_null() {
+        return;
+    }
+    let first_word = start >> 6;
+    let last_word = (end - 1) >> 6;
+    let first_bit = start & 63;
+    let last_bit = (end - 1) & 63;
+    let head_mask = u64::MAX << first_bit;
+    let tail_mask = u64::MAX >> (63 - last_bit);
+    if first_word == last_word {
+        let bits = head_mask & tail_mask;
+        // SAFETY: `first_word` is in bounds per caller's contract.
+        unsafe { *mask.add(first_word) &= !bits };
+    } else {
+        // SAFETY: `first_word..=last_word` are in bounds per caller's contract.
+        unsafe {
+            *mask.add(first_word) &= !head_mask;
+            for w in (first_word + 1)..last_word {
+                *mask.add(w) = 0;
+            }
+            *mask.add(last_word) &= !tail_mask;
+        }
+    }
+}
+
+/// Sets bits `[start, end)` in `mask` (marking those rows valid) using
+/// word-level `u64` operations (`P6`).
+///
+/// # Safety
+///
+/// If `start < end` and `mask` is non-null, `mask` must be writable for words
+/// `(start >> 6)..=((end - 1) >> 6)`.
+#[inline]
+pub(crate) unsafe fn bitmap_set_range(mask: *mut u64, start: usize, end: usize) {
+    if start >= end || mask.is_null() {
+        return;
+    }
+    let first_word = start >> 6;
+    let last_word = (end - 1) >> 6;
+    let first_bit = start & 63;
+    let last_bit = (end - 1) & 63;
+    let head_mask = u64::MAX << first_bit;
+    let tail_mask = u64::MAX >> (63 - last_bit);
+    if first_word == last_word {
+        let bits = head_mask & tail_mask;
+        // SAFETY: `first_word` is in bounds per caller's contract.
+        unsafe { *mask.add(first_word) |= bits };
+    } else {
+        // SAFETY: `first_word..=last_word` are in bounds per caller's contract.
+        unsafe {
+            *mask.add(first_word) |= head_mask;
+            for w in (first_word + 1)..last_word {
+                *mask.add(w) = u64::MAX;
+            }
+            *mask.add(last_word) |= tail_mask;
+        }
+    }
+}
 
 /// A wrapper around a `DuckDB` validity bitmap for reading or writing NULL flags.
 ///
@@ -101,8 +168,12 @@ impl ValidityBitmap<'_> {
         if self.validity.is_null() {
             return true;
         }
-        // SAFETY: `validity` is non-null and `idx` is in bounds per the caller's contract.
-        unsafe { duckdb_validity_row_is_valid(self.validity, idx) }
+        let Ok(row) = usize::try_from(idx) else {
+            return false;
+        };
+        // SAFETY: `validity` is non-null and `row` is in bounds per caller's contract;
+        // `duckdb.h` guarantees bit `row % 64` of word `row / 64` is 1 iff valid.
+        unsafe { (*self.validity.add(row >> 6) >> (row & 63)) & 1 != 0 }
     }
 
     /// Marks the row at `idx` as NULL (invalid).
@@ -121,8 +192,13 @@ impl ValidityBitmap<'_> {
             !self.validity.is_null(),
             "set_row_invalid called on a non-writable bitmap"
         );
-        // SAFETY: Bitmap is writable (ensured in constructor) and idx is in bounds.
-        unsafe { duckdb_validity_set_row_invalid(self.validity, idx) };
+        if self.validity.is_null() {
+            return;
+        }
+        if let Ok(row) = usize::try_from(idx) {
+            // SAFETY: Bitmap is writable (ensured in constructor) and row is in bounds.
+            unsafe { *self.validity.add(row >> 6) &= !(1_u64 << (row & 63)) };
+        }
     }
 
     /// Marks the row at `idx` as valid (non-NULL).
@@ -137,8 +213,37 @@ impl ValidityBitmap<'_> {
             !self.validity.is_null(),
             "set_row_valid called on a non-writable bitmap"
         );
-        // SAFETY: Bitmap is writable and idx is in bounds.
-        unsafe { duckdb_validity_set_row_valid(self.validity, idx) };
+        if self.validity.is_null() {
+            return;
+        }
+        if let Ok(row) = usize::try_from(idx) {
+            // SAFETY: Bitmap is writable and row is in bounds.
+            unsafe { *self.validity.add(row >> 6) |= 1_u64 << (row & 63) };
+        }
+    }
+
+    /// Marks every row in `range` as NULL (invalid) using word-level bit ops (`P6`).
+    ///
+    /// # Safety
+    ///
+    /// - This bitmap must have been created via [`ensure_writable`][Self::ensure_writable].
+    /// - Every index in `range` must be within the vector's capacity.
+    #[inline]
+    pub unsafe fn set_range_invalid(&mut self, range: core::ops::Range<usize>) {
+        // SAFETY: forwarded under caller's contract.
+        unsafe { bitmap_clear_range(self.validity, range.start, range.end) };
+    }
+
+    /// Marks every row in `range` as valid using word-level bit ops (`P6`).
+    ///
+    /// # Safety
+    ///
+    /// - This bitmap must have been created via [`ensure_writable`][Self::ensure_writable].
+    /// - Every index in `range` must be within the vector's capacity.
+    #[inline]
+    pub unsafe fn set_range_valid(&mut self, range: core::ops::Range<usize>) {
+        // SAFETY: forwarded under caller's contract.
+        unsafe { bitmap_set_range(self.validity, range.start, range.end) };
     }
 
     /// Returns the raw validity bitmap pointer.
@@ -173,5 +278,36 @@ mod tests {
         };
         // SAFETY: idx 0 is vacuously valid when bitmap is null.
         assert!(unsafe { bm.row_is_valid(0) });
+    }
+
+    #[test]
+    fn bitmap_clear_and_set_range_match_bit_oracle() {
+        use super::{bitmap_clear_range, bitmap_set_range};
+
+        let boundaries = [0, 1, 2, 62, 63, 64, 65, 127, 128, 129, 191, 192];
+        for &start in &boundaries {
+            for &end in &boundaries {
+                if start > end {
+                    continue;
+                }
+                let mut words = [u64::MAX; 3];
+                // SAFETY: `words` covers 192 bits.
+                unsafe { bitmap_clear_range(words.as_mut_ptr(), start, end) };
+                for bit in 0..192 {
+                    let got = (words[bit >> 6] >> (bit & 63)) & 1 != 0;
+                    let expected = !(start..end).contains(&bit);
+                    assert_eq!(got, expected, "clear [{start}..{end}) bit {bit}");
+                }
+
+                let mut words = [0_u64; 3];
+                // SAFETY: `words` covers 192 bits.
+                unsafe { bitmap_set_range(words.as_mut_ptr(), start, end) };
+                for bit in 0..192 {
+                    let got = (words[bit >> 6] >> (bit & 63)) & 1 != 0;
+                    let expected = (start..end).contains(&bit);
+                    assert_eq!(got, expected, "set [{start}..{end}) bit {bit}");
+                }
+            }
+        }
     }
 }

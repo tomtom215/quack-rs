@@ -10,12 +10,12 @@ use libduckdb_sys::{
     duckdb_fetch_chunk, duckdb_result, duckdb_result_error, duckdb_rows_changed, idx_t,
 };
 
-use super::cstr::c_str_to_owned;
+use super::cstr::{c_str_error_to_owned, c_str_to_owned};
 use super::{FetchState, OwnedDataChunk, QueryResult, ResultKind};
 use crate::error::ExtensionError;
 use crate::types::TypeId;
 
-impl QueryResult {
+impl QueryResult<'_> {
     /// Number of columns in the result.
     #[must_use]
     pub fn column_count(&self) -> usize {
@@ -67,7 +67,7 @@ impl QueryResult {
     /// Chunks hold at most `duckdb_vector_size()` rows; call this repeatedly:
     ///
     /// ```rust,no_run
-    /// # fn demo(mut result: quack_rs::query::QueryResult) -> Result<(), quack_rs::error::ExtensionError> {
+    /// # fn demo(mut result: quack_rs::query::QueryResult<'_>) -> Result<(), quack_rs::error::ExtensionError> {
     /// while let Some(chunk) = result.next_chunk()? {
     ///     // ... read chunk.size() rows ...
     /// #   let _ = chunk;
@@ -105,8 +105,10 @@ impl QueryResult {
         }
         // `duckdb_fetch_chunk` catches a failed `Fetch` and records it with
         // `QueryResult::SetError`; a clean end records nothing.
+        // Use lossy decoding so a non-UTF-8 error message can never be erased
+        // into `FetchState::Ended` (`ACID-C1`).
         // SAFETY: `self.result` is a live result owned by this value.
-        let error = unsafe { c_str_to_owned(duckdb_result_error(&raw mut self.result)) };
+        let error = unsafe { c_str_error_to_owned(duckdb_result_error(&raw mut self.result)) };
         self.fetch = error.map_or(FetchState::Ended, |message| {
             FetchState::Failed(format!(
                 "the result ended early: fetching the next chunk failed: {message}"
@@ -212,6 +214,27 @@ impl QueryResult {
         &self.result
     }
 
+    /// Gives up ownership and returns the raw result, which the caller must
+    /// destroy (`duckdb_destroy_result`) or hand back to
+    /// [`from_raw`][QueryResult::from_raw]. Whether [`next_chunk`][Self::next_chunk]
+    /// had reached the end is not carried over.
+    ///
+    /// The Rust-side state is released here: before 0.21.0 this `forget` the
+    /// whole value, so a result whose stream had failed leaked the error
+    /// message it held (`AUDIT.md` section 17, F-09). No longer `const` for
+    /// that reason: dropping a `String` is not a `const` operation.
+    #[must_use]
+    pub fn into_raw(self) -> duckdb_result {
+        let mut this = core::mem::ManuallyDrop::new(self);
+        // Drop what this value owns on the Rust side (a failed stream's
+        // message); only the `duckdb_result` passes to the caller, and
+        // `ManuallyDrop` keeps `Drop` from destroying it.
+        drop(core::mem::replace(&mut this.fetch, FetchState::Ended));
+        this.result
+    }
+}
+
+impl QueryResult<'static> {
     /// Takes ownership of a raw `duckdb_result`, which is then destroyed
     /// (`duckdb_destroy_result`) on drop: the way back into this crate's
     /// RAII for a result a raw call filled in (`duckdb_execute_pending`, for
@@ -247,20 +270,9 @@ impl QueryResult {
     pub const unsafe fn from_raw(result: duckdb_result) -> Self {
         Self::new(result)
     }
-
-    /// Gives up ownership and returns the raw result, which the caller must
-    /// destroy (`duckdb_destroy_result`) or hand back to
-    /// [`from_raw`][Self::from_raw]. Whether [`next_chunk`][Self::next_chunk]
-    /// had reached the end is not carried over.
-    #[must_use]
-    pub const fn into_raw(self) -> duckdb_result {
-        let raw = self.result;
-        std::mem::forget(self);
-        raw
-    }
 }
 
-impl std::fmt::Debug for QueryResult {
+impl std::fmt::Debug for QueryResult<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         // Deliberately does not call into DuckDB: `Debug` is often reached from
         // panic/assertion paths where an extra FFI call is unhelpful.
@@ -268,7 +280,7 @@ impl std::fmt::Debug for QueryResult {
     }
 }
 
-impl Drop for QueryResult {
+impl Drop for QueryResult<'_> {
     fn drop(&mut self) {
         // SAFETY: `self.result` was populated by DuckDB and is destroyed once.
         unsafe { duckdb_destroy_result(&raw mut self.result) };

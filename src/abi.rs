@@ -154,7 +154,7 @@
 //!
 //! Build against `DuckDB` v1.5.2 or newer bindings and stamp the binary
 //! `--abi-type C_STRUCT --duckdb-version v1.5.6` with
-//! [`append_metadata`][crate::validate] (with `extension-ci-tools`:
+//! `append_metadata` (in `quack-rs-tools`, or with `extension-ci-tools`:
 //! `TARGET_DUCKDB_VERSION=v1.5.6` and no `USE_UNSTABLE_C_API`). `DuckDB`
 //! v1.5.0 – v1.5.5 then refuse it at `LOAD` (their C API is v1.2.0), and
 //! v1.5.6 and v2.0.0 load it: v1.5.6 declared that whole layout stable, and
@@ -162,12 +162,14 @@
 //! belt-and-braces for builds where that metadata is missing or wrong — which
 //! includes every `LOAD '/path/to/ext.duckdb_extension'` during development.
 //!
-//! Do **not** stamp such a build `C_STRUCT_UNSTABLE` any more.
+//! Do **not** stamp a V1 build `C_STRUCT_UNSTABLE` any more.
 //! `DuckDB` 2.0 sends every `C_STRUCT_UNSTABLE` binary to a
 //! `<name>_init_c_api_v2` entry point (the C API v2 in `duckdb_extension_v2.h`),
-//! which quack-rs does not generate, so it fails to `LOAD` there with "did not
-//! contain function `<name>_init_c_api_v2`". On `DuckDB` 1.x it still pins the
-//! binary to one release.
+//! which a V1 entry point (`entry_point!` / `entry_point_v2!`) does not export,
+//! so it fails to `LOAD` there with "did not contain function
+//! `<name>_init_c_api_v2`". (To target the unstable C API v2 on `DuckDB` 2.0+,
+//! opt into the `capi-v2-unstable` feature and use `v2_entry_point!`.) On
+//! `DuckDB` 1.x it still pins the binary to one release.
 
 use core::ffi::c_void;
 use core::mem::size_of;
@@ -226,11 +228,79 @@ const KNOWN_LAYOUTS: &[LayoutEntry] = &[
 /// v1.5.2 – v1.5.6 layout and changed nothing else.
 const PREFIX_LAYOUTS: &[(usize, usize)] = &[(408, 428), (546, 548)];
 
+/// Returns the minimum number of `duckdb_ext_api_v1` slots that this build of
+/// `quack-rs` requires from the running `DuckDB` engine.
+///
+/// - Without `duckdb-1-5` (stable-only): [`STABLE_API_SLOT_COUNT`] (`357`).
+/// - With `duckdb-2-0`: `compiled` (requires the 2.0-appended slots, e.g. `548`).
+/// - With `duckdb-1-5` (without `duckdb-2-0`): `546` when compiled against the
+///   548-slot `DuckDB` 2.0 header (slots 546–547 are only used under
+///   `duckdb-2-0`, and slots `0..546` are ABI-identical to `v1.5.2–v1.5.6`),
+///   otherwise `compiled`.
+#[must_use]
+#[inline]
+pub const fn min_required_slots(compiled: usize) -> usize {
+    let unstable = uses_unstable_api();
+    min_required_slots_for(unstable, cfg!(feature = "duckdb-2-0"), compiled)
+}
+
+/// Pure feature-parameterized form of [`min_required_slots`].
+const fn min_required_slots_for(unstable: bool, duckdb_2_0: bool, compiled: usize) -> usize {
+    if !unstable {
+        STABLE_API_SLOT_COUNT
+    } else if duckdb_2_0 {
+        compiled
+    } else if compiled == 548 {
+        546
+    } else {
+        compiled
+    }
+}
+
+/// Returns the default C API version string for `entry_point!` /
+/// `entry_point_v2!` when no explicit version is configured via
+/// [`EntryPointOptions::api_version`][crate::entry_point::EntryPointOptions::api_version].
+///
+/// Returns `"v1.5.6"` ([`DUCKDB_API_VERSION_1_5_6`][crate::DUCKDB_API_VERSION_1_5_6])
+/// when the `duckdb-2-0` feature is enabled or `QUACK_RS_TARGET_DUCKDB_VERSION`
+/// is `>= v1.5.6`, and `"v1.2.0"` ([`DUCKDB_API_VERSION`][crate::DUCKDB_API_VERSION])
+/// otherwise.
+#[must_use]
+pub fn default_api_version() -> &'static str {
+    default_api_version_for(cfg!(feature = "duckdb-2-0"), built_against_version())
+}
+
+fn default_api_version_for(duckdb_2_0: bool, declared: Option<&str>) -> &'static str {
+    if duckdb_2_0
+        || declared
+            .and_then(parse_version)
+            .is_some_and(|v| v >= (1, 5, 6))
+    {
+        crate::DUCKDB_API_VERSION_1_5_6
+    } else {
+        crate::DUCKDB_API_VERSION
+    }
+}
+
 /// Returns `true` if a build against `compiled` slots dispatches correctly on
-/// an engine using `engine` slots: the layouts are the same, or `compiled` is a
-/// verified prefix of `engine`.
-fn layout_runs_on(compiled: usize, engine: usize) -> bool {
-    compiled == engine || PREFIX_LAYOUTS.contains(&(compiled, engine))
+/// an engine using `engine` slots: the layouts are the same, `compiled` is a
+/// verified prefix of `engine`, or `engine` is a verified prefix of `compiled`
+/// that still provides at least `min_required` slots.
+const fn layout_runs_on_with_min(compiled: usize, engine: usize, min_required: usize) -> bool {
+    if compiled == engine {
+        return true;
+    }
+    let mut rest = PREFIX_LAYOUTS;
+    while let Some((&(small, large), tail)) = rest.split_first() {
+        if small == compiled && large == engine {
+            return true;
+        }
+        if small == engine && large == compiled && engine >= min_required {
+            return true;
+        }
+        rest = tail;
+    }
+    false
 }
 
 /// The result of an ABI layout check.
@@ -326,37 +396,10 @@ impl AbiCheck {
         match self {
             Self::Compatible { .. } | Self::StableOnly => None,
             Self::LayoutMismatch {
-                engine_version,
+                engine_version: engine,
                 engine_slots,
                 compiled_slots,
-            } => {
-                // The `duckdb-1-5` wrappers do not exist in a 1.4-or-older
-                // header, so "rebuild against it" is only half the answer there.
-                let pre_1_5 = parse_version(engine_version).is_some_and(|v| v < (1, 5, 0));
-                let rebuild = if pre_1_5 {
-                    format!(
-                        "DuckDB {engine_version} is older than v1.5.0, so it cannot run an \
-                         extension that needs the `duckdb-1-5` features at all: build a variant \
-                         without them against DuckDB {engine_version}, or have users upgrade \
-                         DuckDB."
-                    )
-                } else {
-                    format!("Rebuild the extension against DuckDB {engine_version}.")
-                };
-                Some(format!(
-                    "DuckDB C extension API layout mismatch: this extension was built against a \
-                     duckdb_ext_api_v1 with {compiled_slots} slots, but DuckDB {engine_version} \
-                     provides {engine_slots}. The extension uses the unstable region of the C \
-                     API (quack-rs feature `duckdb-1-5`), whose slot indices differ between \
-                     these releases, so loading it would dispatch to the wrong functions. \
-                     {rebuild} Stamp a build that uses the unstable region with `--abi-type \
-                     C_STRUCT --duckdb-version v1.5.6` (with extension-ci-tools: \
-                     `TARGET_DUCKDB_VERSION=v1.5.6` and no `USE_UNSTABLE_C_API`) so DuckDB \
-                     itself refuses it before v1.5.6, from which that layout is stable. Not \
-                     `C_STRUCT_UNSTABLE`: DuckDB 2.0 loads such a binary only through the C API \
-                     v2 entry point, which quack-rs does not generate."
-                ))
-            }
+            } => Some(mismatch_msg(engine, *engine_slots, *compiled_slots)),
             Self::UnknownEngineVersion {
                 engine_version,
                 compiled_slots,
@@ -411,6 +454,54 @@ impl AbiCheck {
             )),
         }
     }
+}
+
+fn mismatch_msg(engine_version: &str, engine_slots: usize, compiled_slots: usize) -> String {
+    // `compiled_slots == 548 && engine_slots == 546` is not a mid-struct
+    // slot shift: DuckDB v2.0.0 appended slots 546–547 (used by `duckdb-2-0`)
+    // onto v1.5.2–v1.5.6's 546-slot prefix.
+    let needs_duckdb_2_0 = compiled_slots == 548 && engine_slots == 546;
+    // The `duckdb-1-5` wrappers do not exist in a 1.4-or-older
+    // header, so "rebuild against it" is only half the answer there.
+    let pre_1_5 = parse_version(engine_version).is_some_and(|v| v < (1, 5, 0));
+    let detail = if needs_duckdb_2_0 {
+        format!(
+            "The extension requires DuckDB 2.0-appended C API slots (quack-rs feature \
+             `duckdb-2-0`), which DuckDB {engine_version} does not provide (slots \
+             0..546 are ABI-identical, but slots 546..548 were appended in DuckDB \
+             v2.0.0). Have users upgrade to DuckDB v2.0.0 or later, or rebuild the \
+             extension without the `duckdb-2-0` feature (leaving `duckdb-1-5` / \
+             `duckdb-1-5-3` / `duckdb-1-5-4`, which run on both v1.5.6 and v2.0.x)."
+        )
+    } else if pre_1_5 {
+        format!(
+            "The extension uses the unstable region of the C API (quack-rs feature \
+             `duckdb-1-5`), whose slot indices differ between these releases, so \
+             loading it would dispatch to the wrong functions. DuckDB {engine_version} \
+             is older than v1.5.0, so it cannot run an extension that needs the \
+             `duckdb-1-5` features at all: build a variant without them against DuckDB \
+             {engine_version}, or have users upgrade DuckDB."
+        )
+    } else {
+        format!(
+            "The extension uses the unstable region of the C API (quack-rs feature \
+             `duckdb-1-5`), whose slot indices differ between these releases, so \
+             loading it would dispatch to the wrong functions. Rebuild the extension \
+             against DuckDB {engine_version}."
+        )
+    };
+    format!(
+        "DuckDB C extension API layout mismatch: this extension was built against a \
+         duckdb_ext_api_v1 with {compiled_slots} slots, but DuckDB {engine_version} \
+         provides {engine_slots}. {detail} Stamp a V1 build that uses the unstable \
+         region with `--abi-type C_STRUCT --duckdb-version v1.5.6` (with \
+         extension-ci-tools: `TARGET_DUCKDB_VERSION=v1.5.6` and no \
+         `USE_UNSTABLE_C_API`) so DuckDB itself refuses it before v1.5.6, from which \
+         the 546-slot layout is stable. Not `C_STRUCT_UNSTABLE`: DuckDB 2.0 loads \
+         such a binary only through the C API v2 entry point (`<name>_init_c_api_v2`, \
+         exported only via `v2_entry_point!` under the opt-in `capi-v2-unstable` \
+         feature)."
+    )
 }
 
 /// Number of `duckdb_ext_api_v1` slots this extension was **compiled** against.
@@ -508,6 +599,93 @@ pub unsafe fn engine_version() -> Option<String> {
     cstr.to_str().ok().map(str::to_owned)
 }
 
+/// Cached parsed engine version `(major, minor, patch)` packed into a single
+/// `AtomicU64` (`0` = not yet recorded).
+#[cfg(not(test))]
+static CACHED_ENGINE_VERSION: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// Packs `(major, minor, patch)` into a non-zero `u64` tag word for
+/// `CACHED_ENGINE_VERSION` (`0` means unknown).
+fn pack_engine_version(major: u64, minor: u64, patch: u64) -> u64 {
+    let ma = u16::try_from(major).unwrap_or(u16::MAX).to_be_bytes();
+    let mi = u16::try_from(minor).unwrap_or(u16::MAX).to_be_bytes();
+    let pa = u16::try_from(patch).unwrap_or(u16::MAX).to_be_bytes();
+    u64::from_be_bytes([1, 0, ma[0], ma[1], mi[0], mi[1], pa[0], pa[1]])
+}
+
+/// Unpacks a previously stored engine-version word from [`pack_engine_version`].
+fn unpack_engine_version(bits: u64) -> Option<(u64, u64, u64)> {
+    let [tag, _, ma0, ma1, mi0, mi1, pa0, pa1] = bits.to_be_bytes();
+    if tag == 0 {
+        return None;
+    }
+    Some((
+        u64::from(u16::from_be_bytes([ma0, ma1])),
+        u64::from(u16::from_be_bytes([mi0, mi1])),
+        u64::from(u16::from_be_bytes([pa0, pa1])),
+    ))
+}
+
+/// Records the running `DuckDB` engine's version once the dispatch table is
+/// accepted in `init_dispatch_table`.
+#[cfg(not(test))]
+pub(crate) fn record_cached_engine_version(version: Option<&str>) {
+    if let Some((ma, mi, pa)) = version.and_then(parse_version) {
+        CACHED_ENGINE_VERSION.store(
+            pack_engine_version(ma, mi, pa),
+            core::sync::atomic::Ordering::Relaxed,
+        );
+    }
+}
+
+/// No-op in unit tests so mock entry-point tests never leak state across
+/// parallel `--lib` tests.
+#[cfg(test)]
+pub(crate) const fn record_cached_engine_version(_version: Option<&str>) {}
+
+/// Returns the cached parsed `(major, minor, patch)` version of the running
+/// `DuckDB` engine, probing `duckdb_library_version()` at most once if the
+/// dispatch table was initialised outside `init_dispatch_table` (e.g.
+/// `InMemoryDb::open()`).
+///
+/// Returns `None` in `--lib` unit tests or if the dispatch table is not yet
+/// initialised.
+#[must_use]
+#[allow(
+    clippy::missing_const_for_fn,
+    reason = "only trivial under cfg(test); non-test build probes AtomicU64 and FFI"
+)]
+pub(crate) fn cached_engine_version() -> Option<(u64, u64, u64)> {
+    #[cfg(test)]
+    {
+        None
+    }
+    #[cfg(not(test))]
+    {
+        let cached = CACHED_ENGINE_VERSION.load(core::sync::atomic::Ordering::Relaxed);
+        if cached != 0 {
+            return unpack_engine_version(cached);
+        }
+        // Probe once via `catch_unwind` so calling before `duckdb_rs_extension_api_init`
+        // never panics, and only cache once a real version is observed.
+        let probed = std::panic::catch_unwind(|| {
+            // SAFETY: guarded by `catch_unwind`; if initialised, slot 7 is safe to read.
+            unsafe { engine_version() }
+        })
+        .ok()
+        .flatten();
+        if let Some((ma, mi, pa)) = probed.as_deref().and_then(parse_version) {
+            CACHED_ENGINE_VERSION.store(
+                pack_engine_version(ma, mi, pa),
+                core::sync::atomic::Ordering::Relaxed,
+            );
+            Some((ma, mi, pa))
+        } else {
+            None
+        }
+    }
+}
+
 /// The `DuckDB` release this extension declares it was built against, if any.
 ///
 /// Set `QUACK_RS_TARGET_DUCKDB_VERSION` when building — to the exact release
@@ -568,15 +746,22 @@ fn parse_declared_version(declared: Option<&'static str>) -> Option<&'static str
 /// [`engine_version`].
 #[must_use]
 pub unsafe fn check() -> AbiCheck {
-    let compiled_slots = compiled_slot_count();
-
     if !uses_unstable_api() {
         return AbiCheck::StableOnly;
     }
-
     // SAFETY: forwarded from this function's own contract.
     let engine = unsafe { engine_version() };
-    decide(compiled_slots, built_against_version(), engine.as_deref())
+    check_engine_version(engine.as_deref())
+}
+
+/// [`check`] for an engine version already in hand, without the dispatch
+/// table: what the entry point runs on the version it reads from the engine's
+/// own table, *before* the bindings publish any of that table's pointers.
+pub(crate) fn check_engine_version(engine: Option<&str>) -> AbiCheck {
+    if !uses_unstable_api() {
+        return AbiCheck::StableOnly;
+    }
+    decide(compiled_slot_count(), built_against_version(), engine)
 }
 
 /// The decision the ABI check makes, separated from the two things it reads
@@ -585,6 +770,20 @@ pub unsafe fn check() -> AbiCheck {
 /// Pure, so every branch — including engine versions that do not exist yet — is
 /// unit-testable without a live `DuckDB`.
 fn decide(compiled_slots: usize, declared: Option<&str>, engine: Option<&str>) -> AbiCheck {
+    decide_with_min(
+        compiled_slots,
+        min_required_slots(compiled_slots),
+        declared,
+        engine,
+    )
+}
+
+fn decide_with_min(
+    compiled_slots: usize,
+    min_required: usize,
+    declared: Option<&str>,
+    engine: Option<&str>,
+) -> AbiCheck {
     // A declaration that contradicts the compiled bindings is a build bug, and
     // must be reported before anything is derived from it.
     if let Some(declared_version) = declared {
@@ -614,10 +813,12 @@ fn decide(compiled_slots: usize, declared: Option<&str>, engine: Option<&str>) -
     }
 
     match expected_slot_count(engine_version) {
-        Some(engine_slots) if layout_runs_on(compiled_slots, engine_slots) => {
+        Some(engine_slots)
+            if layout_runs_on_with_min(compiled_slots, engine_slots, min_required) =>
+        {
             AbiCheck::Compatible {
                 engine_version: engine_version.to_owned(),
-                slots: compiled_slots,
+                slots: compiled_slots.min(engine_slots),
             }
         }
         Some(engine_slots) => AbiCheck::LayoutMismatch {
@@ -704,9 +905,57 @@ pub enum AbiPolicy {
     Trust,
 }
 
+/// Whether this build of quack-rs was made with `QUACK_RS_REQUIRE_STRICT_ABI=1`
+/// in the environment, so that every entry point applies [`AbiPolicy::Strict`]
+/// whatever policy it names.
+///
+/// For a deployment that must not ship [`AbiPolicy::Warn`],
+/// [`AbiPolicy::AllowUnknownEngine`] or [`AbiPolicy::Trust`]: set the variable
+/// in the build that produces the extension, and a permissive policy in the
+/// source has no effect (`AUDIT.md` section 17, F-06). A value other than `0`
+/// or empty also turns it on, with a build warning. It is read when quack-rs is
+/// compiled; Cargo rebuilds the crate when it changes.
+#[must_use]
+pub const fn strict_abi_required() -> bool {
+    option_env!("QUACK_RS_STRICT_ABI_ONLY").is_some()
+}
+
+impl AbiPolicy {
+    /// The policy an entry point applies when its options name `self`:
+    /// [`Strict`][Self::Strict] in a build where [`strict_abi_required`] is
+    /// true, `self` otherwise.
+    #[must_use]
+    pub const fn effective(self) -> Self {
+        effective_policy(self, strict_abi_required())
+    }
+}
+
+/// [`AbiPolicy::effective`] with the build's setting as an argument, so both
+/// settings are testable in one build.
+const fn effective_policy(policy: AbiPolicy, strict_required: bool) -> AbiPolicy {
+    if strict_required {
+        AbiPolicy::Strict
+    } else {
+        policy
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_strict_only_build_applies_strict_whatever_the_entry_point_names() {
+        for policy in [
+            AbiPolicy::Strict,
+            AbiPolicy::Warn,
+            AbiPolicy::AllowUnknownEngine,
+            AbiPolicy::Trust,
+        ] {
+            assert_eq!(effective_policy(policy, true), AbiPolicy::Strict);
+            assert_eq!(effective_policy(policy, false), policy);
+        }
+    }
 
     /// `u64::from_str` takes a leading `+`; a `DuckDB` version string never has
     /// one, in any of the three parts.
@@ -932,6 +1181,33 @@ mod tests {
         // thing not to do.
         assert!(msg.contains("--abi-type C_STRUCT --duckdb-version v1.5.6"));
         assert!(msg.contains("Not `C_STRUCT_UNSTABLE`"));
+        assert!(msg.contains("v2_entry_point!"));
+        assert!(msg.contains("capi-v2-unstable"));
+        assert!(!msg.contains("does not generate"));
+    }
+
+    #[test]
+    fn mismatch_message_for_548_on_546_explains_duckdb_2_0_feature() {
+        for engine_version in ["v1.5.6", "v1.5.5"] {
+            let msg = AbiCheck::LayoutMismatch {
+                engine_version: engine_version.into(),
+                engine_slots: 546,
+                compiled_slots: 548,
+            }
+            .error_message()
+            .expect("mismatch must produce a message");
+            assert!(msg.contains("548"), "{msg}");
+            assert!(msg.contains("546"), "{msg}");
+            assert!(msg.contains(engine_version), "{msg}");
+            assert!(msg.contains("`duckdb-2-0`"), "{msg}");
+            assert!(msg.contains("v2.0.0"), "{msg}");
+            assert!(msg.contains("the 546-slot layout is stable"), "{msg}");
+            assert!(!msg.contains("slot indices differ"), "{msg}");
+            assert!(!msg.contains("older than v1.5.0"), "{msg}");
+            assert!(msg.contains("v2_entry_point!"), "{msg}");
+            assert!(msg.contains("capi-v2-unstable"), "{msg}");
+            assert!(!msg.contains("does not generate"), "{msg}");
+        }
     }
 
     #[test]
@@ -1033,19 +1309,59 @@ mod tests {
                 ..
             }
         ));
+        // A 548-slot build (libduckdb-sys 1.20001.0) on DuckDB v1.5.6 (546 slots):
+        // - Compatible when only the 546-slot prefix is needed (no `duckdb-2-0`);
+        // - LayoutMismatch when `duckdb-2-0` requires all 548 slots.
         assert!(matches!(
-            decide(548, None, Some("v1.5.6")),
+            decide_with_min(548, 546, None, Some("v1.5.6")),
+            AbiCheck::Compatible { slots: 546, .. }
+        ));
+        assert!(matches!(
+            decide_with_min(548, 548, None, Some("v1.5.6")),
             AbiCheck::LayoutMismatch {
                 engine_slots: 546,
                 compiled_slots: 548,
                 ..
             }
         ));
+        // v1.5.0–v1.5.1 (545 slots) inserted slot 493 later, so NEVER compatible.
+        assert!(matches!(
+            decide_with_min(548, 546, None, Some("v1.5.0")),
+            AbiCheck::LayoutMismatch {
+                engine_slots: 545,
+                compiled_slots: 548,
+                ..
+            }
+        ));
+        if cfg!(feature = "duckdb-2-0") {
+            assert!(matches!(
+                decide(548, None, Some("v1.5.6")),
+                AbiCheck::LayoutMismatch {
+                    engine_slots: 546,
+                    compiled_slots: 548,
+                    ..
+                }
+            ));
+        } else {
+            assert!(matches!(
+                decide(548, None, Some("v1.5.6")),
+                AbiCheck::Compatible { slots: 546, .. }
+            ));
+        }
         // Not extrapolated to an unverified patch release.
         assert!(matches!(
             decide(546, None, Some("v2.0.2")),
             AbiCheck::UnknownEngineVersion { .. }
         ));
+    }
+
+    #[test]
+    fn default_api_version_selects_1_5_6_when_required() {
+        assert_eq!(default_api_version_for(false, None), "v1.2.0");
+        assert_eq!(default_api_version_for(false, Some("v1.5.5")), "v1.2.0");
+        assert_eq!(default_api_version_for(false, Some("v1.5.6")), "v1.5.6");
+        assert_eq!(default_api_version_for(false, Some("v2.0.2")), "v1.5.6");
+        assert_eq!(default_api_version_for(true, None), "v1.5.6");
     }
 
     /// `DuckDB` v2.0.1 keeps v2.0.0's 548-slot layout (verified from its header
@@ -1295,53 +1611,69 @@ mod tests {
     fn unstable_api_flag_tracks_the_feature() {
         assert_eq!(uses_unstable_api(), cfg!(feature = "duckdb-1-5"));
     }
-}
-
-/// End-to-end checks that need a live `DuckDB` dispatch table.
-///
-/// `InMemoryDb::open()` initialises the `loadable-extension` dispatch table from
-/// the linked `DuckDB`, which is exactly the state an extension is in after
-/// `duckdb_rs_extension_api_init` succeeds — so these exercise the real probe
-/// rather than a stub.
-#[cfg(all(test, feature = "_duckdb-testing"))]
-mod live_tests {
-    use super::*;
 
     #[test]
-    fn engine_version_is_readable_and_parses() {
-        let _db = crate::testing::InMemoryDb::open().expect("open in-memory DuckDB");
-        // SAFETY: InMemoryDb::open() initialised the dispatch table.
-        let version = unsafe { engine_version() }.expect("duckdb_library_version()");
-        assert!(
-            parse_version(&version).is_some(),
-            "engine reported an unparseable version: {version:?}"
-        );
-    }
-
-    #[test]
-    fn linked_engine_layout_matches_the_compiled_bindings() {
-        let _db = crate::testing::InMemoryDb::open().expect("open in-memory DuckDB");
-        // SAFETY: InMemoryDb::open() initialised the dispatch table.
-        let version = unsafe { engine_version() }.expect("duckdb_library_version()");
+    fn min_required_slots_and_default_api_version_cover_all_feature_modes() {
         assert_eq!(
-            expected_slot_count(&version),
-            Some(compiled_slot_count()),
-            "KNOWN_LAYOUTS says DuckDB {version} has a different duckdb_ext_api_v1 slot count \
-             than the libduckdb-sys bindings this crate compiled against ({} slots). Re-run \
-             scripts/check-abi-table.py.",
-            compiled_slot_count()
+            min_required_slots_for(false, false, 548),
+            STABLE_API_SLOT_COUNT
+        );
+        assert_eq!(min_required_slots_for(true, true, 548), 548);
+        assert_eq!(min_required_slots_for(true, false, 548), 546);
+        assert_eq!(min_required_slots_for(true, false, 546), 546);
+        assert_eq!(min_required_slots_for(true, false, 545), 545);
+        let unstable = uses_unstable_api();
+        let v2 = cfg!(feature = "duckdb-2-0");
+        assert_eq!(
+            min_required_slots(548),
+            min_required_slots_for(unstable, v2, 548)
+        );
+
+        let expected_ver = default_api_version_for(v2, built_against_version());
+        assert_eq!(default_api_version(), expected_ver);
+        assert_eq!(
+            strict_abi_required(),
+            option_env!("QUACK_RS_STRICT_ABI_ONLY").is_some()
         );
     }
 
     #[test]
-    fn check_reports_compatibility_against_the_linked_engine() {
-        let _db = crate::testing::InMemoryDb::open().expect("open in-memory DuckDB");
-        // SAFETY: InMemoryDb::open() initialised the dispatch table.
-        let result = unsafe { check() };
+    fn mismatch_msg_distinguishes_duckdb_2_0_appended_slots_from_real_shifts() {
+        let appended = mismatch_msg("v1.5.6", 546, 548);
+        assert!(appended.contains("DuckDB 2.0-appended"), "{appended}");
+
+        // Same compiled 548 slots, but engine is 1.5.0 (545 slots — mid-struct shift).
+        let shifted_150 = mismatch_msg("v1.5.0", 545, 548);
         assert!(
-            result.is_compatible(),
-            "ABI check failed against the linked DuckDB: {result:?}"
+            !shifted_150.contains("DuckDB 2.0-appended"),
+            "{shifted_150}"
         );
-        assert!(result.error_message().is_none());
+
+        // Same engine 546 slots, but extension compiled against 545 slots.
+        let shifted_545 = mismatch_msg("v1.5.6", 546, 545);
+        assert!(
+            !shifted_545.contains("DuckDB 2.0-appended"),
+            "{shifted_545}"
+        );
+    }
+
+    #[test]
+    fn pack_and_unpack_engine_version_roundtrips_all_components() {
+        assert_eq!(unpack_engine_version(0), None);
+        assert_eq!(unpack_engine_version(0x00FF_FFFF_FFFF_FFFF), None);
+
+        for (ma, mi, pa) in [(0, 0, 0), (1, 5, 6), (2, 0, 1), (0x1234, 0x5678, 0x9ABC)] {
+            let packed = pack_engine_version(ma, mi, pa);
+            assert_ne!(packed, 0);
+            assert_ne!(packed, 1);
+            assert_eq!(unpack_engine_version(packed), Some((ma, mi, pa)));
+        }
+
+        // Components larger than `u16::MAX` saturate cleanly without corrupting neighbors.
+        let saturated = pack_engine_version(u64::MAX, 2, 3);
+        assert_eq!(
+            unpack_engine_version(saturated),
+            Some((u64::from(u16::MAX), 2, 3))
+        );
     }
 }

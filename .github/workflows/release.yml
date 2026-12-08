@@ -173,7 +173,7 @@ jobs:
 # ── Job 3: Package crate and generate provenance ─────────────────────────────
   package:
     name: Package and attest
-    needs: [ci]
+    needs: [validate, ci]
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:
@@ -194,25 +194,32 @@ jobs:
       # caches the default branch saved, and this job holds the attestation
       # token. Release speed does not matter.
 
-      - name: cargo package
+      - name: cargo package (quack-rs and quack-rs-tools)
         id: pkg
+        env:
+          VERSION: ${{ needs.validate.outputs.version }}
+          CRATE: ${{ needs.validate.outputs.crate_name }}
         shell: bash
         run: |
-          echo "::group::Package contents (files included in .crate)"
-          cargo package --list --no-verify --locked
+          set -euo pipefail
+          echo "::group::Package contents (workspace)"
+          cargo package --workspace --list --no-verify --locked
           echo "::endgroup::"
 
-          echo "::group::Build .crate archive"
-          cargo package --no-verify --locked
+          echo "::group::Build .crate archives (workspace)"
+          cargo package --workspace --no-verify --locked
           echo "::endgroup::"
 
-          CRATE_FILE=$(ls target/package/*.crate)
-          CRATE_SIZE=$(wc -c < "$CRATE_FILE")
+          CRATE_FILE="target/package/${CRATE}-${VERSION}.crate"
+          TOOLS_FILE="target/package/quack-rs-tools-${VERSION}.crate"
+          test -f "$CRATE_FILE" && test -f "$TOOLS_FILE"
           echo "crate_file=$CRATE_FILE" >> "$GITHUB_OUTPUT"
           # The `publish` job installs this rustc and refuses to re-package with
           # any other: it runs after a manual approval that can take days.
           echo "rustc=$(rustc --version | awk '{ print $2 }')" >> "$GITHUB_OUTPUT"
-          printf '::notice::Packaged %s (%s bytes)\n' "$(basename "$CRATE_FILE")" "$CRATE_SIZE"
+          printf '::notice::Packaged %s (%s bytes) and %s (%s bytes)\n' \
+            "$(basename "$CRATE_FILE")" "$(wc -c < "$CRATE_FILE")" \
+            "$(basename "$TOOLS_FILE")" "$(wc -c < "$TOOLS_FILE")"
 
       - name: Generate SHA-256 checksums
         shell: bash
@@ -412,28 +419,31 @@ jobs:
       # (no build script runs: --no-verify) and compare with the attested hash
       # first, so a .crate that differs fails before anything is uploaded, with
       # no credential in this job yet.
-      - name: The .crate about to be published is the attested one
+      - name: The .crate archives about to be published match the attested ones
         env:
           VERSION: ${{ needs.validate.outputs.version }}
           CRATE: ${{ needs.validate.outputs.crate_name }}
           ATTESTED_RUSTC: ${{ needs.package.outputs.rustc }}
         shell: bash
         run: |
-          FILE="${CRATE}-${VERSION}.crate"
+          set -euo pipefail
           rustc_here=$(rustc --version | awk '{ print $2 }')
           if [[ -z "$ATTESTED_RUSTC" || "$rustc_here" != "$ATTESTED_RUSTC" ]]; then
             echo "::error::this job's rustc is '$rustc_here', the package job's was '$ATTESTED_RUSTC'; nothing was published."
             exit 1
           fi
-          cargo package --no-verify --locked
-          want=$(awk -v f="$FILE" '$2 == f || $2 == "./" f { print $1 }' "$RUNNER_TEMP/release-artifacts/SHA256SUMS")
-          got=$(sha256sum "${CARGO_TARGET_DIR:-target}/package/$FILE" | awk '{ print $1 }')
-          echo "attested: $want"
-          echo "packaged: $got"
-          if [[ -z "$want" || "$want" != "$got" ]]; then
-            echo "::error::this job packages a different $FILE than the attested one; nothing was published."
-            exit 1
-          fi
+          cargo package --workspace --no-verify --locked
+          for pkg in "$CRATE" "quack-rs-tools"; do
+            FILE="${pkg}-${VERSION}.crate"
+            want=$(awk -v f="$FILE" '$2 == f || $2 == "./" f { print $1 }' "$RUNNER_TEMP/release-artifacts/SHA256SUMS")
+            got=$(sha256sum "${CARGO_TARGET_DIR:-target}/package/$FILE" | awk '{ print $1 }')
+            echo "$FILE attested: $want"
+            echo "$FILE packaged: $got"
+            if [[ -z "$want" || "$want" != "$got" ]]; then
+              echo "::error::this job packages a different $FILE than the attested one; nothing was published."
+              exit 1
+            fi
+          done
 
       # Preferred credential: crates.io Trusted Publishing, which exchanges
       # this job's OIDC token for a short-lived crates.io token (revoked when
@@ -441,13 +451,14 @@ jobs:
       # crates.io: this repository, this workflow file, the `crates-io`
       # environment. One-time setup: RELEASING.md, Prerequisites.
       # `continue-on-error` makes the CARGO_REGISTRY_TOKEN fallback reachable
-      # until that setup is done; the next step refuses to run with neither.
+      # until that setup is done (and for the first publish of a new crate such
+      # as `quack-rs-tools`); the next step refuses to run with neither.
       - name: Obtain a crates.io token via Trusted Publishing
         id: trusted
         continue-on-error: true
         uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
 
-      - name: Publish to crates.io
+      - name: Publish quack-rs then quack-rs-tools to crates.io
         env:
           TRUSTED_TOKEN: ${{ steps.trusted.outputs.token }}
           FALLBACK_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
@@ -455,82 +466,114 @@ jobs:
           CRATE: ${{ needs.validate.outputs.crate_name }}
         shell: bash
         run: |
+          set -euo pipefail
+          publish_one() {
+            local pkg="$1"
+            local token="$2"
+            echo "::group::cargo publish — $pkg v$VERSION"
+            # --no-verify: ci.yml's publish-dry-run job already built this exact
+            # commit from its packaged sources. Verifying again here would run
+            # every dependency's build script with the token in the environment.
+            if ! CARGO_REGISTRY_TOKEN="$token" cargo publish -p "$pkg" --locked --no-verify 2>&1 | tee "/tmp/publish-${pkg}.log"; then
+              if grep -qE "already exists on|already uploaded" "/tmp/publish-${pkg}.log"; then
+                echo "::warning::$pkg v$VERSION is already published — skipping."
+              else
+                echo "::error::cargo publish -p $pkg failed"
+                return 1
+              fi
+            fi
+            echo "::endgroup::"
+          }
+
           if [[ -n "$TRUSTED_TOKEN" ]]; then
-            echo "Publishing with a Trusted Publishing token."
-            export CARGO_REGISTRY_TOKEN="$TRUSTED_TOKEN"
+            echo "Publishing $CRATE with a Trusted Publishing token."
+            PRIMARY_TOKEN="$TRUSTED_TOKEN"
           elif [[ -n "$FALLBACK_TOKEN" ]]; then
             echo "::warning::Trusted Publishing is not configured (or the exchange failed); using the CARGO_REGISTRY_TOKEN secret. See RELEASING.md, Prerequisites."
-            export CARGO_REGISTRY_TOKEN="$FALLBACK_TOKEN"
+            PRIMARY_TOKEN="$FALLBACK_TOKEN"
           else
             echo "::error::No crates.io credential: configure Trusted Publishing or the CARGO_REGISTRY_TOKEN secret (RELEASING.md, Prerequisites)."
             exit 1
           fi
 
-          echo "::group::cargo publish — $CRATE v$VERSION"
-          # --no-verify: ci.yml's publish-dry-run job already built this exact
-          # commit from its packaged sources. Verifying again here would run
-          # every dependency's build script with the token in the environment.
-          # Idempotent: if a re-run publishes the same version that's
-          # already on crates.io, treat it as success rather than failing.
-          if ! cargo publish --locked --no-verify 2>&1 | tee /tmp/publish.log; then
-            # cargo checks the index first ("already exists on crates.io
-            # index"); older cargo failed later at upload ("already uploaded").
-            if grep -qE "already exists on|already uploaded" /tmp/publish.log; then
-              echo "::warning::$CRATE v$VERSION is already published — skipping."
+          # Step 1: Publish root SDK crate (`quack-rs`) first.
+          publish_one "$CRATE" "$PRIMARY_TOKEN"
+
+          # Wait until crates.io serves the newly published `quack-rs` archive
+          # (ensuring index propagation before publishing `quack-rs-tools`).
+          SDK_FILE="${CRATE}-${VERSION}.crate"
+          for attempt in 1 2 3 4 5 6; do
+            if curl -fsSL --retry 5 --retry-connrefused --connect-timeout 20 --max-time 120 \
+                -A "quack-rs release check" -o "/tmp/$SDK_FILE" \
+                "https://static.crates.io/crates/${CRATE}/${SDK_FILE}"; then
+              break
+            fi
+            echo "waiting for crates.io to serve $SDK_FILE (attempt $attempt); retrying in 20s"
+            sleep 20
+          done
+          test -s "/tmp/$SDK_FILE" || { echo "::error::could not download $SDK_FILE from crates.io"; exit 1; }
+
+          # Step 2: Publish companion tooling crate (`quack-rs-tools`).
+          # On the very first publish of `quack-rs-tools` (before Trusted
+          # Publishing can be configured on crates.io for that crate), fall
+          # back to CARGO_REGISTRY_TOKEN if the OIDC token is not authorized.
+          if ! publish_one "quack-rs-tools" "$PRIMARY_TOKEN"; then
+            if [[ -n "$FALLBACK_TOKEN" && "$PRIMARY_TOKEN" != "$FALLBACK_TOKEN" ]]; then
+              echo "::warning::Retrying quack-rs-tools publish with CARGO_REGISTRY_TOKEN fallback (required until Trusted Publishing is configured on crates.io for quack-rs-tools)."
+              publish_one "quack-rs-tools" "$FALLBACK_TOKEN"
             else
-              echo "::error::cargo publish failed"
               exit 1
             fi
           fi
-          echo "::endgroup::"
-          unset CARGO_REGISTRY_TOKEN
 
-          CRATES_URL="https://crates.io/crates/${CRATE}/${VERSION}"
-          DOCS_URL="https://docs.rs/${CRATE}/${VERSION}"
-          echo "::notice::Published $CRATE v$VERSION to crates.io"
+          echo "::notice::Published $CRATE v$VERSION and quack-rs-tools v$VERSION to crates.io"
 
           # ── Step summary ──────────────────────────────────────────────────
           {
             echo "## Published to crates.io"
             echo ""
-            echo "| Link | URL |"
-            echo "|------|-----|"
-            echo "| crates.io | [${CRATE} v${VERSION}](${CRATES_URL}) |"
-            echo "| docs.rs   | [${CRATE} v${VERSION}](${DOCS_URL}) |"
+            echo "| Crate | crates.io | docs.rs |"
+            echo "|-------|-----------|---------|"
+            echo "| \`${CRATE}\` | [${CRATE} v${VERSION}](https://crates.io/crates/${CRATE}/${VERSION}) | [docs.rs](https://docs.rs/${CRATE}/${VERSION}) |"
+            echo "| \`quack-rs-tools\` | [quack-rs-tools v${VERSION}](https://crates.io/crates/quack-rs-tools/${VERSION}) | [docs.rs](https://docs.rs/quack-rs-tools/${VERSION}) |"
             echo ""
             echo "> docs.rs may take a few minutes to build and index the documentation."
           } >> "$GITHUB_STEP_SUMMARY"
 
-      # The attestation and SHA256SUMS describe the `.crate` the `package` job
-      # built; crates.io serves the one `cargo publish` just built. `cargo
-      # package` is reproducible (crates.io's 0.18.0 is byte-identical to a
-      # local `cargo package` of the v0.18.0 tag), so the two must match; a
-      # difference means the attestation does not describe what users get.
-      - name: crates.io serves the attested .crate
+      # The attestation and SHA256SUMS describe the `.crate` archives the
+      # `package` job built; crates.io serves the ones `cargo publish` just
+      # uploaded. Verify every published crate byte-for-byte.
+      - name: crates.io serves the attested .crate archives
         env:
           VERSION: ${{ needs.validate.outputs.version }}
           CRATE: ${{ needs.validate.outputs.crate_name }}
         shell: bash
         run: |
-          FILE="${CRATE}-${VERSION}.crate"
-          for attempt in 1 2 3 4 5 6; do
-            if curl -fsSL -A "quack-rs release check" -o "/tmp/$FILE" \
-                "https://static.crates.io/crates/${CRATE}/${FILE}"; then
-              break
+          set -euo pipefail
+          for pkg in "$CRATE" "quack-rs-tools"; do
+            FILE="${pkg}-${VERSION}.crate"
+            if [[ ! -s "/tmp/$FILE" ]]; then
+              for attempt in 1 2 3 4 5 6; do
+                if curl -fsSL --retry 5 --retry-connrefused --connect-timeout 20 --max-time 120 \
+                    -A "quack-rs release check" -o "/tmp/$FILE" \
+                    "https://static.crates.io/crates/${pkg}/${FILE}"; then
+                  break
+                fi
+                echo "crates.io does not serve $FILE yet (attempt $attempt); retrying in 20s"
+                sleep 20
+              done
             fi
-            echo "crates.io does not serve $FILE yet (attempt $attempt); retrying in 20s"
-            sleep 20
+            test -s "/tmp/$FILE" || { echo "::error::could not download $FILE from crates.io"; exit 1; }
+            want=$(awk -v f="$FILE" '$2 == f || $2 == "./" f { print $1 }' "$RUNNER_TEMP/release-artifacts/SHA256SUMS")
+            got=$(sha256sum "/tmp/$FILE" | awk '{ print $1 }')
+            echo "$FILE attested:  $want"
+            echo "$FILE crates.io: $got"
+            if [[ -z "$want" || "$want" != "$got" ]]; then
+              echo "::error::crates.io's $FILE does not match the attested artifact."
+              exit 1
+            fi
+            echo "::notice::crates.io serves the attested $FILE (sha256 $got)."
           done
-          test -s "/tmp/$FILE" || { echo "::error::could not download $FILE from crates.io"; exit 1; }
-          want=$(awk -v f="$FILE" '$2 == f || $2 == "./" f { print $1 }' "$RUNNER_TEMP/release-artifacts/SHA256SUMS")
-          got=$(sha256sum "/tmp/$FILE" | awk '{ print $1 }')
-          echo "attested:  $want"
-          echo "crates.io: $got"
-          if [[ -z "$want" || "$want" != "$got" ]]; then
-            echo "::error::crates.io's $FILE does not match the attested artifact."
-            exit 1
-          fi
-          echo "::notice::crates.io serves the attested $FILE (sha256 $got)."
 
 # ── Job 6: Publish the release's book (quack-rs.com/ and /vX.Y/) ──────────────
   docs:

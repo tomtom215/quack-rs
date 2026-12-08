@@ -271,7 +271,10 @@ fn an_empty_set_is_rejected_before_any_return_type_check() {
 
 #[test]
 fn the_deprecated_alias_still_names_the_same_type() {
-    #[allow(deprecated)]
+    #[allow(
+        deprecated,
+        reason = "intentionally exercises the deprecated OverloadBuilder alias"
+    )]
     let ob: crate::aggregate::builder::OverloadBuilder =
         AggregateOverloadBuilder::new().param(TypeId::Boolean);
     assert_eq!(ob.params.len(), 1);

@@ -1103,7 +1103,7 @@ quack_rs::entry_point_v2!(hello_ext_init_c_api, |con| register_all(con));
 #[cfg(test)]
 mod tests {
     use super::*;
-    use quack_rs::testing::AggregateTestHarness;
+    use quack_rs_tools::testing::AggregateTestHarness;
 
     // ── count_words ─────────────────────────────────────────────────────────
 

@@ -39,6 +39,30 @@ pub(super) unsafe fn c_str_to_owned(ptr: *const std::os::raw::c_char) -> Option<
         .map(str::to_owned)
 }
 
+/// Reads a NUL-terminated error C string without ever erasing a non-null error
+/// into `None` (`ACID-C1`).
+///
+/// Returns `None` **only** when `ptr` is null. Any non-UTF-8 bytes in a
+/// non-null error message are decoded lossily (`U+FFFD`) rather than turning
+/// the error into `None` (which would falsely report a clean EOF or missing
+/// error).
+///
+/// # Safety
+///
+/// `ptr` must be null or point to a NUL-terminated string that stays valid for
+/// the duration of the call.
+pub(super) unsafe fn c_str_error_to_owned(ptr: *const std::os::raw::c_char) -> Option<String> {
+    if ptr.is_null() {
+        return None;
+    }
+    // SAFETY: `ptr` is non-null and NUL-terminated per the caller's contract.
+    Some(
+        unsafe { CStr::from_ptr(ptr) }
+            .to_string_lossy()
+            .into_owned(),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -82,5 +106,17 @@ mod tests {
         let owned = CString::new([0xff_u8, 0xfe]).expect("no interior NUL");
         // SAFETY: `owned` outlives the call and is NUL-terminated.
         assert_eq!(unsafe { c_str_to_owned(owned.as_ptr()) }, None);
+    }
+
+    #[test]
+    fn non_utf8_error_bytes_are_preserved_lossily() {
+        let owned = CString::new([b'e', b'r', b'r', b':', b' ', 0xff_u8, 0xfe]).expect("no NUL");
+        // SAFETY: `owned` outlives the call and is NUL-terminated.
+        let read = unsafe { c_str_error_to_owned(owned.as_ptr()) }
+            .expect("non-null error pointer must never become None");
+        assert!(read.starts_with("err: "), "{read:?}");
+        assert!(read.contains('\u{FFFD}'), "{read:?}");
+        // SAFETY: null pointer is explicitly handled.
+        assert_eq!(unsafe { c_str_error_to_owned(std::ptr::null()) }, None);
     }
 }

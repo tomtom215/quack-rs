@@ -10,8 +10,9 @@ use libduckdb_sys::{
 };
 
 use super::{
-    execute, interrupt, prepare, query, query_progress, InterruptHandle, OwnedConnection,
-    PreparedStatement, QueryProgress, QueryResult,
+    execute, execute_one, interrupt, prepare_borrowing, query_borrowing, query_one_borrowing,
+    query_progress, InterruptHandle, OwnedConnection, PreparedStatement, QueryProgress,
+    QueryResult,
 };
 use crate::error::ExtensionError;
 
@@ -54,34 +55,70 @@ impl OwnedConnection {
         Ok(Self { con })
     }
 
-    /// Runs `sql` on this connection.
+    /// Runs `sql` as a multi-statement script on this connection.
+    ///
+    /// To enforce that `sql` parses as exactly one statement before executing
+    /// anything, use [`query_one`][Self::query_one].
     ///
     /// # Errors
     ///
-    /// See [`query`].
-    pub fn query(&self, sql: &str) -> Result<QueryResult, ExtensionError> {
+    /// See [`query`][super::query].
+    pub fn query(&self, sql: &str) -> Result<QueryResult<'_>, ExtensionError> {
         // SAFETY: `self.con` is open for this value's lifetime.
-        unsafe { query(self.con, sql) }
+        unsafe { query_borrowing(self.con, sql) }
     }
 
-    /// Runs `sql` for its side effects, returning the number of rows changed.
+    /// Runs `sql` as a multi-statement script for its side effects, returning
+    /// the number of rows changed.
+    ///
+    /// To enforce that `sql` parses as exactly one statement before executing
+    /// anything, use [`execute_one`][Self::execute_one].
     ///
     /// # Errors
     ///
-    /// See [`query`].
+    /// See [`query`][super::query].
     pub fn execute(&self, sql: &str) -> Result<u64, ExtensionError> {
         // SAFETY: `self.con` is open for this value's lifetime.
         unsafe { execute(self.con, sql) }
+    }
+
+    /// Parses, prepares, and executes `sql` as **exactly one** SQL statement on
+    /// this connection (`ACID-A3`).
+    ///
+    /// Rejects empty strings, multi-statement strings, and syntax errors before
+    /// executing anything. See [`query_one`][super::query_one].
+    ///
+    /// # Errors
+    ///
+    /// See [`query_one`][super::query_one].
+    pub fn query_one(&self, sql: &str) -> Result<QueryResult<'_>, ExtensionError> {
+        // SAFETY: `self.con` is open for this value's lifetime.
+        unsafe { query_one_borrowing(self.con, sql) }
+    }
+
+    /// Parses, prepares, and executes `sql` as **exactly one** SQL statement on
+    /// this connection for its side effects, returning the number of rows
+    /// changed (`ACID-A3`).
+    ///
+    /// Rejects empty strings, multi-statement strings, and syntax errors before
+    /// executing anything. See [`execute_one`].
+    ///
+    /// # Errors
+    ///
+    /// See [`execute_one`].
+    pub fn execute_one(&self, sql: &str) -> Result<u64, ExtensionError> {
+        // SAFETY: `self.con` is open for this value's lifetime.
+        unsafe { execute_one(self.con, sql) }
     }
 
     /// Prepares `sql` on this connection.
     ///
     /// # Errors
     ///
-    /// See [`prepare`].
-    pub fn prepare(&self, sql: &str) -> Result<PreparedStatement, ExtensionError> {
+    /// See [`prepare`][super::prepare].
+    pub fn prepare(&self, sql: &str) -> Result<PreparedStatement<'_>, ExtensionError> {
         // SAFETY: `self.con` is open for this value's lifetime.
-        unsafe { prepare(self.con, sql) }
+        unsafe { prepare_borrowing(self.con, sql) }
     }
 
     /// Returns a `Send + Sync` handle for cancelling a query running on this

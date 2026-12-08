@@ -123,11 +123,9 @@ Using a range rather than an exact pin means:
 - `quack-rs` itself doesn't force a DuckDB downgrade on users
 
 `libduckdb-sys` encodes DuckDB `vMAJOR.MINOR.PATCH` as
-`1.(10000·MAJOR + 100·MINOR + PATCH).N`, so DuckDB 2.0.0 is `1.20000.0` and the range
-admits the whole DuckDB 2.0 bindings, `1.20000.x`. That release was published on
-2026-10-22; it declares `rust-version` 1.88, so a Rust 1.86 toolchain cannot build it,
-and MSRV-aware resolution (resolver 3, or `CARGO_RESOLVER_INCOMPATIBLE_RUST_VERSIONS=fallback`)
-keeps a 1.86 build on `1.10506.x`.
+`1.(10000·MAJOR + 100·MINOR + PATCH).N`, so DuckDB 2.0.0 is `1.20000.0` (and 2.0.1 is
+`1.20001.0`) and the range admits the whole DuckDB 2.0 bindings line. Those bindings
+declare `rust-version` 1.88, matching quack-rs's `1.88.0` MSRV (`resolver = "3"`).
 
 **Why the range stops at `1.20100`.** That is the DuckDB 2.1 bindings. quack-rs names the
 C API through the `libduckdb_sys` crate root, which the 1.20000 bindings keep only through
@@ -160,9 +158,11 @@ metadata footer:
   into DuckDB 1.5.6 and 2.0.0; 1.5.5 and earlier refuse it at `LOAD`. Stamp builds that use
   the `duckdb-1-5*` features this way, built against the 1.5.6 bindings; quack-rs's runtime
   layout check is the backstop when the stamp is missing
-- A `C_STRUCT_UNSTABLE` binary loads only into the exact DuckDB 1.x release it names. DuckDB
-  2.0 cannot load one: it routes every `C_STRUCT_UNSTABLE` binary to the C API v2 entry
-  point `<name>_init_c_api_v2`, which quack-rs does not generate
+- A `C_STRUCT_UNSTABLE` binary loads only into the exact DuckDB release it names. On DuckDB
+  2.0+, DuckDB routes every `C_STRUCT_UNSTABLE` binary to the C API v2 entry point
+  `<name>_init_c_api_v2`, which V1 entry points (`entry_point!` / `entry_point_v2!`) do not
+  export; to build a `C_STRUCT_UNSTABLE` C API v2 extension for DuckDB 2.0+, opt into the
+  `capi-v2-unstable` feature and use `v2_entry_point!`
 - DuckDB checks the footer's platform and version fields at load time and refuses a mismatch
 - Core and community extensions are signed; a binary you build locally is not
 - To load an unsigned extension during development, start DuckDB with `allow_unsigned_extensions`

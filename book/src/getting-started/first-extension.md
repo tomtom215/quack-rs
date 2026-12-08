@@ -39,7 +39,7 @@ name = "word_tools"
 version = "0.1.0"
 edition = "2021"
 # With resolver 3, Cargo picks dependency versions that build on this.
-rust-version = "1.86"
+rust-version = "1.88"
 resolver = "3"
 
 [lib]
@@ -48,7 +48,7 @@ name = "word_tools"
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-quack-rs = "0.20"
+quack-rs = "0.21"
 
 [dependencies.libduckdb-sys]
 version = ">=1.4.4, <1.20100"
@@ -60,6 +60,7 @@ panic = "unwind"
 lto = true
 opt-level = 3
 codegen-units = 1
+overflow-checks = true
 strip = true
 ```
 
@@ -332,7 +333,7 @@ connection that must be live, and the entry point is where DuckDB hands you one:
 #     }
 # });
 # fn live_connection() -> libduckdb_sys::duckdb_connection {
-#     std::mem::forget(quack_rs::testing::InMemoryDb::open().unwrap());
+#     std::mem::forget(quack_rs_tools::testing::InMemoryDb::open().unwrap());
 #     let (mut db, mut con) = (std::ptr::null_mut(), std::ptr::null_mut());
 #     unsafe {
 #         assert_eq!(libduckdb_sys::duckdb_open(std::ptr::null(), &mut db), libduckdb_sys::DuckDBSuccess);
@@ -433,7 +434,7 @@ cargo build --release
 
 # DuckDB only loads files ending in `.duckdb_extension` that carry its
 # 512-byte metadata footer; a bare `.so` is refused. Append the footer:
-cargo install quack-rs --bin append_metadata   # needs Rust 1.88 or newer
+cargo install quack-rs-tools --bin append_metadata   # needs Rust 1.88 or newer
 append_metadata target/release/libword_tools.so word_tools.duckdb_extension \
     --abi-type C_STRUCT --extension-version v0.1.0 \
     --duckdb-version v1.2.0 --platform linux_amd64
@@ -508,7 +509,7 @@ Test aggregate state with `AggregateTestHarness`:
 
 ```rust,test_harness
 # use quack_rs::prelude::*;
-# use quack_rs::testing::AggregateTestHarness;
+# use quack_rs_tools::testing::AggregateTestHarness;
 # #[derive(Default, Debug)] struct WordCountState { count: i64 }
 # impl AggregateState for WordCountState {}
 # fn count_words(s: &str) -> i64 { s.split_whitespace().count() as i64 }

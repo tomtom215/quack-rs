@@ -56,8 +56,8 @@
 use libduckdb_sys::{
     duckdb_array_vector_get_child, duckdb_list_entry, duckdb_list_vector_get_child,
     duckdb_list_vector_get_size, duckdb_list_vector_reserve, duckdb_list_vector_set_size,
-    duckdb_struct_vector_get_child, duckdb_validity_row_is_valid, duckdb_vector,
-    duckdb_vector_get_data, duckdb_vector_get_validity, idx_t,
+    duckdb_struct_vector_get_child, duckdb_vector, duckdb_vector_get_data,
+    duckdb_vector_get_validity, idx_t,
 };
 
 use crate::vector::{VectorReader, VectorWriter};
@@ -305,7 +305,7 @@ impl ListVector {
         // SAFETY: a non-null mask covers every row of the vector, and `row_idx`
         // is a valid row index per the contract; a null mask is never read.
         let is_valid = validity.is_null()
-            || unsafe { duckdb_validity_row_is_valid(validity, row_idx as idx_t) };
+            || unsafe { (*validity.add(row_idx >> 6) >> (row_idx & 63)) & 1 != 0 };
         if !is_valid {
             return None;
         }

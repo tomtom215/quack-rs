@@ -19,9 +19,9 @@ use libduckdb_sys::{duckdb_scalar_function_set_bind, duckdb_scalar_function_set_
 
 use crate::error::ExtensionError;
 use crate::scalar::TypedScalarFunctionBuilder;
+use crate::sql_ident::validate_function_name;
 use crate::types::logical_type::SlotCheck;
-use crate::types::{LogicalType, NullHandling};
-use crate::validate::validate_function_name;
+use crate::types::{LogicalType, NullHandling, TypeId};
 
 use super::overload::{ScalarOverloadBuilder, ScalarOverloadSpec};
 use super::signature::{merged_params, reject_duplicate_overloads};
@@ -108,7 +108,7 @@ impl ScalarFunctionSetBuilder {
 
     /// Returns the function set name.
     ///
-    /// Useful for introspection and for [`MockRegistrar`][crate::testing::MockRegistrar].
+    /// Useful for introspection and for `MockRegistrar` (in `quack-rs-tools`).
     pub fn name(&self) -> &str {
         self.name.to_str().unwrap_or("")
     }
@@ -215,9 +215,33 @@ impl ScalarFunctionSetBuilder {
         unsafe { self.register_with(con, None) }
     }
 
+    /// Returns the number of overloads currently added to this set.
+    #[must_use]
+    pub const fn overload_count(&self) -> usize {
+        self.overloads.len()
+    }
+
+    /// Returns the simple [`TypeId`] parameter lists for each overload in order.
+    ///
+    /// Useful for offline overload/collision tracking (e.g., `MockRegistrar`).
+    #[must_use]
+    pub fn overload_param_types(&self) -> Vec<(Vec<TypeId>, bool)> {
+        self.overloads
+            .iter()
+            .map(|o| (o.params.clone(), o.varargs.is_some()))
+            .collect()
+    }
+
+    /// Runs every completeness and type validation check that does not require
+    /// a live `DuckDB` connection.
+    pub fn validate_offline(&self) -> Result<(), ExtensionError> {
+        self.check_parts()?;
+        self.check_types(LogicalType::check_slot_offline)
+    }
+
     /// The completeness checks that need no `DuckDB` call: at least one
     /// overload, each with a return type and a function callback.
-    /// [`MockRegistrar`][crate::testing::MockRegistrar] runs them too.
+    /// `MockRegistrar` (in `quack-rs-tools`) runs them too.
     pub(crate) fn check_parts(&self) -> Result<(), ExtensionError> {
         if self.overloads.is_empty() {
             return Err(ExtensionError::new(
@@ -269,7 +293,10 @@ impl ScalarFunctionSetBuilder {
     /// # Safety
     ///
     /// As [`register`][Self::register].
-    #[allow(clippy::too_many_lines)]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "registration validates inputs, configures each overload handle, and cleans up on error in one linear FFI sequence"
+    )]
     pub(crate) unsafe fn register_with(
         self,
         con: duckdb_connection,
@@ -310,10 +337,15 @@ impl ScalarFunctionSetBuilder {
 
         // SAFETY: Creates a new scalar function set handle.
         let mut set = unsafe { duckdb_create_scalar_function_set(self.name.as_ptr()) };
+        if set.is_null() {
+            return Err(ExtensionError::new(format!(
+                "duckdb_create_scalar_function_set returned null for '{name}'"
+            )));
+        }
 
         let mut register_error: Option<ExtensionError> = None;
 
-        for overload in &self.overloads {
+        for (i, overload) in self.overloads.iter().enumerate() {
             // Resolve return type: prefer explicit LogicalType over TypeId.
             // `_ret_lt_owner` keeps the LogicalType alive when created from TypeId.
             // The two `else` arms below cannot run: every overload was checked
@@ -336,6 +368,12 @@ impl ScalarFunctionSetBuilder {
 
             // SAFETY: Creates a new scalar function handle for this overload.
             let mut func = unsafe { duckdb_create_scalar_function() };
+            if func.is_null() {
+                register_error = Some(ExtensionError::new(format!(
+                    "duckdb_create_scalar_function returned null for '{name}' overload {i}"
+                )));
+                break;
+            }
 
             // PITFALL L6: Must call this on EACH function, not just the set.
             // SAFETY: `func` is the handle `duckdb_create_scalar_function` returned above
@@ -457,25 +495,21 @@ impl ScalarFunctionSetBuilder {
             }
 
             // Add to set
-            // SAFETY: `func` is the handle `duckdb_create_scalar_function` returned above
-            // (a fresh `new ScalarFunction`, scalar_function-c.cpp), destroyed only at the
-            // end of this iteration. `set` came from `duckdb_create_scalar_function_set`,
-            // which returns null only for an empty name, and this call null-checks both
-            // handles (returning `DuckDBError`). `AddFunction(T function)` takes the
-            // function by value (function_set.hpp), so the set keeps its own copy, not
-            // `func`.
-            unsafe {
-                duckdb_add_scalar_function_to_set(set, func);
-            }
+            // SAFETY: `func` and `set` are valid non-null handles.
+            let add_rc = unsafe { duckdb_add_scalar_function_to_set(set, func) };
 
-            // Destroy individual function (ownership transferred to set)
-            // SAFETY: `func` is the handle `duckdb_create_scalar_function` returned above
-            // (a fresh `new ScalarFunction`, scalar_function-c.cpp), destroyed only at the
-            // end of this iteration. The set holds its own copy of the function (and shares
-            // the extra info through its `shared_ptr`), so this single destroy of `func`
-            // frees nothing the set uses; it also nulls `func`.
+            // Destroy individual function (ownership transferred to set, or
+            // cleaned up on add failure).
+            // SAFETY: `func` is non-null and created above.
             unsafe {
                 duckdb_destroy_scalar_function(&raw mut func);
+            }
+
+            if add_rc != DuckDBSuccess {
+                register_error = Some(ExtensionError::new(format!(
+                    "duckdb_add_scalar_function_to_set failed for '{name}' overload {i}"
+                )));
+                break;
             }
         }
 
@@ -515,5 +549,59 @@ impl core::fmt::Debug for ScalarFunctionSetBuilder {
             .field("name", &self.name)
             .field("overloads", &self.overloads.len())
             .finish()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use libduckdb_sys::{duckdb_data_chunk, duckdb_function_info, duckdb_vector};
+
+    use super::*;
+
+    unsafe extern "C" fn dummy_scalar(
+        _: duckdb_function_info,
+        _: duckdb_data_chunk,
+        _: duckdb_vector,
+    ) {
+    }
+
+    #[test]
+    fn offline_accessors_and_validation_cover_scalar_set() {
+        let empty = ScalarFunctionSetBuilder::new("my_fn");
+        assert_eq!(empty.overload_count(), 0);
+        assert_eq!(
+            empty.overload_param_types(),
+            Vec::<(Vec<TypeId>, bool)>::new()
+        );
+        assert!(empty.validate_offline().is_err());
+
+        let valid = ScalarFunctionSetBuilder::new("my_fn")
+            .overload(
+                ScalarOverloadBuilder::new()
+                    .param(TypeId::BigInt)
+                    .returns(TypeId::BigInt)
+                    .function(dummy_scalar),
+            )
+            .overload(
+                ScalarOverloadBuilder::new()
+                    .param(TypeId::Varchar)
+                    .varargs(TypeId::Varchar)
+                    .returns(TypeId::Varchar)
+                    .function(dummy_scalar),
+            );
+        assert_eq!(valid.overload_count(), 2);
+        assert_eq!(
+            valid.overload_param_types(),
+            vec![(vec![TypeId::BigInt], false), (vec![TypeId::Varchar], true),]
+        );
+        assert!(valid.validate_offline().is_ok());
+
+        let bad_type = ScalarFunctionSetBuilder::new("my_fn").overload(
+            ScalarOverloadBuilder::new()
+                .param(TypeId::List)
+                .returns(TypeId::BigInt)
+                .function(dummy_scalar),
+        );
+        assert!(bad_type.validate_offline().is_err());
     }
 }

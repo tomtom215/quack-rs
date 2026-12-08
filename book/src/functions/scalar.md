@@ -161,7 +161,7 @@ through `ScalarFunctionInfo::set_error`:
 ```rust
 # use quack_rs::prelude::*;
 # fn live_connection() -> libduckdb_sys::duckdb_connection {
-#     std::mem::forget(quack_rs::testing::InMemoryDb::open().unwrap());
+#     std::mem::forget(quack_rs_tools::testing::InMemoryDb::open().unwrap());
 #     let (mut db, mut con) = (std::ptr::null_mut(), std::ptr::null_mut());
 #     unsafe {
 #         assert_eq!(libduckdb_sys::duckdb_open(std::ptr::null(), &mut db), libduckdb_sys::DuckDBSuccess);

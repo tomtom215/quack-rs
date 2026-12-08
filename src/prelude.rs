@@ -111,9 +111,8 @@
 //!
 //! - [`crate::config::DbConfig`] — RAII wrapper for opening secondary `DuckDB` databases;
 //!   import explicitly via `use quack_rs::config::DbConfig` when needed
-//! - `validate::*` — validation utilities (use explicitly to make intent clear)
-//! - `scaffold::*` — project generation (use explicitly)
-//! - `testing::*` — test harness (typically imported only in `#[cfg(test)]`)
+//! - `quack-rs-tools` (`validate`, `scaffold`, `testing`) — companion tooling crate
+//!   for community extension validation, project scaffolding, and test harnesses
 //! - `interval::read_interval_at` — low-level; use [`VectorReader::read_interval`] instead
 //!
 

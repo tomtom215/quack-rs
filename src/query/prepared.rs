@@ -13,11 +13,11 @@ use libduckdb_sys::{
     duckdb_prepared_statement, duckdb_result, duckdb_result_error, idx_t, DuckDBSuccess,
 };
 
-use super::cstr::c_str_to_owned;
+use super::cstr::{c_str_error_to_owned, c_str_to_owned};
 use super::{no_error_message, PreparedStatement, QueryResult};
 use crate::error::ExtensionError;
 
-impl PreparedStatement {
+impl<'con> PreparedStatement<'con> {
     /// Number of `?` / `$name` parameters in the statement.
     #[must_use]
     pub fn parameter_count(&self) -> usize {
@@ -89,8 +89,11 @@ impl PreparedStatement {
     /// Dropping an unfinished stream is safe on both. From 2.0.0 it aborts
     /// the query at once (`QueryResult::Close`) — in autocommit mode,
     /// rolling back anything the statement wrote, as with
-    /// `INSERT … RETURNING` — and frees its operator states; up to 1.5.x those
-    /// live on until the next statement on the connection.
+    /// `INSERT … RETURNING`, and inside an explicit transaction, **marking the
+    /// active transaction as invalidated/aborted** (`duckdb.h:6518-6523`) — and
+    /// frees its operator states; up to 1.5.x those live on until the next
+    /// statement on the connection. Always drain a streaming result to EOF
+    /// (`Ok(None)`) inside an explicit transaction if you intend to commit it.
     ///
     /// Requires `duckdb-1-5`: `duckdb_execute_prepared_streaming` sits in the
     /// unstable region of the C API struct.
@@ -100,7 +103,7 @@ impl PreparedStatement {
     /// Returns [`ExtensionError`] carrying `DuckDB`'s message if execution
     /// fails.
     #[cfg(feature = "duckdb-1-5")]
-    pub fn execute_streaming(&self) -> Result<QueryResult, ExtensionError> {
+    pub fn execute_streaming(&self) -> Result<QueryResult<'con>, ExtensionError> {
         // SAFETY: `duckdb_result` is a `#[repr(C)]` struct of three `idx_t`
         // integers and three raw pointers; all-zero bits are a valid value of each
         // (null pointers included). DuckDB overwrites it as an out-parameter.
@@ -116,7 +119,7 @@ impl PreparedStatement {
         // SAFETY: on an ordinary failure DuckDB populates the error slot and
         // the result must be destroyed; on its `catch (...)` path `result` is
         // left zeroed, which both calls handle.
-        let message = unsafe { c_str_to_owned(duckdb_result_error(&raw mut result)) }
+        let message = unsafe { c_str_error_to_owned(duckdb_result_error(&raw mut result)) }
             .unwrap_or_else(|| no_error_message("duckdb_execute_prepared_streaming"));
         // SAFETY: destroyed exactly once, here, on the error path.
         unsafe { duckdb_destroy_result(&raw mut result) };
@@ -143,7 +146,7 @@ impl PreparedStatement {
     ///
     /// Returns [`ExtensionError`] carrying `DuckDB`'s message if execution
     /// fails.
-    pub fn execute(&self) -> Result<QueryResult, ExtensionError> {
+    pub fn execute(&self) -> Result<QueryResult<'con>, ExtensionError> {
         // SAFETY: `duckdb_result` is a plain C struct with no invalid bit patterns;
         // DuckDB overwrites it entirely before it is read.
         let mut result: duckdb_result = unsafe { std::mem::zeroed() };
@@ -155,7 +158,7 @@ impl PreparedStatement {
         // SAFETY: on an ordinary failure DuckDB populated `result`; on its
         // `catch (...)` path it left the zeroed `result` untouched, and
         // `duckdb_result_error` returns null for that.
-        let message = unsafe { c_str_to_owned(duckdb_result_error(&raw mut result)) }
+        let message = unsafe { c_str_error_to_owned(duckdb_result_error(&raw mut result)) }
             .unwrap_or_else(|| no_error_message("duckdb_execute_prepared"));
         // SAFETY: destroyed exactly once, here, on the error path.
         unsafe { duckdb_destroy_result(&raw mut result) };
@@ -170,6 +173,18 @@ impl PreparedStatement {
         self.statement
     }
 
+    /// Gives up ownership and returns the raw statement, which the caller
+    /// must destroy (`duckdb_destroy_prepare`) or hand back to
+    /// [`from_raw`][PreparedStatement::from_raw].
+    #[must_use]
+    pub const fn into_raw(self) -> duckdb_prepared_statement {
+        let raw = self.statement;
+        std::mem::forget(self);
+        raw
+    }
+}
+
+impl PreparedStatement<'static> {
     /// Takes ownership of a raw `duckdb_prepared_statement`, which is then
     /// destroyed (`duckdb_destroy_prepare`) on drop: the way back into this
     /// crate's RAII for a statement a raw call created —
@@ -201,21 +216,14 @@ impl PreparedStatement {
     /// ```
     #[must_use]
     pub const unsafe fn from_raw(statement: duckdb_prepared_statement) -> Self {
-        Self { statement }
-    }
-
-    /// Gives up ownership and returns the raw statement, which the caller
-    /// must destroy (`duckdb_destroy_prepare`) or hand back to
-    /// [`from_raw`][Self::from_raw].
-    #[must_use]
-    pub const fn into_raw(self) -> duckdb_prepared_statement {
-        let raw = self.statement;
-        std::mem::forget(self);
-        raw
+        Self {
+            statement,
+            _con: core::marker::PhantomData,
+        }
     }
 }
 
-impl std::fmt::Debug for PreparedStatement {
+impl std::fmt::Debug for PreparedStatement<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PreparedStatement")
             .field("statement", &self.statement)
@@ -223,7 +231,7 @@ impl std::fmt::Debug for PreparedStatement {
     }
 }
 
-impl Drop for PreparedStatement {
+impl Drop for PreparedStatement<'_> {
     fn drop(&mut self) {
         // SAFETY: `self.statement` was owned by this value and is destroyed once.
         unsafe { duckdb_destroy_prepare(&raw mut self.statement) };

@@ -304,7 +304,10 @@ impl<T: 'static> core::fmt::Debug for FfiLocalInitData<T> {
 mod tests {
     use super::*;
 
-    #[allow(dead_code)]
+    #[allow(
+        dead_code,
+        reason = "test fixture field is written for Drop coverage and never read"
+    )]
     struct MyState {
         counter: u64,
     }

@@ -139,36 +139,4 @@ mod tests {
         let value = unsafe { Value::from_raw(std::ptr::null_mut()) };
         assert!(value.as_blob().is_err());
     }
-
-    #[cfg(feature = "_duckdb-testing")]
-    #[test]
-    fn blob_value_non_utf8_bytes_round_trip() {
-        let _db = crate::testing::InMemoryDb::open().expect("should initialize DuckDB");
-        let payload = [
-            0x80u8, 0xF0, 0x01, 0x42, 0xFF, 0x00, 0xFE, 0x7F, 0xAA, 0x55, 0xC0, 0xAF, 0x90,
-        ];
-        let len = u64::try_from(payload.len()).expect("test payload length fits in u64");
-        // SAFETY: payload points to `len` readable bytes for the duration of the call.
-        let raw = unsafe { libduckdb_sys::duckdb_create_blob(payload.as_ptr(), len) };
-        // SAFETY: duckdb_create_blob returns an owned value handle.
-        let value = unsafe { Value::from_raw(raw) };
-
-        assert_eq!(value.as_blob().expect("blob should be readable"), payload);
-    }
-
-    #[cfg(feature = "_duckdb-testing")]
-    #[test]
-    fn blob_value_empty_bytes_round_trip() {
-        let _db = crate::testing::InMemoryDb::open().expect("should initialize DuckDB");
-        let payload = [];
-        // SAFETY: payload is readable for zero bytes for the duration of the call.
-        let raw = unsafe { libduckdb_sys::duckdb_create_blob(payload.as_ptr(), 0) };
-        // SAFETY: duckdb_create_blob returns an owned value handle.
-        let value = unsafe { Value::from_raw(raw) };
-
-        assert_eq!(
-            value.as_blob().expect("blob should be readable"),
-            Vec::<u8>::new()
-        );
-    }
 }

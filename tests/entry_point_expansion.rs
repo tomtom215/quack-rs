@@ -44,7 +44,12 @@ fn macro_text(source: &str, name: &str) -> String {
 /// same paths. `extern crate self as libduckdb_sys` makes the fixture its own
 /// `libduckdb_sys`.
 const STAND_INS: &str = r#"
-#![allow(non_camel_case_types, dead_code, unused_unsafe)]
+#![allow(
+    non_camel_case_types,
+    dead_code,
+    unused_unsafe,
+    reason = "minimal FFI stand-ins use C type names, uncalled stubs, and edition-agnostic unsafe blocks for macro expansion tests"
+)]
 extern crate self as libduckdb_sys;
 
 pub type duckdb_extension_info = *mut ::core::ffi::c_void;
@@ -53,6 +58,9 @@ pub const DUCKDB_API_VERSION: &str = "v1.2.0";
 
 pub mod abi {
     pub enum AbiPolicy { Strict, Trust }
+    pub fn default_api_version() -> &'static str {
+        "v1.2.0"
+    }
 }
 
 pub mod entry_point {
@@ -177,7 +185,7 @@ fn the_entry_point_macros_refuse_to_compile_under_panic_abort() {
 // Edition 2024 also makes `export_name` and `link_section` unsafe attributes
 // and requires `unsafe extern` blocks. `cargo fix --edition` rewrites those
 // outside macro bodies, but writing them that way now (valid from Rust 1.82;
-// the MSRV is 1.86) keeps any future macro that copies them safe too.
+// the MSRV is 1.88) keeps any future macro that copies them safe too.
 
 /// Every `.rs` file under `dir`, recursively.
 fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {

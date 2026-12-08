@@ -84,6 +84,63 @@ impl DuckInterval {
         }
     }
 
+    /// Normalizes this interval the way `DuckDB`'s `interval_t::Normalize`
+    /// does for SQL `=` and `<` comparisons: microseconds carry into days
+    /// (`86_400_000_000` µs/day, truncating toward zero) and days carry into
+    /// months (`30` days/month, truncating toward zero).
+    #[inline]
+    #[must_use]
+    pub const fn sql_normalize(self) -> (i128, i128, i128) {
+        let mut months = self.months as i128;
+        let mut days = self.days as i128;
+        let mut micros = self.micros as i128;
+        let carry_days = micros / (MICROS_PER_DAY as i128);
+        micros %= MICROS_PER_DAY as i128;
+        days += carry_days;
+        let carry_months = days / 30;
+        days %= 30;
+        months += carry_months;
+        (months, days, micros)
+    }
+
+    /// Compares two intervals using `DuckDB`'s SQL equality (`=`) semantics
+    /// (`PREC-05`).
+    ///
+    /// Unlike the derived field-by-field [`PartialEq`] impl, `sql_eq` normalizes
+    /// both intervals first (`1 month == 30 days`, `1 day == 24 hours`), while
+    /// preserving `DuckDB`'s mixed-sign normalization behavior
+    /// (`1 month - 1 day != 29 days`).
+    #[inline]
+    #[must_use]
+    pub const fn sql_eq(self, other: Self) -> bool {
+        let (lm, ld, lu) = self.sql_normalize();
+        let (rm, rd, ru) = other.sql_normalize();
+        lm == rm && ld == rd && lu == ru
+    }
+
+    /// Compares two intervals using `DuckDB`'s SQL ordering (`<` / `=` / `>`)
+    /// semantics (`interval_t::Normalize`, lexicographical `(months, days, micros)`).
+    #[inline]
+    #[must_use]
+    pub const fn sql_cmp(self, other: Self) -> core::cmp::Ordering {
+        const fn cmp_i128(a: i128, b: i128) -> core::cmp::Ordering {
+            match (a < b, a > b) {
+                (true, _) => core::cmp::Ordering::Less,
+                (_, true) => core::cmp::Ordering::Greater,
+                (false, false) => core::cmp::Ordering::Equal,
+            }
+        }
+        let (lm, ld, lu) = self.sql_normalize();
+        let (rm, rd, ru) = other.sql_normalize();
+        match cmp_i128(lm, rm) {
+            core::cmp::Ordering::Equal => match cmp_i128(ld, rd) {
+                core::cmp::Ordering::Equal => cmp_i128(lu, ru),
+                ord => ord,
+            },
+            ord => ord,
+        }
+    }
+
     /// Converts this interval to total microseconds with overflow checking.
     ///
     /// Returns `None` if the result would overflow `i64`.
@@ -348,6 +405,52 @@ mod tests {
     }
 
     #[test]
+    fn sql_eq_and_sql_cmp_match_duckdb_normalization() {
+        let one_month = DuckInterval {
+            months: 1,
+            days: 0,
+            micros: 0,
+        };
+        let thirty_days = DuckInterval {
+            months: 0,
+            days: 30,
+            micros: 0,
+        };
+        assert_ne!(one_month, thirty_days);
+        assert!(one_month.sql_eq(thirty_days));
+        assert_eq!(one_month.sql_cmp(thirty_days), core::cmp::Ordering::Equal);
+
+        let one_day = DuckInterval {
+            months: 0,
+            days: 1,
+            micros: 0,
+        };
+        let twenty_four_hours = DuckInterval {
+            months: 0,
+            days: 0,
+            micros: MICROS_PER_DAY,
+        };
+        assert!(one_day.sql_eq(twenty_four_hours));
+
+        // Mixed-sign: `1 month - 1 day` normalizes to `(1, -1, 0)` > `(0, 29, 0)`.
+        let mixed = DuckInterval {
+            months: 1,
+            days: -1,
+            micros: 0,
+        };
+        let twenty_nine_days = DuckInterval {
+            months: 0,
+            days: 29,
+            micros: 0,
+        };
+        assert!(!mixed.sql_eq(twenty_nine_days));
+        assert_eq!(
+            mixed.sql_cmp(twenty_nine_days),
+            core::cmp::Ordering::Greater
+        );
+    }
+
+    #[test]
     fn saturating_on_overflow() {
         let iv = DuckInterval {
             months: i32::MAX,
@@ -588,6 +691,35 @@ mod tests {
         };
         assert_eq!(interval_to_micros(iv), None);
         assert_eq!(interval_to_micros_saturating(iv), i64::MIN);
+    }
+
+    #[test]
+    fn sql_eq_requires_all_three_normalized_components_to_match() {
+        let base = DuckInterval {
+            months: 1,
+            days: 2,
+            micros: 3,
+        };
+        assert!(base.sql_eq(DuckInterval {
+            months: 0,
+            days: 32,
+            micros: 3,
+        }));
+        assert!(!base.sql_eq(DuckInterval {
+            months: 2,
+            days: 2,
+            micros: 3,
+        }));
+        assert!(!base.sql_eq(DuckInterval {
+            months: 1,
+            days: 3,
+            micros: 3,
+        }));
+        assert!(!base.sql_eq(DuckInterval {
+            months: 1,
+            days: 2,
+            micros: 4,
+        }));
     }
 
     mod proptest_interval {

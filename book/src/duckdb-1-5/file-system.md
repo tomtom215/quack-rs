@@ -45,10 +45,9 @@ use quack_rs::file_system::{FileOpenOptions, FileSystem};
 
 # fn write_report(ctx: &ClientContext, bytes: &[u8]) -> Result<(), quack_rs::error_data::ErrorData> {
 let fs = FileSystem::from_client_context(ctx).expect("file system");
-let handle = fs.open(c"report.bin", &FileOpenOptions::write_create())?;
+let handle = fs.open(c"report.bin", &FileOpenOptions::write_create_new())?;
 handle.write_all(bytes)?;
-handle.sync()?;
-handle.close()?;
+handle.sync_and_close()?;
 # Ok(())
 # }
 ```
@@ -61,9 +60,12 @@ cover the common cases; use `set_flag` for anything else.
 | Constructor / method | Effect |
 |----------------------|--------|
 | `FileOpenOptions::read_only()` | Open for reading |
-| `FileOpenOptions::write_create()` | Open for writing, creating if absent |
-| `FileOpenOptions::new()` | Empty; configure with `set_flag` |
-| `set_flag(flag, value)` | Set an individual [`FileFlag`]; returns `true` on success |
+| `FileOpenOptions::write_create_new()` | Create a brand-new file for writing (fails if it exists on Unix and on Windows in DuckDB 2.0+) |
+| `FileOpenOptions::write_no_truncate()` | Open for writing, creating if absent, **without** truncating an existing file |
+| `FileOpenOptions::write_append()` | Open for appending, creating if absent |
+| `FileOpenOptions::new()` | Empty; configure with `enable_flag` |
+| `enable_flag(flag)` | Enable an individual [`FileFlag`]; returns `true` on success |
+| `set_flag(flag, value)` | Enable when `value == true`; returns `false` without calling DuckDB when `value == false` |
 
 `FileFlag` variants: `Read`, `Write`, `Create`, `CreateNew`, `Append`.
 
@@ -72,9 +74,10 @@ cover the common cases; use `set_flag` for anything else.
   it to `FILE_FLAGS_EXCLUSIVE_CREATE`, which only has that meaning together with
   `FILE_FLAGS_FILE_CREATE`; on its own it neither creates a missing file nor refuses
   an existing one.
-  **On Windows an existing file is not refused**: DuckDB's local file system there
-  ignores the exclusive flag and opens with `OPEN_ALWAYS` (checked in DuckDB 1.5.5),
-  so the existing file is opened, untruncated, without an error.
+  **On Windows**: DuckDB 2.0.0+ maps `ExclusiveCreate` to `CREATE_NEW` and refuses
+  an existing file just like Unix; on DuckDB 1.5.x the local file system ignored
+  the exclusive flag and opened with `OPEN_ALWAYS`, so an existing file was opened
+  untruncated without an error.
 - `set_flag(flag, false)` does **not** clear a flag: the C API ORs flags in and
   ignores `value`. Build a fresh `FileOpenOptions` instead.
 

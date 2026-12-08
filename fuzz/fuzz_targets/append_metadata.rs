@@ -1,16 +1,10 @@
 // SPDX-License-Identifier: MIT
 //! Fuzzes `append_metadata`'s input handling: the footer detector, the
 //! entry-point string-table scan, the stamp round trip and the command-line
-//! parser. The binary's modules are included by path (it has no library).
+//! parser.
 #![no_main]
-#![allow(dead_code)]
 
-#[path = "../../src/bin/append_metadata/cli.rs"]
-mod cli;
-#[path = "../../src/bin/append_metadata/entry.rs"]
-mod entry;
-#[path = "../../src/bin/append_metadata/footer.rs"]
-mod footer;
+use quack_rs_tools::append_metadata::{cli, entry, footer};
 
 use libfuzzer_sys::fuzz_target;
 

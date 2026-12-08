@@ -18,17 +18,17 @@ settings and submission for a community extension built with quack-rs.
 
 ## Scaffolding a new project
 
-`quack_rs::scaffold::generate_scaffold` generates the project files in one call.
+`quack_rs_tools::scaffold::generate_scaffold` generates the project files in one call.
 It returns paths relative to the project root and writes nothing itself, so join
 them under the project directory — never write them
 relative to the current directory, which would overwrite its `Cargo.toml` and
 `src/lib.rs`. From 0.20.0 the `quack_scaffold` command
-(`cargo install quack-rs --bin quack_scaffold`) writes the project for you, refuses to
+(`cargo install quack-rs-tools --bin quack_scaffold`) writes the project for you, refuses to
 overwrite an existing file without `--force`, and prints the next steps; see
 [Project Scaffold](getting-started/scaffold.md). The same call from Rust:
 
 ```rust,no_run
-use quack_rs::scaffold::{ScaffoldConfig, generate_scaffold};
+use quack_rs_tools::scaffold::{ScaffoldConfig, generate_scaffold};
 use std::path::Path;
 
 let config = ScaffoldConfig {
@@ -207,7 +207,7 @@ extension needs (`language: Rust`, `build: cargo`, `rust` in
 
 ```rust,no_run
 use quack_rs::error::ExtensionError;
-use quack_rs::validate::description_yml::{
+use quack_rs_tools::validate::description_yml::{
     parse_description_yml, validate_description_yml_str, validate_rust_extension,
 };
 
@@ -226,12 +226,12 @@ fn check_description() -> Result<(), ExtensionError> {
 ```
 
 The rule for each field is in the
-[`description_yml` module documentation](https://docs.rs/quack-rs/latest/quack_rs/validate/description_yml/index.html).
+[`description_yml` module documentation](https://docs.rs/quack-rs-tools/latest/quack_rs_tools/validate/description_yml/index.html).
 
 The individual validators check one field at a time:
 
 ```rust
-use quack_rs::validate::{
+use quack_rs_tools::validate::{
     validate_extension_name,
     validate_extension_version,
     validate_spdx_license,
@@ -274,7 +274,7 @@ allowed (DuckDB itself ships `formatReadableSize`), and reserved keywords are
 rejected:
 
 ```rust
-use quack_rs::validate::validate_function_name;
+use quack_rs_tools::validate::validate_function_name;
 
 assert!(validate_function_name("word_count").is_ok());
 assert!(validate_function_name("WordCount").is_ok());
@@ -299,7 +299,7 @@ extension "httpfs" at URL ".../v2.0.0/linux_amd64/httpfs.duckdb_extension.gz" (H
 
 The community-extensions FAQ says a community extension whose name matches a core
 extension "has to be renamed". Since 0.20.0 `generate_scaffold`, `parse_description_yml`
-and `quack_rs::validate::validate_community_extension_name` refuse all 45 names (the ten
+and `quack_rs_tools::validate::validate_community_extension_name` refuse all 45 names (the ten
 aliases and the 35 core names) and say which extension an alias stands for;
 `validate_extension_name` stays the syntax check, which accepts DuckDB's own names.
 Whether another *community* extension already has your name is still yours to look up
@@ -349,7 +349,7 @@ such as the date-based build ids some published extensions use. `classify_extens
 formats above and returns the stability tier:
 
 ```rust
-use quack_rs::validate::semver::{classify_extension_version, ExtensionStability};
+use quack_rs_tools::validate::semver::{classify_extension_version, ExtensionStability};
 
 # fn main() -> Result<(), quack_rs::error::ExtensionError> {
 // Returns the tier and the version string it classified.
@@ -435,7 +435,7 @@ If your extension cannot be built for a platform (e.g., it uses a
 platform-specific system library), add it to `excluded_platforms`:
 
 ```rust
-use quack_rs::scaffold::ScaffoldConfig;
+use quack_rs_tools::scaffold::ScaffoldConfig;
 
 let config = ScaffoldConfig {
     excluded_platforms: vec![
@@ -450,7 +450,7 @@ let config = ScaffoldConfig {
 Validate individual platform names with `validate_platform`:
 
 ```rust
-use quack_rs::validate::validate_platform;
+use quack_rs_tools::validate::validate_platform;
 assert!(validate_platform("linux_amd64").is_ok());
 assert!(validate_platform("invalid").is_err());
 ```
@@ -464,10 +464,9 @@ assert!(validate_platform("invalid").is_err());
 name = "my_extension"
 version = "0.1.0"
 edition = "2021"
-# With resolver 3, Cargo picks dependency versions that build on this. Without
-# these two lines, a fresh lock file selects libduckdb-sys 1.20000.x, which needs
-# Rust 1.88: the WebAssembly jobs of the 1.x extension-ci-tools lines pin 1.86.0.
-rust-version = "1.86"
+# With resolver 3, Cargo picks dependency versions that build on this MSRV
+# (1.88 matches quack-rs 0.21 and libduckdb-sys 1.20000.x+).
+rust-version = "1.88"
 resolver = "3"
 
 [lib]
@@ -475,7 +474,7 @@ name = "my_extension"       # Must match description.yml `name`
 crate-type = ["cdylib"]
 
 [dependencies]
-quack-rs = "0.20"
+quack-rs = "0.21"
 
 [dependencies.libduckdb-sys]
 version = ">=1.4.4, <1.20100"
@@ -487,6 +486,7 @@ panic = "unwind"             # Required — "abort" disables quack-rs's panic gu
 opt-level = 3
 lto = true
 codegen-units = 1
+overflow-checks = true       # Recommended — release arithmetic checked as in tests
 strip = true
 ```
 
@@ -510,7 +510,7 @@ it also enables the `duckdb-1-5*` feature on `quack-rs` and pins `libduckdb-sys`
 are recommended, and the returned `ReleaseProfileCheck` reports each one:
 
 ```rust
-use quack_rs::validate::validate_release_profile;
+use quack_rs_tools::validate::validate_release_profile;
 
 // Pass all four release profile settings from your Cargo.toml
 assert!(validate_release_profile("unwind", "true", "3", "1").is_ok());
@@ -538,8 +538,7 @@ request to `main`:
 
 1. Runs `cargo fmt --check` and `cargo clippy` on Linux, and `cargo test` on Linux,
    macOS and Windows
-2. Builds on the minimum Rust version (1.86.0, which the WebAssembly builds of
-   DuckDB 1.x extensions pin)
+2. Builds on the minimum Rust version (1.88.0, quack-rs's MSRV)
 3. Runs `make configure` and `make release`, which use `extension-ci-tools` to build
    the `.duckdb_extension` file
 4. Runs the SQLLogicTests in `test/sql` with `make test`
@@ -611,10 +610,10 @@ release: for DuckDB v2.0.0 its build workflow uses
 has no `v2.0.0` branch. (For DuckDB v1.5.6 it used `v1.5-variegata`; a `v1.5.6` branch
 exists too, but it is a different commit.) Check out the matching branch so your local
 build uses the same scripts. For DuckDB 2.0, `extension-ci-tools` pins Rust 1.97.1
-on Windows and for WebAssembly (the `v1.5-variegata` branch pins 1.86.0 for
-WebAssembly), installs the current stable on Linux (`rustup` inside the build
+on Windows and for WebAssembly (the legacy `v1.5-variegata` branch still pins 1.86.0
+for WebAssembly), installs the current stable on Linux (`rustup` inside the build
 image) and uses the runner's Rust on macOS, with emsdk 6.0.9 (was 3.1.71);
-quack-rs's MSRV stays 1.86.0. The branch names are listed by
+quack-rs's MSRV is 1.88.0. The branch names are listed by
 `git ls-remote https://github.com/duckdb/extension-ci-tools`.
 
 **Ignore `configure/`.** It holds the Python virtualenv, `platform.txt` and
@@ -654,9 +653,10 @@ v1.5.2 – v1.5.6 bindings (pin `libduckdb-sys` to `~1.10506.0`) and stamped `C_
 with C API version `v1.5.6` (`quack_rs::DUCKDB_API_VERSION_1_5_6`; with
 `extension-ci-tools`, `TARGET_DUCKDB_VERSION=v1.5.6` and `USE_UNSTABLE_C_API` unset).
 It then loads into DuckDB 1.5.6 and 2.0.0, and older releases refuse it at `LOAD`.
-Do not stamp it `C_STRUCT_UNSTABLE`: that pins it to one 1.x release, and DuckDB 2.0
-cannot load such a binary, because it routes it to the C API v2 entry point
-`<name>_init_c_api_v2`, which quack-rs does not generate. See
+Do not stamp a V1 extension `C_STRUCT_UNSTABLE`: that pins it to one 1.x release, and
+DuckDB 2.0 routes every `C_STRUCT_UNSTABLE` binary to the C API v2 entry point
+`<name>_init_c_api_v2`, which V1 entry points do not export (quack-rs provides
+`v2_entry_point!` only behind the opt-in `capi-v2-unstable` feature). See
 [ABI Compatibility](concepts/abi.md).
 
 The community build pipeline rebuilds extensions for each DuckDB release.

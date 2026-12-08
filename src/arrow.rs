@@ -178,6 +178,7 @@ mod tests;
 
 pub use convert::{data_chunk_from_arrow, data_chunk_to_arrow, schema_from_arrow, to_arrow_schema};
 
+use std::cell::OnceCell;
 use std::marker::PhantomData;
 
 use libduckdb_sys::{duckdb_arrow_converted_schema, duckdb_arrow_options};
@@ -246,6 +247,7 @@ const _: () = assert!(
 /// [`from_result`][Self::from_result] is `unsafe`.
 pub struct ArrowOptions<'conn> {
     raw: duckdb_arrow_options,
+    cached_rules: OnceCell<export_check::Rules>,
     _conn: PhantomData<&'conn OwnedConnection>,
 }
 

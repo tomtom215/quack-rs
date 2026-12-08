@@ -17,7 +17,7 @@ pub use construct::MAX_UNION_MEMBERS;
 
 /// Checks one builder slot's [`TypeId`]: [`LogicalType::check_slot`] when
 /// registering, `check_slot_offline` in
-/// [`MockRegistrar`][crate::testing::MockRegistrar]. Each builder's
+/// `MockRegistrar` (in `quack-rs-tools`). Each builder's
 /// `check_types` takes one, so both run the same sequence of checks.
 pub(crate) type SlotCheck = fn(TypeId, &str) -> Result<(), crate::error::ExtensionError>;
 
@@ -568,6 +568,35 @@ impl LogicalType {
         unsafe { Self::from_raw(duckdb_array_type_child_type(self.inner)) }
     }
 
+    /// Returns the Coordinate Reference System (CRS) identifier of a `GEOMETRY`
+    /// type (e.g., `"OGC:CRS84"`), or `None` if the type is not `GEOMETRY` or
+    /// carries no CRS (`DuckDB` 1.5.2+, feature `duckdb-1-5-3`).
+    ///
+    /// # Safety
+    ///
+    /// The `DuckDB` C API dispatch table must be initialised.
+    #[cfg(feature = "duckdb-1-5-3")]
+    #[must_use]
+    pub unsafe fn geometry_crs(&self) -> Option<String> {
+        // SAFETY: `self.inner` is a live logical type owned by `self`.
+        if unsafe { self.try_get_type_id() } != Some(TypeId::Geometry) {
+            return None;
+        }
+        // SAFETY: `self.inner` is a live `GEOMETRY` logical type; DuckDB
+        // returns either null or a `duckdb_malloc`'d NUL-terminated CRS string.
+        let ptr = unsafe { libduckdb_sys::duckdb_geometry_type_get_crs(self.inner) };
+        if ptr.is_null() {
+            return None;
+        }
+        // SAFETY: `ptr` is a valid NUL-terminated string allocated by DuckDB.
+        let crs = unsafe { std::ffi::CStr::from_ptr(ptr) }
+            .to_string_lossy()
+            .into_owned();
+        // SAFETY: `duckdb.h` requires freeing the CRS string with `duckdb_free`.
+        unsafe { libduckdb_sys::duckdb_free(ptr.cast()) };
+        Some(crs)
+    }
+
     /// Registers this type in the catalog of `con`, making it usable in SQL.
     ///
     /// This is how an extension ships a named type — `CREATE TYPE` from the C
@@ -831,175 +860,5 @@ mod tests {
             std::mem::size_of::<LogicalType>(),
             std::mem::size_of::<*mut ()>()
         );
-    }
-}
-
-/// Constructor tests that need a live `DuckDB` C API dispatch table.
-#[cfg(all(test, feature = "_duckdb-testing"))]
-mod live_tests {
-    use super::{LogicalType, TypeId, MAX_UNION_MEMBERS};
-
-    #[test]
-    fn try_constructors_reject_interior_null_bytes() {
-        let _db = crate::testing::InMemoryDb::open().expect("open in-memory DuckDB");
-        // Every fallible constructor that takes user-supplied names must report
-        // an interior NUL instead of panicking: these run inside DuckDB bind
-        // callbacks, where a panic cannot be surfaced to the user and aborts the
-        // process under `panic = "abort"`.
-        assert!(LogicalType::try_struct_type(&[("a\0b", TypeId::BigInt)]).is_err());
-        assert!(LogicalType::try_union_type(&[("a\0b", TypeId::BigInt)]).is_err());
-        assert!(LogicalType::try_enum_type(&["ok", "a\0b"]).is_err());
-        let lt = LogicalType::try_new(TypeId::BigInt).expect("BIGINT");
-        // SAFETY: `lt` wraps a valid logical type.
-        assert!(unsafe { lt.try_set_alias("a\0b") }.is_err());
-    }
-
-    #[test]
-    fn try_constructor_errors_name_the_failing_step() {
-        let _db = crate::testing::InMemoryDb::open().expect("open in-memory DuckDB");
-        let Err(err) = LogicalType::try_enum_type(&["a\0b"]) else {
-            panic!("try_enum_type must reject an interior NUL");
-        };
-        assert!(err.to_string().contains("null byte"), "{err}");
-    }
-
-    /// Regression: these six type ids exist in every `DuckDB` this crate
-    /// supports (all are in libduckdb-sys 1.4.4), but their `TypeId` variants
-    /// were gated behind `duckdb-1-5`. Without that feature, `get_type_id` on a
-    /// `TIME_NS` or `BIGNUM` column panicked. (`DuckDB` 1.4.4's C API reports a
-    /// `TIME_NS` column as `INVALID`, so on 1.4.x only `BIGNUM` reaches the
-    /// mapping; the fourth audit ran this against 1.4.4 and found the earlier
-    /// wording wrong.)
-    #[test]
-    fn type_ids_from_duckdb_1_4_resolve_without_any_feature() {
-        use libduckdb_sys::{
-            duckdb_create_logical_type, DUCKDB_TYPE_DUCKDB_TYPE_ANY,
-            DUCKDB_TYPE_DUCKDB_TYPE_BIGNUM, DUCKDB_TYPE_DUCKDB_TYPE_SQLNULL,
-            DUCKDB_TYPE_DUCKDB_TYPE_TIME_NS,
-        };
-        let _db = crate::testing::InMemoryDb::open().expect("open in-memory DuckDB");
-        for (raw, want) in [
-            (DUCKDB_TYPE_DUCKDB_TYPE_TIME_NS, TypeId::TimeNs),
-            (DUCKDB_TYPE_DUCKDB_TYPE_BIGNUM, TypeId::Varint),
-            (DUCKDB_TYPE_DUCKDB_TYPE_ANY, TypeId::Any),
-            (DUCKDB_TYPE_DUCKDB_TYPE_SQLNULL, TypeId::SqlNull),
-        ] {
-            // SAFETY: a valid DUCKDB_TYPE for a non-composite type; the handle
-            // is owned by the returned `LogicalType`.
-            let ty = unsafe { LogicalType::from_raw(duckdb_create_logical_type(raw)) };
-            // DuckDB 1.4.x's C API does not know TIME_NS: it hands back an
-            // INVALID type (and reports a TIME_NS column as INVALID), so there
-            // is no id to resolve. Any other mismatch is a failure.
-            // SAFETY: `ty` wraps a valid logical type.
-            let got = unsafe { libduckdb_sys::duckdb_get_type_id(ty.as_raw()) };
-            if raw == DUCKDB_TYPE_DUCKDB_TYPE_TIME_NS
-                && got == libduckdb_sys::DUCKDB_TYPE_DUCKDB_TYPE_INVALID
-            {
-                continue;
-            }
-            // SAFETY: `ty` wraps a valid logical type.
-            unsafe {
-                assert_eq!(ty.try_get_type_id(), Some(want));
-                assert_eq!(ty.get_type_id(), want);
-            }
-        }
-    }
-
-    /// Regression: `duckdb_create_struct_type` / `duckdb_create_union_type`
-    /// validate nothing, so these returned `Ok`, registered, and then failed
-    /// on first use with `DuckDB`'s binder errors ("Duplicate STRUCT type
-    /// argument name", "UNION type supports at most 256 type modifiers").
-    #[test]
-    fn struct_and_union_constructors_apply_duckdbs_name_rules() {
-        let _db = crate::testing::InMemoryDb::open().expect("open in-memory DuckDB");
-        assert!(
-            LogicalType::try_struct_type(&[("a", TypeId::Integer), ("a", TypeId::Integer)])
-                .is_err()
-        );
-        assert!(
-            LogicalType::try_struct_type(&[("a", TypeId::Integer), ("A", TypeId::Integer)])
-                .is_err()
-        );
-        assert!(
-            LogicalType::try_union_type(&[("m", TypeId::Integer), ("M", TypeId::Varchar)]).is_err()
-        );
-        // Unnamed structs have empty field names, repeated.
-        assert!(
-            LogicalType::try_struct_type(&[("", TypeId::Integer), ("", TypeId::Integer)]).is_ok()
-        );
-
-        let owned: Vec<String> = (0..=MAX_UNION_MEMBERS).map(|i| format!("m{i}")).collect();
-        let members: Vec<(&str, TypeId)> = owned
-            .iter()
-            .map(|n| (n.as_str(), TypeId::Integer))
-            .collect();
-        assert!(LogicalType::try_union_type(&members[..MAX_UNION_MEMBERS]).is_ok());
-        let err = LogicalType::try_union_type(&members).expect_err("one member too many");
-        assert!(
-            err.to_string()
-                .contains(&format!("at most {MAX_UNION_MEMBERS}")),
-            "{err}"
-        );
-    }
-
-    /// The fallible forms of the four constructors that had none (AUDIT.md
-    /// section 5.5) report `DuckDB`'s refusals instead of panicking. The
-    /// DECIMAL cases failed against `DuckDB` 1.5.0, whose
-    /// `duckdb_create_decimal_type` accepts any width and scale; quack-rs
-    /// checks them itself now (fourth audit).
-    #[test]
-    fn decimal_and_array_have_fallible_forms() {
-        let _db = crate::testing::InMemoryDb::open().expect("open in-memory DuckDB");
-        assert!(LogicalType::try_decimal(18, 3).is_ok());
-        for (w, s) in [(0, 0), (39, 0), (5, 6)] {
-            let err = LogicalType::try_decimal(w, s).expect_err("out of range");
-            assert_eq!(err.api_func(), "duckdb_create_decimal_type");
-        }
-        assert!(LogicalType::try_array(TypeId::Float, 99_999).is_ok());
-        assert!(LogicalType::try_array(TypeId::Float, 100_000).is_err());
-        assert!(LogicalType::try_array(TypeId::Struct, 3).is_err());
-        let element = LogicalType::new(TypeId::Integer);
-        assert!(LogicalType::try_list_from_logical(&element).is_ok());
-        assert!(LogicalType::try_map_from_logical(&element, &element).is_ok());
-    }
-
-    #[test]
-    fn try_constructors_build_valid_types() {
-        let _db = crate::testing::InMemoryDb::open().expect("open in-memory DuckDB");
-        let s = LogicalType::try_struct_type(&[("x", TypeId::BigInt), ("y", TypeId::Varchar)])
-            .expect("struct");
-        // SAFETY: `s` wraps a valid logical type.
-        unsafe {
-            assert_eq!(s.get_type_id(), TypeId::Struct);
-            assert_eq!(s.struct_child_count(), 2);
-            assert_eq!(s.struct_child_name(0), "x");
-        }
-
-        let u = LogicalType::try_union_type(&[("a", TypeId::BigInt), ("b", TypeId::Double)])
-            .expect("union");
-        // SAFETY: `u` wraps a valid logical type.
-        unsafe {
-            assert_eq!(u.get_type_id(), TypeId::Union);
-            assert_eq!(u.union_member_count(), 2);
-        }
-
-        let e = LogicalType::try_enum_type(&["red", "green", "blue"]).expect("enum");
-        // SAFETY: `e` wraps a valid logical type.
-        unsafe {
-            assert_eq!(e.get_type_id(), TypeId::Enum);
-            assert_eq!(e.enum_dictionary_size(), 3);
-            assert_eq!(e.enum_dictionary_value(1), "green");
-        }
-
-        let nested = LogicalType::try_struct_type_from_logical(&[(
-            "inner",
-            LogicalType::try_list(TypeId::Integer).expect("list"),
-        )])
-        .expect("nested struct");
-        // SAFETY: `nested` wraps a valid logical type.
-        unsafe {
-            assert_eq!(nested.get_type_id(), TypeId::Struct);
-            assert_eq!(nested.struct_child_type(0).get_type_id(), TypeId::List);
-        }
     }
 }

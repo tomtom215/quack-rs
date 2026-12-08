@@ -65,7 +65,13 @@ def read(path: str) -> str:
 
 
 def main() -> int:
-    version = tomllib.loads(read("Cargo.toml"))["package"]["version"]
+    cargo_toml = tomllib.loads(read("Cargo.toml"))
+    pkg_version = cargo_toml["package"]["version"]
+    version = (
+        cargo_toml["workspace"]["package"]["version"]
+        if isinstance(pkg_version, dict) and pkg_version.get("workspace")
+        else pkg_version
+    )
     major, minor, *_ = version.split("-")[0].split(".")
     line = f"{major}.{minor}"
     prerelease = "-" in version

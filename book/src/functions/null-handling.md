@@ -103,7 +103,7 @@ calling your code:
 #     duckdb_data_chunk, duckdb_function_info, duckdb_init_info, duckdb_vector, idx_t};
 # use quack_rs::prelude::*;
 # fn live_connection() -> libduckdb_sys::duckdb_connection {
-#     std::mem::forget(quack_rs::testing::InMemoryDb::open().unwrap());
+#     std::mem::forget(quack_rs_tools::testing::InMemoryDb::open().unwrap());
 #     let (mut db, mut con) = (std::ptr::null_mut(), std::ptr::null_mut());
 #     unsafe {
 #         assert_eq!(libduckdb_sys::duckdb_open(std::ptr::null(), &mut db), libduckdb_sys::DuckDBSuccess);
@@ -143,7 +143,7 @@ call at the end:
 #     duckdb_data_chunk, duckdb_function_info, duckdb_init_info, duckdb_vector, idx_t};
 # use quack_rs::prelude::*;
 # fn live_connection() -> libduckdb_sys::duckdb_connection {
-#     std::mem::forget(quack_rs::testing::InMemoryDb::open().unwrap());
+#     std::mem::forget(quack_rs_tools::testing::InMemoryDb::open().unwrap());
 #     let (mut db, mut con) = (std::ptr::null_mut(), std::ptr::null_mut());
 #     unsafe {
 #         assert_eq!(libduckdb_sys::duckdb_open(std::ptr::null(), &mut db), libduckdb_sys::DuckDBSuccess);
@@ -163,9 +163,11 @@ quack_rs::scalar_callback!(double_it, |_info, input, output| {
     let reader = unsafe { chunk.reader(0) };
     let mut writer = unsafe { VectorWriter::from_vector(output) };
     for row in 0..chunk.size() {
-        unsafe { writer.write_i64(row, reader.read_i64(row) * 2) };
+        // NULL rows hold arbitrary bytes in their data slot; wrapping arithmetic
+        // avoids overflowing on that garbage before `propagate_nulls` masks it.
+        unsafe { writer.write_i64(row, reader.read_i64(row).wrapping_mul(2)) };
     }
-    // Without this, double_it(i) for a NULL `i` from a column is 0, not NULL.
+    // Without this, double_it(i) for a NULL `i` from a column is garbage, not NULL.
     unsafe { chunk.propagate_nulls(&mut writer) };
 });
 # let con = live_connection();

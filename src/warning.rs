@@ -178,13 +178,32 @@ impl WarningCollector {
 
     /// Emits a warning, adding it to the collector, or counting it in
     /// [`dropped`][Self::dropped] when the collector is full.
+    ///
+    /// When the collector is full (`limit > 0`) and a [`WarningSeverity::High`]
+    /// or [`WarningSeverity::Critical`] warning arrives, the oldest
+    /// [`WarningSeverity::Info`] (or failing that, [`WarningSeverity::Low`])
+    /// warning is evicted to make room for it, and [`dropped`][Self::dropped]
+    /// is incremented by 1. That prevents noisy informational messages from
+    /// starving critical security warnings (`ACID-I4`).
     pub fn emit(&self, warning: ExtensionWarning) {
         let mut list = self.lock();
         if list.len() < self.limit {
             list.push(warning);
+        } else if warning.severity >= WarningSeverity::High {
+            let victim = list
+                .iter()
+                .position(|w| w.severity == WarningSeverity::Info)
+                .or_else(|| list.iter().position(|w| w.severity == WarningSeverity::Low));
+            if let Some(idx) = victim {
+                list.remove(idx);
+                list.push(warning);
+            }
+            // Under the lock, so the count always describes the list a
+            // concurrent `drain` / `drain_with_dropped` takes.
+            self.dropped.fetch_add(1, Ordering::Relaxed);
         } else {
             // Under the lock, so the count always describes the list a
-            // concurrent `drain` takes.
+            // concurrent `drain` / `drain_with_dropped` takes.
             self.dropped.fetch_add(1, Ordering::Relaxed);
         }
         drop(list);
@@ -208,14 +227,29 @@ impl WarningCollector {
         self.lock().clone()
     }
 
+    /// Atomically drains all collected warnings and returns them together with
+    /// the number of warnings discarded since the last drain (`ACID-I4`).
+    ///
+    /// Prefer this over calling [`dropped`][Self::dropped] followed by
+    /// [`drain`][Self::drain], which has a TOCTOU race where concurrent
+    /// [`emit`][Self::emit] calls between the two reads are silently lost from
+    /// the reported drop count.
+    #[must_use]
+    pub fn drain_with_dropped(&self) -> (Vec<ExtensionWarning>, u64) {
+        let mut list = self.lock();
+        let dropped = self.dropped.swap(0, Ordering::Relaxed);
+        let warnings = std::mem::take(&mut *list);
+        drop(list);
+        (warnings, dropped)
+    }
+
     /// Drains all collected warnings, returning them and leaving the collector empty.
     ///
-    /// Resets [`dropped`][Self::dropped]: read it first to learn how many
-    /// warnings the full collector discarded since the last drain.
+    /// Resets [`dropped`][Self::dropped]. Prefer
+    /// [`drain_with_dropped`][Self::drain_with_dropped] if you need an atomic
+    /// count of warnings discarded before the drain.
     pub fn drain(&self) -> Vec<ExtensionWarning> {
-        let mut list = self.lock();
-        self.dropped.store(0, Ordering::Relaxed);
-        std::mem::take(&mut *list)
+        self.drain_with_dropped().0
     }
 
     /// Clears all collected warnings and resets [`dropped`][Self::dropped].
@@ -555,7 +589,8 @@ mod tests {
         assert_eq!((c.len(), c.dropped()), (1, 0));
         let full = WarningCollector::with_limit(0);
         full.emit(warning("X", WarningSeverity::Info));
-        assert_eq!((full.len(), full.dropped()), (0, 1));
+        full.emit(warning("H", WarningSeverity::High));
+        assert_eq!((full.len(), full.dropped()), (0, 2));
         full.clear();
         assert_eq!(full.dropped(), 0);
     }
@@ -568,5 +603,47 @@ mod tests {
         }
         assert_eq!(c.len(), DEFAULT_MAX_WARNINGS);
         assert_eq!(c.dropped(), 5);
+    }
+
+    #[test]
+    fn high_and_critical_warnings_evict_info_and_low_when_full() {
+        let c = WarningCollector::with_limit(3);
+        c.emit(warning("LOW_1", WarningSeverity::Low));
+        c.emit(warning("INFO_1", WarningSeverity::Info));
+        c.emit(warning("MED_1", WarningSeverity::Medium));
+
+        // High evicts Info first (lowest severity).
+        c.emit(warning("HIGH_1", WarningSeverity::High));
+        let codes: Vec<_> = c.snapshot().iter().map(|w| w.code).collect();
+        assert_eq!(codes, ["LOW_1", "MED_1", "HIGH_1"]);
+        assert_eq!(c.dropped(), 1);
+
+        // Critical evicts Low when no Info remains.
+        c.emit(warning("CRIT_1", WarningSeverity::Critical));
+        let codes: Vec<_> = c.snapshot().iter().map(|w| w.code).collect();
+        assert_eq!(codes, ["MED_1", "HIGH_1", "CRIT_1"]);
+        assert_eq!(c.dropped(), 2);
+
+        // Once only Medium/High/Critical remain, a further Critical is dropped rather than
+        // displacing Medium+.
+        c.emit(warning("CRIT_2", WarningSeverity::Critical));
+        let codes: Vec<_> = c.snapshot().iter().map(|w| w.code).collect();
+        assert_eq!(codes, ["MED_1", "HIGH_1", "CRIT_1"]);
+        assert_eq!(c.dropped(), 3);
+    }
+
+    #[test]
+    fn drain_with_dropped_returns_warnings_and_count_atomically() {
+        let c = WarningCollector::with_limit(2);
+        c.emit(warning("A", WarningSeverity::Medium));
+        c.emit(warning("B", WarningSeverity::Medium));
+        c.emit(warning("C", WarningSeverity::Info));
+        c.emit(warning("D", WarningSeverity::Low));
+
+        let (warnings, dropped) = c.drain_with_dropped();
+        assert_eq!(warnings.len(), 2);
+        assert_eq!(dropped, 2);
+        assert!(c.is_empty());
+        assert_eq!(c.dropped(), 0);
     }
 }

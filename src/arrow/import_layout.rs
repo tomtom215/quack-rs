@@ -170,17 +170,26 @@ impl Shape {
     pub(super) fn of(schema: &ArrowSchema) -> Self {
         let count = schema.child_count();
         let dictionary = schema.dictionary().map(|d| Box::new(Self::of(d)));
-        Self {
-            indices: dictionary
-                .as_ref()
-                .and_then(|_| Indices::of(schema.format().unwrap_or(""))),
+        let kind = kind_of(
+            schema.format().unwrap_or(""),
+            count,
             // SAFETY: a live schema's metadata is null or well-formed Arrow
             // metadata owned by the producer for as long as the schema lives.
-            kind: kind_of(
-                schema.format().unwrap_or(""),
-                count,
-                unsafe { extension_name(schema.metadata_ptr()) }.as_deref(),
-            ),
+            unsafe { extension_name(schema.metadata_ptr()) }.as_deref(),
+        );
+        let indices = if dictionary.is_some() {
+            Indices::of(schema.format().unwrap_or(""))
+        } else if kind == Kind::RunEnd {
+            schema
+                .child(0)
+                .and_then(ArrowSchema::format)
+                .and_then(Indices::of)
+        } else {
+            None
+        };
+        Self {
+            indices,
+            kind,
             children: (0..count)
                 .filter_map(|i| schema.child(i).map(Self::of))
                 .collect(),
@@ -427,17 +436,44 @@ pub(super) unsafe fn check(
     shapes: &[Shape],
     limit: Limit,
 ) -> Result<(), String> {
-    let columns = usize::try_from(array.n_children).unwrap_or(0);
+    if array.n_children < 0 {
+        return Err(format!(
+            "the batch has a negative column count ({})",
+            array.n_children
+        ));
+    }
+    let columns = usize::try_from(array.n_children).map_err(|_| {
+        format!(
+            "the batch column count ({}) is out of range",
+            array.n_children
+        )
+    })?;
     if columns != shapes.len() {
         return Err(format!(
             "the batch has {columns} column(s) but {} schema shape(s)",
             shapes.len()
         ));
     }
+    if columns > 0 && array.children.is_null() {
+        return Err(format!(
+            "the batch declares {columns} column(s) but its children pointer is null"
+        ));
+    }
+    if array.length < 0 {
+        return Err(format!(
+            "the batch has a negative row count ({})",
+            array.length
+        ));
+    }
     let rows = u64::try_from(array.length).unwrap_or(0);
     for (column, shape) in shapes.iter().enumerate() {
-        // SAFETY: the caller guarantees one live child per shape.
-        let child = unsafe { &**array.children.add(column) };
+        // SAFETY: `columns > 0` ensured `array.children` is non-null with `columns` entries.
+        let child_ptr = unsafe { *array.children.add(column) };
+        if child_ptr.is_null() {
+            return Err(format!("column {column}: child array pointer is null"));
+        }
+        // SAFETY: `child_ptr` is non-null and conforms to `shape`.
+        let child = unsafe { &*child_ptr };
         // SAFETY: as above; the child conforms to `shape`.
         unsafe { check_node(child, shape, Ctx::column(rows), limit) }
             .map_err(|e| format!("column {column}: {e}"))?;
@@ -470,7 +506,10 @@ const fn max_rows(max: u64) -> u64 {
 /// # Safety
 ///
 /// As [`check`], for `node` and `shape`.
-#[allow(clippy::too_many_lines)]
+#[allow(
+    clippy::too_many_lines,
+    reason = "recursively validates all Arrow array layout invariants for a node in one cohesive pass"
+)]
 unsafe fn check_node(
     node: &RawArrowArray,
     shape: &Shape,
@@ -494,21 +533,47 @@ unsafe fn check_node(
             max_rows(max)
         ));
     }
-    let children = usize::try_from(node.n_children).unwrap_or(0);
+    if node.n_children < 0 {
+        return Err(format!(
+            "the array has negative n_children ({})",
+            node.n_children
+        ));
+    }
+    let children = usize::try_from(node.n_children)
+        .map_err(|_| format!("the array n_children ({}) is out of range", node.n_children))?;
     if children != shape.children.len() {
         return Err(format!(
             "the array has {children} child array(s) where its schema has {}",
             shape.children.len()
         ));
     }
+    if children > 0 && node.children.is_null() {
+        return Err(format!(
+            "the array declares {children} child array(s) but its children pointer is null"
+        ));
+    }
     if node.dictionary.is_null() != shape.dictionary.is_none() {
         return Err("the array and its schema disagree on dictionary encoding".to_owned());
     }
+    // Check that `node.offset + ctx.inherited + ctx.size` fits in both `i64`
+    // and `usize` (when `ctx.size > 0`), preventing silent overflow or 32-bit
+    // loop truncation in every downstream check.
+    if ctx.size > 0 {
+        let arrow_start = in_range(ctx.arrow_start(node.offset))?;
+        let arrow_end = i64::try_from(ctx.size)
+            .ok()
+            .and_then(|s| arrow_start.checked_add(s))
+            .ok_or_else(|| "node offset + row count overflows i64".to_owned())?;
+        if usize::try_from(arrow_end).is_err() {
+            return Err("node offset + row count overflows usize".to_owned());
+        }
+    }
     let child = |i: usize| {
-        if i >= children {
+        if i >= children || node.children.is_null() {
             return Err(format!("child {i} is missing"));
         }
-        // SAFETY: `i < n_children`, and a valid array's children are live.
+        // SAFETY: `i < n_children`, `node.children` is non-null, and a valid
+        // array's children pointer holds `n_children` entries.
         unsafe { (*node.children.add(i)).as_ref() }.ok_or_else(|| format!("child {i} is null"))
     };
 
@@ -766,6 +831,13 @@ unsafe fn check_node(
                 .map_err(|e| format!("array child: {e}"))
         }
         Kind::SparseUnion => {
+            if ctx.size > 0 {
+                // SAFETY: `node` is a valid sparse union whose buffers[0]
+                // covers rows `arrow..arrow + ctx.size`.
+                unsafe {
+                    bounds::sparse_union_type_ids(node, arrow, ctx.size, shape.children.len())
+                }?;
+            }
             for (i, s) in shape.children.iter().enumerate() {
                 let c = Ctx {
                     nested: ctx.nested,
@@ -798,22 +870,27 @@ unsafe fn check_node(
                         .to_owned(),
                 );
             }
+            let run_ends_node = child(0)?;
             let values = child(1)?;
             // SAFETY: `values` is a valid array.
             let value_nulls = unsafe { copies_validity(values) };
             let context = ctx.nested.unwrap_or(ctx.parent);
-            if value_nulls && context != 0 {
+            if value_nulls && (context != 0 || node.offset != 0) {
                 return Err(format!(
                     "the validity of a run-end-encoded array's values would be read from run \
-                     {context} on (its logical offset), not from run 0"
+                     {} on (its logical offset), not from run 0",
+                    context.saturating_add(node.offset)
                 ));
             }
+            if run_ends_node.length < 0 || values.length < 0 {
+                return Err("run-end-encoded child array has a negative length".to_owned());
+            }
             let runs = Ctx {
-                size: u64::try_from(child(0)?.length).unwrap_or(0),
+                size: u64::try_from(run_ends_node.length).unwrap_or(0),
                 ..Ctx::column(0)
             };
             // SAFETY: the run ends conform to their shape.
-            unsafe { check_node(child(0)?, &shape.children[0], runs, limit) }
+            unsafe { check_node(run_ends_node, &shape.children[0], runs, limit) }
                 .map_err(|e| format!("run ends: {e}"))?;
             let vals = Ctx {
                 size: u64::try_from(values.length).unwrap_or(0),
@@ -822,7 +899,33 @@ unsafe fn check_node(
             };
             // SAFETY: the values conform to their shape.
             unsafe { check_node(values, &shape.children[1], vals, limit) }
-                .map_err(|e| format!("values: {e}"))
+                .map_err(|e| format!("values: {e}"))?;
+            if values.length < run_ends_node.length {
+                return Err(format!(
+                    "run-end-encoded values array has {} element(s), fewer than its {} run end(s)",
+                    values.length, run_ends_node.length
+                ));
+            }
+            if ctx.size > 0 && run_ends_node.length == 0 {
+                return Err("non-empty run-end-encoded array has zero run ends".to_owned());
+            }
+            if let Some(re_indices) = shape.indices {
+                if run_ends_node.length > 0 {
+                    let required_end = if ctx.size > 0 {
+                        i64::try_from(ctx.size)
+                            .ok()
+                            .and_then(|s| arrow.checked_add(s))
+                            .ok_or_else(|| {
+                                "run-end-encoded logical range overflows i64".to_owned()
+                            })?
+                    } else {
+                        0
+                    };
+                    // SAFETY: `run_ends_node` is a valid Arrow integer array.
+                    unsafe { bounds::run_ends_monotonic(run_ends_node, re_indices, required_end) }?;
+                }
+            }
+            Ok(())
         }
     }
 }

@@ -347,9 +347,15 @@ impl CopyFunctionBuilder {
         unsafe { self.extra_info(data, Some(destroy)) }
     }
 
+    /// Runs every completeness validation check that does not require
+    /// a live `DuckDB` connection.
+    pub fn validate_offline(&self) -> Result<(), ExtensionError> {
+        self.check_parts()
+    }
+
     /// The completeness checks that need no `DuckDB` call: all of bind, sink
     /// and finalize for `COPY ... TO`, or a `copy_from` for `COPY ... FROM`,
-    /// or both. [`MockRegistrar`][crate::testing::MockRegistrar] runs them
+    /// or both. `MockRegistrar` (in `quack-rs-tools`) runs them
     /// too.
     pub(crate) fn check_parts(&self) -> Result<(), ExtensionError> {
         let writer_parts = [
@@ -446,6 +452,11 @@ impl CopyFunctionBuilder {
 
         // SAFETY: duckdb_create_copy_function allocates a new handle.
         let func = unsafe { duckdb_create_copy_function() };
+        if func.is_null() {
+            return Err(ExtensionError::new(format!(
+                "duckdb_create_copy_function returned null for '{name}'"
+            )));
+        }
 
         // SAFETY: func is a valid newly created handle.
         unsafe {
@@ -700,5 +711,20 @@ mod tests {
         assert!(b.global_init.is_none());
         assert!(b.sink.is_none());
         assert!(b.finalize.is_none());
+        assert!(b.validate_offline().is_err());
+    }
+
+    #[test]
+    fn validate_offline_accepts_complete_copy_to_builder() {
+        unsafe extern "C" fn my_bind(_: duckdb_copy_function_bind_info) {}
+        unsafe extern "C" fn my_sink(_: duckdb_copy_function_sink_info, _: duckdb_data_chunk) {}
+        unsafe extern "C" fn my_finalize(_: duckdb_copy_function_finalize_info) {}
+
+        let complete = CopyFunctionBuilder::try_new("fmt")
+            .unwrap()
+            .bind(my_bind)
+            .sink(my_sink)
+            .finalize(my_finalize);
+        assert!(complete.validate_offline().is_ok());
     }
 }

@@ -52,8 +52,8 @@ The C API version is a separate identifier from the DuckDB release and from the
 
 ### What is the minimum supported Rust version (MSRV)?
 
-Rust **1.86.0** or later. This is enforced in `Cargo.toml` with
-`rust-version = "1.86.0"`.
+Rust **1.88.0** or later. This is enforced in `Cargo.toml` with
+`rust-version = "1.88.0"`.
 
 ### Is quack-rs production-ready?
 
@@ -300,7 +300,7 @@ DuckDB's own, identical on 1.5.6 and 2.0.0 (captured from both CLIs):
 | `did not contain function "<name>_init_c_api"` … `undefined symbol` | The file's base name is not the name the library exports its entry point under ([Pitfall P1](reference/pitfalls.md#p1-library-name-must-match-extension-name)). `append_metadata` warns about this when it stamps. | Name the output `<name>.duckdb_extension`, with `<name>` the one the library exports `<name>_init_c_api` for. |
 | `The file was built for the platform 'osx_arm64', but we can only load extensions built for platform 'linux_amd64'` | Stamped with another `--platform`, or built on another OS. | Stamp with the platform of the machine that will load it (the default). |
 | `could not be loaded because its signature is either missing or invalid and unsigned extensions are disabled by configuration` | A locally built extension is unsigned. | Start the CLI with `-unsigned`, or set `allow_unsigned_extensions` when opening the database. |
-| `The file was built specifically for DuckDB version 'v1.5.6' and can only be loaded with that version of DuckDB` | Stamped `C_STRUCT_UNSTABLE`, which pins the exact release. DuckDB 2.0 loads that ABI type only through a C API v2 entry point, which quack-rs does not generate. | Stamp `C_STRUCT` with `v1.2.0` (or `v1.5.6` for the `duckdb-1-5*` features). |
+| `The file was built specifically for DuckDB version 'v1.5.6' and can only be loaded with that version of DuckDB` | Stamped `C_STRUCT_UNSTABLE`, which pins the exact release. DuckDB 2.0 loads that ABI type only through a C API v2 entry point (`<name>_init_c_api_v2`), which V1 entry points do not export (exported only via `v2_entry_point!` under the opt-in `capi-v2-unstable` feature). | Stamp `C_STRUCT` with `v1.2.0` (or `v1.5.6` for the `duckdb-1-5*` / `duckdb-2-0` features). |
 
 Two more come from quack-rs's own checks, after DuckDB has accepted the file:
 `layout mismatch … slots` (the extension was compiled against a C API layout the

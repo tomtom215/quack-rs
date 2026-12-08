@@ -79,9 +79,15 @@
 //!   again. Loading the extension again is fine: `CREATE OR REPLACE` simply
 //!   replaces it.
 //! - **It needs a writable database.** On a database opened read-only the
-//!   `CREATE` fails, so an entry point that propagates the error with `?`
-//!   makes `LOAD` fail. Decide whether a macro is essential or can be skipped
-//!   there.
+//!   `CREATE` fails. **Never swallow a `SqlMacro::register` error inside
+//!   [`Registration::Transactional`][crate::entry_point::Registration::Transactional]**
+//!   (the default entry-point mode): on `DuckDB` 2.0, any failed SQL statement
+//!   aborts the active transaction, which causes `LOAD` to roll back all
+//!   catalog registrations and fail. If a macro is optional on read-only
+//!   databases, check `duckdb_databases()` (`readonly` column) before calling
+//!   `register`, run the optional macro on a separate
+//!   [`OwnedConnection`][crate::query::OwnedConnection], or opt into
+//!   [`Registration::Autocommit`][crate::entry_point::Registration::Autocommit].
 //! - **It replaces a user's macro of the same name**, silently — that is what
 //!   `OR REPLACE` means. Prefix macro names with the extension's name.
 //! - **It can shadow a built-in function.** A macro named `abs` in the
@@ -96,7 +102,7 @@ use libduckdb_sys::{
 };
 
 use crate::error::ExtensionError;
-use crate::validate::{validate_function_name, validate_parameter_name};
+use crate::sql_ident::{validate_function_name, validate_parameter_name};
 
 /// The body of a SQL macro: a scalar expression or a table query.
 ///
@@ -145,9 +151,9 @@ impl SqlMacro {
     ///
     /// # Errors
     ///
-    /// Returns [`ExtensionError`] if `name` or any parameter name is invalid.
-    /// See [`validate_function_name`]
-    /// for naming rules.
+    /// Returns [`ExtensionError`] if `name` or any parameter name is invalid, or
+    /// if `expression` contains an interior NUL byte. See
+    /// [`validate_function_name`] for naming rules.
     ///
     /// # Example
     ///
@@ -163,10 +169,16 @@ impl SqlMacro {
         expression: impl Into<String>,
     ) -> Result<Self, ExtensionError> {
         let (name, params) = validate_name_and_params(name, params)?;
+        let expression = expression.into();
+        if expression.as_bytes().contains(&0) {
+            return Err(ExtensionError::new(
+                "macro expression contains an interior NUL byte",
+            ));
+        }
         Ok(Self {
             name,
             params,
-            body: MacroBody::Scalar(expression.into()),
+            body: MacroBody::Scalar(expression),
         })
     }
 
@@ -179,7 +191,8 @@ impl SqlMacro {
     ///
     /// # Errors
     ///
-    /// Returns [`ExtensionError`] if `name` or any parameter name is invalid.
+    /// Returns [`ExtensionError`] if `name` or any parameter name is invalid, or
+    /// if `query` contains an interior NUL byte.
     ///
     /// # Example
     ///
@@ -201,10 +214,16 @@ impl SqlMacro {
         query: impl Into<String>,
     ) -> Result<Self, ExtensionError> {
         let (name, params) = validate_name_and_params(name, params)?;
+        let query = query.into();
+        if query.as_bytes().contains(&0) {
+            return Err(ExtensionError::new(
+                "macro query contains an interior NUL byte",
+            ));
+        }
         Ok(Self {
             name,
             params,
-            body: MacroBody::Table(query.into()),
+            body: MacroBody::Table(query),
         })
     }
 
@@ -297,6 +316,14 @@ impl SqlMacro {
                 self.name
             )));
         }
+        // Reject single-statement overload smuggling such as `1), (x) AS (evil`,
+        // which parses as 1 statement (`CREATE MACRO f(...) AS (1), (x) AS (evil)`)
+        // by escaping the outer `AS (...)` wrapper (`SEC-04`).
+        if let MacroBody::Scalar(ref expr) = self.body {
+            validate_scalar_parens(expr).map_err(|e| {
+                ExtensionError::new(format!("macro '{}': {e} Nothing was executed.", self.name))
+            })?;
+        }
         // SAFETY: caller guarantees con is valid and open.
         unsafe { execute_sql(con, &sql) }
             .map_err(|e| ExtensionError::new(format!("macro '{}': {e}", self.name)))
@@ -319,6 +346,160 @@ impl SqlMacro {
     pub const fn body(&self) -> &MacroBody {
         &self.body
     }
+}
+
+/// Verifies that a scalar macro expression has balanced parentheses outside SQL
+/// string literals (`'...'`, `E'...'`, `$$...$$`, `$tag$...$tag$`), quoted
+/// identifiers (`"..."`), line comments (`-- ...\r|\n`), and nested block
+/// comments (`/* ... */`).
+///
+/// Prevents single-statement overload smuggling (`1), (x) AS (evil`) from
+/// escaping the `AS (...)` wrapper emitted by [`SqlMacro::to_sql`].
+fn validate_scalar_parens(expr: &str) -> Result<(), ExtensionError> {
+    let b = expr.as_bytes();
+    let mut i = 0;
+    let mut depth: usize = 0;
+
+    for _ in 0..b.len() {
+        let Some(&ch) = b.get(i) else {
+            break;
+        };
+        match ch {
+            b'\'' => i = skip_single_quoted(b, i)?,
+            b'"' => i = skip_double_quoted(b, i)?,
+            b'-' if b.get(i + 1) == Some(&b'-') => {
+                let start = i + 2;
+                i = b[start..]
+                    .iter()
+                    .position(|&c| matches!(c, b'\n' | b'\r'))
+                    .map_or(b.len(), |off| start + off);
+            }
+            b'/' if b.get(i + 1) == Some(&b'*') => i = skip_block_comment(b, i)?,
+            b'$' => i = skip_dollar_quoted(b, i)?,
+            b'(' => {
+                depth += 1;
+                i += 1;
+            }
+            b')' => {
+                if depth == 0 {
+                    return Err(ExtensionError::new(
+                        "scalar macro body has an unmatched `)` that escapes AS (...).",
+                    ));
+                }
+                depth -= 1;
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+
+    if depth != 0 {
+        return Err(ExtensionError::new(
+            "scalar macro body has an unclosed `(`.",
+        ));
+    }
+    Ok(())
+}
+
+/// Advances past a single-quoted literal starting at `b[start] == b'\''`.
+fn skip_single_quoted(b: &[u8], start: usize) -> Result<usize, ExtensionError> {
+    let escape_str = start > 0
+        && matches!(b[start - 1], b'e' | b'E')
+        && (start == 1
+            || !(b[start - 2].is_ascii_alphanumeric() || matches!(b[start - 2], b'_' | b'$')));
+    let mut iter = b[start + 1..].iter().enumerate();
+    while let Some((off, &ch)) = iter.next() {
+        if escape_str && ch == b'\\' {
+            let _ = iter.next();
+            continue;
+        }
+        if ch == b'\'' {
+            if b.get(start + 2 + off) == Some(&b'\'') {
+                let _ = iter.next();
+                continue;
+            }
+            return Ok(start + 2 + off);
+        }
+    }
+    Err(ExtensionError::new(
+        "scalar macro body has an unterminated single-quoted literal.",
+    ))
+}
+
+/// Advances past a double-quoted identifier starting at `b[start] == b'"'`.
+fn skip_double_quoted(b: &[u8], start: usize) -> Result<usize, ExtensionError> {
+    let mut iter = b[start + 1..].iter().enumerate();
+    while let Some((off, &ch)) = iter.next() {
+        if ch == b'"' {
+            if b.get(start + 2 + off) == Some(&b'"') {
+                let _ = iter.next();
+                continue;
+            }
+            return Ok(start + 2 + off);
+        }
+    }
+    Err(ExtensionError::new(
+        "scalar macro body has an unterminated double-quoted identifier.",
+    ))
+}
+
+/// Advances past a nested block comment starting at `/*` at `b[start..]`.
+fn skip_block_comment(b: &[u8], start: usize) -> Result<usize, ExtensionError> {
+    let mut comment_depth: usize = 1;
+    let mut iter = b[start + 2..].iter().enumerate();
+    while let Some((off, &ch)) = iter.next() {
+        let next = b.get(start + 3 + off).copied();
+        if ch == b'/' && next == Some(b'*') {
+            comment_depth += 1;
+            let _ = iter.next();
+        } else if ch == b'*' && next == Some(b'/') {
+            comment_depth -= 1;
+            let _ = iter.next();
+            if comment_depth == 0 {
+                return Ok(start + 4 + off);
+            }
+        }
+    }
+    Err(ExtensionError::new(
+        "scalar macro body has an unterminated block comment.",
+    ))
+}
+
+/// Advances past a dollar-quoted literal if `b[start..]` starts with `$$` or
+/// `$tag$`, or advances by 1 byte for positional parameters like `$1`.
+fn skip_dollar_quoted(b: &[u8], start: usize) -> Result<usize, ExtensionError> {
+    let Some(tag_end) = parse_dollar_tag(b, start) else {
+        return Ok(start + 1);
+    };
+    let delim = &b[start..=tag_end];
+    let body = &b[tag_end + 1..];
+    body.windows(delim.len())
+        .position(|w| w == delim)
+        .map(|pos| tag_end + 1 + pos + delim.len())
+        .ok_or_else(|| {
+            ExtensionError::new("scalar macro body has an unterminated dollar-quoted literal.")
+        })
+}
+
+/// Parses a PostgreSQL/`DuckDB` dollar-quote tag starting at `b[start] == b'$'`.
+///
+/// Returns the index of the closing `$` if `b[start..]` begins with `$$` or
+/// `$[A-Za-z_][A-Za-z0-9_]*$`, or `None` for positional parameters like `$1`.
+fn parse_dollar_tag(b: &[u8], start: usize) -> Option<usize> {
+    let rest = b.get(start + 1..)?;
+    let &first = rest.first()?;
+    if first == b'$' {
+        return Some(start + 1);
+    }
+    if !(first.is_ascii_alphabetic() || first == b'_') {
+        return None;
+    }
+    let tail_len = rest[1..]
+        .iter()
+        .take_while(|&&c| c.is_ascii_alphanumeric() || c == b'_')
+        .count();
+    let close_off = 1 + tail_len;
+    (rest.get(close_off) == Some(&b'$')).then_some(start + 1 + close_off)
 }
 
 /// Validates a macro name ([`validate_function_name`]) and all parameter
@@ -644,5 +825,136 @@ mod tests {
     fn macro_body_is_eq() {
         assert_eq!(MacroBody::Scalar("x".into()), MacroBody::Scalar("x".into()));
         assert_ne!(MacroBody::Scalar("x".into()), MacroBody::Table("x".into()));
+    }
+
+    // -----------------------------------------------------------------------
+    // SEC-04: interior NUL rejection and balanced-parenthesis guard
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn interior_nul_in_body_is_rejected_at_construction() {
+        assert!(SqlMacro::scalar("f", &["x"], "x + 1\0").is_err());
+        assert!(SqlMacro::table("t", &[], "SELECT 1\0").is_err());
+    }
+
+    #[test]
+    fn scalar_paren_guard_blocks_overload_smuggling_and_allows_sql_tokens() {
+        // Smuggled overload / unbalanced parens must fail.
+        assert!(validate_scalar_parens("1), (x) AS (evil").is_err());
+        assert!(validate_scalar_parens("(x + 1").is_err());
+        assert!(validate_scalar_parens("1 --\r) + 2").is_err());
+        assert!(validate_scalar_parens("1 /* unclosed").is_err());
+        assert!(validate_scalar_parens("'unclosed").is_err());
+        assert!(validate_scalar_parens("$$unclosed").is_err());
+
+        // Balanced expressions and parens inside literals/identifiers/comments must pass.
+        assert!(validate_scalar_parens("greatest(lo, least(hi, x))").is_ok());
+        assert!(validate_scalar_parens("'it''s ) safe'").is_ok());
+        assert!(validate_scalar_parens(r"E'escaped \' ) safe'").is_ok());
+        assert!(validate_scalar_parens(r#""col)name" + "a""b)""#).is_ok());
+        assert!(validate_scalar_parens("$$ ) $$ || $tag$ ) $other$ ) $tag$").is_ok());
+        assert!(validate_scalar_parens("x + 1 -- trailing ) comment").is_ok());
+        assert!(validate_scalar_parens("1 /* outer /* inner ) */ still ) */ + 2").is_ok());
+        assert!(validate_scalar_parens("$1 + ($2 * 3)").is_ok());
+    }
+
+    #[test]
+    fn scalar_paren_guard_covers_all_lexer_edge_cases() {
+        // Line comments vs plain minus signs and trailing `-`.
+        assert!(validate_scalar_parens("1 - (2)").is_ok());
+        assert!(validate_scalar_parens("1 -").is_ok());
+        assert!(validate_scalar_parens("1 - )").is_err());
+        assert!(validate_scalar_parens("1 -- ) comment\n + (2)").is_ok());
+        assert!(validate_scalar_parens("1 -- ) comment\r + (2)").is_ok());
+        assert!(validate_scalar_parens("x\n-- comment\n)").is_err());
+        assert!(validate_scalar_parens("x\n\n\n-- c\n)").is_err());
+        assert!(validate_scalar_parens("xxxx--\n)").is_err());
+        assert!(validate_scalar_parens("xxxx-- c\n)").is_err());
+        assert!(validate_scalar_parens("xxx\n--\n)").is_err());
+        assert!(validate_scalar_parens("x -- abc\n)").is_err());
+
+        // Block comments vs plain division and trailing `/`.
+        assert!(validate_scalar_parens("1 / (2)").is_ok());
+        assert!(validate_scalar_parens("1 /").is_ok());
+        assert!(validate_scalar_parens("1 / )").is_err());
+        assert!(validate_scalar_parens("/**/").is_ok());
+        assert!(validate_scalar_parens("xxx /* abcd */ + 1").is_ok());
+        assert!(validate_scalar_parens("xxx /* abcd */)").is_err());
+        assert!(validate_scalar_parens("xxx /* abcd /* efgh */ ij */ + 1").is_ok());
+        assert!(validate_scalar_parens("/* ) */ )").is_err());
+        assert!(validate_scalar_parens("xxx /* ) */ )").is_err());
+        assert!(validate_scalar_parens("/* abcd /* efgh */ ) */ )").is_err());
+        assert!(validate_scalar_parens("/* /* */").is_err());
+        assert!(validate_scalar_parens("/* *").is_err());
+
+        // Single-quoted & E'...' escape-string boundaries.
+        assert!(validate_scalar_parens("'' )").is_err());
+        assert!(validate_scalar_parens("xxx 'abcd' + 1").is_ok());
+        assert!(validate_scalar_parens("xxx 'abcd')").is_err());
+        assert!(validate_scalar_parens("xxx 'abcd''' + 1").is_ok());
+        assert!(validate_scalar_parens("xxx 'abc''d)e' )").is_err());
+        assert!(validate_scalar_parens("'a''").is_err());
+        assert!(validate_scalar_parens("'").is_err());
+        assert!(validate_scalar_parens(r"e'\')'").is_ok());
+        assert!(validate_scalar_parens(r"12a E'12\')'").is_ok());
+        assert!(validate_scalar_parens(r"12a E'abcd''\')'").is_ok());
+        assert!(validate_scalar_parens(r"E'a''b)c'").is_ok());
+        assert!(validate_scalar_parens(r"E'\'' )").is_err());
+        assert!(validate_scalar_parens(r"E'\'").is_err());
+        assert!(validate_scalar_parens(r"'\')").is_err());
+        assert!(validate_scalar_parens(r"fooE'\'").is_ok());
+        assert!(validate_scalar_parens(r"_E'\'").is_ok());
+        assert!(validate_scalar_parens(r"$E'\'").is_ok());
+
+        // Double-quoted identifier boundaries.
+        assert!(validate_scalar_parens(r#""" )"#).is_err());
+        assert!(validate_scalar_parens(r#"xxx "abcd" + 1"#).is_ok());
+        assert!(validate_scalar_parens(r#"xxx "abcd")"#).is_err());
+        assert!(validate_scalar_parens(r#"xxx "abcd""" + 1"#).is_ok());
+        assert!(validate_scalar_parens(r#"xxx "abc""d)e" )"#).is_err());
+        assert!(validate_scalar_parens(r#""a"""#).is_err());
+        assert!(validate_scalar_parens(r#"""#).is_err());
+
+        // Dollar-quoted strings and tag parsing.
+        assert!(validate_scalar_parens("$").is_ok());
+        assert!(validate_scalar_parens("$tag").is_ok());
+        assert!(validate_scalar_parens("$tag )").is_err());
+        assert!(validate_scalar_parens("xxx $1 )").is_err());
+        assert!(validate_scalar_parens("$1a$ )").is_err());
+        assert!(validate_scalar_parens("xxx $$ cd)ef $$ + 1").is_ok());
+        assert!(validate_scalar_parens("xxx $$ cd $$)").is_err());
+        assert!(validate_scalar_parens("xxx $$ ) $$ )").is_err());
+        assert!(validate_scalar_parens("$$a$$$$b$$").is_ok());
+        assert!(validate_scalar_parens("xxx $ab$ cd)ef $ab$ + 1").is_ok());
+        assert!(validate_scalar_parens("xxx $ab$ cd $ab$)").is_err());
+        assert!(validate_scalar_parens("xxx $a1_b2$) def $a1_b2$ )").is_err());
+        assert!(validate_scalar_parens("$_t$) $_t$").is_ok());
+        assert!(validate_scalar_parens("$_t$) $_t$ )").is_err());
+        assert!(validate_scalar_parens("$t$)").is_err());
+    }
+
+    #[test]
+    fn scalar_paren_lexer_helpers_return_exact_offsets() {
+        assert_eq!(skip_single_quoted(b"xxx 'abcd''ef' + 1", 4).unwrap(), 14);
+        assert_eq!(skip_single_quoted(br"12a E'abcd''\')'", 5).unwrap(), 16);
+        assert_eq!(skip_single_quoted(br"fooE'\'", 4).unwrap(), 7);
+        assert_eq!(skip_single_quoted(br"_E'\'", 2).unwrap(), 5);
+        assert_eq!(skip_single_quoted(br"$E'\'", 2).unwrap(), 5);
+
+        assert_eq!(skip_double_quoted(br#"xxx "abcd""ef""#, 4).unwrap(), 14);
+
+        assert_eq!(skip_block_comment(b"xxx /* abcd */ + 1", 4).unwrap(), 14);
+        let nested = b"xxx /* a /* b */ c */";
+        assert_eq!(skip_block_comment(nested, 4).unwrap(), 21);
+
+        assert_eq!(skip_dollar_quoted(b"xxx $1", 4).unwrap(), 5);
+        assert_eq!(skip_dollar_quoted(b"xxx $ab$ cd $ab$", 4).unwrap(), 16);
+
+        assert_eq!(parse_dollar_tag(b"xxx $$", 4), Some(5));
+        assert_eq!(parse_dollar_tag(b"xxx $ab$", 4), Some(7));
+        assert_eq!(parse_dollar_tag(b"xxx $_t$", 4), Some(7));
+        assert_eq!(parse_dollar_tag(b"xxx $a1_b2$", 4), Some(10));
+        assert_eq!(parse_dollar_tag(b"xxx $ab", 4), None);
+        assert_eq!(parse_dollar_tag(b"xxx $1$", 4), None);
     }
 }

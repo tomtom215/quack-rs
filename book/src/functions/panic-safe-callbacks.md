@@ -86,7 +86,7 @@ quack_rs::scalar_callback!(always_fails, |info, input, output| {
     let _ = (info, input, output);
     panic!("always_fails: this input is not supported");
 });
-# std::mem::forget(quack_rs::testing::InMemoryDb::open().unwrap());
+# std::mem::forget(quack_rs_tools::testing::InMemoryDb::open().unwrap());
 # let (mut db, mut con) = (std::ptr::null_mut(), std::ptr::null_mut());
 # unsafe {
 #     assert_eq!(libduckdb_sys::duckdb_open(std::ptr::null(), &mut db), DuckDBSuccess);

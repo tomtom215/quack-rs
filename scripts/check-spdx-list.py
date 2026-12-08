@@ -60,8 +60,8 @@ def read_with_retry(url: str, timeout: int, attempts: int = 3) -> bytes:
 
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-SPDX_RS = REPO_ROOT / "src" / "validate" / "spdx.rs"
-EXCEPTIONS_RS = REPO_ROOT / "src" / "validate" / "spdx_exceptions.rs"
+SPDX_RS = REPO_ROOT / "crates" / "quack-rs-tools" / "src" / "validate" / "spdx.rs"
+EXCEPTIONS_RS = REPO_ROOT / "crates" / "quack-rs-tools" / "src" / "validate" / "spdx_exceptions.rs"
 
 REGISTRY = "https://raw.githubusercontent.com/spdx/license-list-data/main/json/"
 LICENSES_URL = REGISTRY + "licenses.json"

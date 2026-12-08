@@ -138,6 +138,7 @@ impl CastFunctionInfo {
     /// [`EMPTY_ERROR_PLACEHOLDER`][Self::EMPTY_ERROR_PLACEHOLDER].
     #[cfg_attr(test, mutants::skip)]
     pub fn set_error(&self, message: &str) {
+        crate::callback::cast_error_flag::mark();
         let c_msg = error_cstring(message, Self::EMPTY_ERROR_PLACEHOLDER);
         // SAFETY: self.info is valid per constructor contract.
         unsafe {
@@ -166,6 +167,7 @@ impl CastFunctionInfo {
     ///   (`src/include/duckdb/common/types/validity_mask.hpp`), so an
     ///   out-of-range `row` writes past the end of the validity mask.
     pub unsafe fn set_row_error(&self, message: &str, row: idx_t, output: duckdb_vector) {
+        crate::callback::cast_error_flag::mark();
         let c_msg = error_cstring(message, Self::EMPTY_ERROR_PLACEHOLDER);
         // SAFETY: self.info is valid; output and row are caller-supplied.
         unsafe {
@@ -280,6 +282,10 @@ pub struct CastFunctionBuilder {
     extra_info: Option<crate::extra_info::ExtraInfo>,
 }
 
+#[allow(
+    clippy::non_send_fields_in_send_ty,
+    reason = "LogicalType handles are uniquely owned and ExtraInfo's unsafe constructor requires Send + Sync pointees"
+)]
 // SAFETY: moving a builder to another thread moves ownership of three kinds of
 // raw handle, and none of them has thread affinity:
 // - `LogicalType` owns a heap-allocated C++ `duckdb::LogicalType`; its type info
@@ -291,7 +297,6 @@ pub struct CastFunctionBuilder {
 //   is `Send`, and `extra_info` is an `unsafe fn` whose contract requires exactly
 //   that (`Send + Sync`, because DuckDB reads it from every thread that casts).
 // The builder is not `Sync`: nothing here is shared, only moved.
-#[allow(clippy::non_send_fields_in_send_ty)]
 unsafe impl Send for CastFunctionBuilder {}
 
 impl CastFunctionBuilder {
@@ -329,7 +334,7 @@ impl CastFunctionBuilder {
     ///
     /// Returns `None` if the source was set via [`new_logical`][Self::new_logical].
     ///
-    /// Useful for introspection and for [`MockRegistrar`][crate::testing::MockRegistrar].
+    /// Useful for introspection and for `MockRegistrar` (in `quack-rs-tools`).
     pub const fn source(&self) -> Option<TypeId> {
         self.source
     }
@@ -338,7 +343,7 @@ impl CastFunctionBuilder {
     ///
     /// Returns `None` if the target was set via [`new_logical`][Self::new_logical].
     ///
-    /// Useful for introspection and for [`MockRegistrar`][crate::testing::MockRegistrar].
+    /// Useful for introspection and for `MockRegistrar` (in `quack-rs-tools`).
     pub const fn target(&self) -> Option<TypeId> {
         self.target
     }
@@ -421,9 +426,16 @@ impl CastFunctionBuilder {
         unsafe { self.extra_info(data, Some(destroy)) }
     }
 
+    /// Runs every completeness and type validation check that does not require
+    /// a live `DuckDB` connection.
+    pub fn validate_offline(&self) -> Result<(), ExtensionError> {
+        self.check_parts()?;
+        self.check_types(LogicalType::check_slot_offline)
+    }
+
     /// The completeness checks that need no `DuckDB` call: a function
     /// callback, a source type and a target type.
-    /// [`MockRegistrar`][crate::testing::MockRegistrar] runs them too.
+    /// `MockRegistrar` (in `quack-rs-tools`) runs them too.
     pub(crate) fn check_parts(&self) -> Result<(), ExtensionError> {
         if self.function.is_none() {
             return Err(ExtensionError::new("cast function callback not set"));
@@ -521,6 +533,11 @@ impl CastFunctionBuilder {
 
         // SAFETY: allocates a new cast function handle.
         let mut cast = unsafe { duckdb_create_cast_function() };
+        if cast.is_null() {
+            return Err(ExtensionError::new(
+                "duckdb_create_cast_function returned null",
+            ));
+        }
 
         // SAFETY: cast and both type handles are valid; DuckDB copies the types.
         unsafe {
@@ -666,5 +683,20 @@ mod tests {
         // SAFETY: the handle is only stored and read back, never passed to DuckDB.
         let info = unsafe { CastFunctionInfo::new(raw) };
         assert_eq!(info.info, raw);
+    }
+
+    #[test]
+    fn validate_offline_checks_parts_and_types() {
+        let missing_fn = CastFunctionBuilder::new(TypeId::Varchar, TypeId::Integer);
+        assert!(missing_fn.validate_offline().is_err());
+
+        let valid = CastFunctionBuilder::new(TypeId::Varchar, TypeId::Integer).function(noop_cast);
+        assert!(valid.validate_offline().is_ok());
+
+        let bad_from = CastFunctionBuilder::new(TypeId::List, TypeId::Integer).function(noop_cast);
+        assert!(bad_from.validate_offline().is_err());
+
+        let bad_to = CastFunctionBuilder::new(TypeId::Varchar, TypeId::List).function(noop_cast);
+        assert!(bad_to.validate_offline().is_err());
     }
 }

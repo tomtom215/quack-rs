@@ -10,7 +10,7 @@ Add the following to your extension's `Cargo.toml`:
 
 ```toml
 [dependencies]
-quack-rs = "0.20"
+quack-rs = "0.21"
 
 [dependencies.libduckdb-sys]
 version = ">=1.4.4, <1.20100"
@@ -48,12 +48,10 @@ newest version, with the default features on and without `loadable-extension`.
 > `[patch]` entry does not change a version requirement): wait for the quack-rs release that
 > widens the range; its changelog entry says so.
 >
-> **Rust 1.88.** The 1.20000.x releases need Rust 1.88. On Rust 1.86 or 1.87, Cargo's
-> default (edition 2021, resolver 2) ignores `rust-version` and selects them anyway, so the
-> build fails: set `rust-version = "1.86"` and `resolver = "3"` in your `[package]` (as the
-> [Quick Start](quick-start.md) does), or resolve with
-> `CARGO_RESOLVER_INCOMPATIBLE_RUST_VERSIONS=fallback`. Either keeps the build on
-> `1.10506.0`, the newest release that builds there.
+> **Rust 1.88.** Both `quack-rs` (since 0.21.0) and the `1.20000.x+` `libduckdb-sys`
+> bindings require Rust **1.88.0**. Set `rust-version = "1.88"` and `resolver = "3"` in your
+> `[package]` (as the [Quick Start](quick-start.md) does) so Cargo picks dependency versions
+> compatible with your declared MSRV.
 > See [Extension Anatomy](../concepts/anatomy.md#version-support).
 >
 > **`default-features = false`** is optional. With the 1.20000 bindings it leaves out the
@@ -69,8 +67,8 @@ newest version, with the default features on and without `loadable-extension`.
 
 | What you build | What it needs |
 |----------------|---------------|
-| The extension (`cargo build --release`) | Rust 1.86 or newer. A C compiler may be needed: the 1.10506 bindings, and the 1.20000 bindings with their default features, have a build dependency (`ring`, through the download tooling) that compiles C. `default-features = false` with the 1.20000 bindings removes it. |
-| `append_metadata` (`cargo install quack-rs --bin append_metadata`) | Rust 1.88 or newer, because `cargo install` resolves the newest `libduckdb-sys`. |
+| The extension (`cargo build --release`) | Rust 1.88 or newer. A C compiler may be needed: the 1.10506 bindings, and the 1.20000 bindings with their default features, have a build dependency (`ring`, through the download tooling) that compiles C. `default-features = false` with the 1.20000 bindings removes it. |
+| `append_metadata` (`cargo install quack-rs-tools --bin append_metadata`) | Rust 1.88 or newer, because `cargo install` resolves the newest `libduckdb-sys`. |
 | Tests with `bundled-test` | A C++ toolchain; DuckDB compiles from source, about 5 to 10 minutes cold. |
 | Tests with `bundled-test-prebuilt` | A prebuilt libduckdb (`DUCKDB_DOWNLOAD_LIB=1` or `DUCKDB_LIB_DIR`) and a C compiler for the small shim that fills the dispatch table (a C++ compiler when the library comes from a DuckDB 1.4 release zip). |
 | The community-extension flow (`make configure release test`, [scaffold](scaffold.md)) | Python 3 with `venv`, `pip` and network access to PyPI and GitHub, `git` (with a user identity set, for the first commit), and `make`. |
@@ -124,6 +122,8 @@ panic = "unwind"            # REQUIRED — quack-rs catches panics at every FFI 
 lto = true                  # recommended — reduces binary size, improves performance
 opt-level = 3               # recommended
 codegen-units = 1           # recommended — better optimisation, slower build
+overflow-checks = true      # recommended — overflow panics in release as in tests
+                            #   (see Numbers); a backstop, not a numeric policy
 strip = true                # recommended — reduces binary size
 ```
 
@@ -162,17 +162,17 @@ panics, and running out of memory.
 
 ## Minimum Supported Rust Version
 
-quack-rs requires **Rust ≥ 1.86.0**.
+quack-rs requires **Rust ≥ 1.88.0** (matching `libduckdb-sys` `1.20000.x+` / DuckDB 2.0).
 
-While DuckDB 1.x is built, 1.86.0 is a ceiling as much as a floor. The
-community-extension build workflow (`_extension_distribution.yml` in
-`duckdb/extension-ci-tools`) pins Rust **1.86.0** for its WebAssembly jobs on the
-`v1.4-andium` and `v1.5-variegata` branches, so an extension, and therefore
-quack-rs, must build on it; CI's `msrv-vs-duckdb-ci` job re-derives that pin
-and fails if the MSRV rises above it. (The 2.0 branch, `v2.0-cyanoptera`, pins
-1.97.1 for Windows and WebAssembly.) The `msrv` job checks the crate with
-`cargo +1.86.0 check`, and the benchmark dev-dependency (`criterion`) needs
-1.86 as well.
+The community-extension build workflow (`_extension_distribution.yml` in
+`duckdb/extension-ci-tools`) pins Rust **1.97.1** for its Windows and WebAssembly
+jobs on `main` and the DuckDB 2.0 branch (`v2.0-cyanoptera`), and CI's
+`msrv-vs-duckdb-ci` job verifies that quack-rs's MSRV stays at or below those
+hard-gated pins. (The legacy DuckDB 1.5 branch, `v1.5-variegata`, still pins Rust
+**1.86.0** for its WebAssembly job, which `msrv-vs-duckdb-ci` reports as an
+informational compatibility note; extensions targeting DuckDB 1.5 WASM must
+either use quack-rs 0.20.x or exclude `wasm_*` in `description.yml`.) The `msrv`
+job checks the workspace with `cargo +1.88.0 check`.
 
 Install or update via:
 
@@ -184,7 +184,7 @@ rustup default stable
 Verify:
 
 ```bash
-rustc --version   # must be ≥ 1.86.0
+rustc --version   # must be ≥ 1.88.0
 ```
 
 ---
@@ -197,9 +197,9 @@ features as a dev-dependency:
 ```toml
 [dev-dependencies]
 # Compiles DuckDB from C++ source: no setup, slow cold build.
-quack-rs = { version = "0.20", features = ["bundled-test"] }
+quack-rs-tools = { version = "0.21", features = ["bundled-test"] }
 # ...or link a prebuilt libduckdb instead (set DUCKDB_DOWNLOAD_LIB=1 or DUCKDB_LIB_DIR):
-# quack-rs = { version = "0.20", features = ["bundled-test-prebuilt"] }
+# quack-rs-tools = { version = "0.21", features = ["bundled-test-prebuilt"] }
 ```
 
 Either one initialises the `loadable-extension` dispatch table from the linked DuckDB, so

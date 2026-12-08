@@ -55,7 +55,7 @@ call `next_chunk` until it returns `Ok(None)`:
 # use quack_rs::query::OwnedConnection;
 # // `Connection` (from entry_point_v2!) only exists during an extension load. An
 # // `OwnedConnection` has the same query / execute / prepare methods.
-# std::mem::forget(quack_rs::testing::InMemoryDb::open().unwrap());
+# std::mem::forget(quack_rs_tools::testing::InMemoryDb::open().unwrap());
 # let mut db = std::ptr::null_mut();
 # unsafe { assert_eq!(libduckdb_sys::duckdb_open(std::ptr::null(), &mut db), libduckdb_sys::DuckDBSuccess); }
 # let con = unsafe { OwnedConnection::open(db) }.unwrap();
@@ -123,7 +123,7 @@ Parameters are 1-indexed, matching the C API.
 # use quack_rs::query::OwnedConnection;
 # // `Connection` (from entry_point_v2!) only exists during an extension load. An
 # // `OwnedConnection` has the same query / execute / prepare methods.
-# std::mem::forget(quack_rs::testing::InMemoryDb::open().unwrap());
+# std::mem::forget(quack_rs_tools::testing::InMemoryDb::open().unwrap());
 # let mut db = std::ptr::null_mut();
 # unsafe { assert_eq!(libduckdb_sys::duckdb_open(std::ptr::null(), &mut db), libduckdb_sys::DuckDBSuccess); }
 # let con = unsafe { OwnedConnection::open(db) }.unwrap();
@@ -159,7 +159,7 @@ Named parameters resolve by name:
 # use quack_rs::query::OwnedConnection;
 # // `Connection` (from entry_point_v2!) only exists during an extension load. An
 # // `OwnedConnection` has the same query / execute / prepare methods.
-# std::mem::forget(quack_rs::testing::InMemoryDb::open().unwrap());
+# std::mem::forget(quack_rs_tools::testing::InMemoryDb::open().unwrap());
 # let mut db = std::ptr::null_mut();
 # unsafe { assert_eq!(libduckdb_sys::duckdb_open(std::ptr::null(), &mut db), libduckdb_sys::DuckDBSuccess); }
 # let con = unsafe { OwnedConnection::open(db) }.unwrap();
@@ -182,7 +182,7 @@ Reuse a statement by clearing its bindings between executions:
 # use quack_rs::query::OwnedConnection;
 # // `Connection` (from entry_point_v2!) only exists during an extension load. An
 # // `OwnedConnection` has the same query / execute / prepare methods.
-# std::mem::forget(quack_rs::testing::InMemoryDb::open().unwrap());
+# std::mem::forget(quack_rs_tools::testing::InMemoryDb::open().unwrap());
 # let mut db = std::ptr::null_mut();
 # unsafe { assert_eq!(libduckdb_sys::duckdb_open(std::ptr::null(), &mut db), libduckdb_sys::DuckDBSuccess); }
 # let con = unsafe { OwnedConnection::open(db) }.unwrap();
@@ -276,7 +276,10 @@ progress (`-1.0` was read throughout one query on 1.5.6 where 2.0.0 reported
 use std::sync::mpsc::{channel, RecvTimeoutError};
 use std::time::Duration;
 
-fn query_with_timeout(con: &OwnedConnection, sql: &str) -> Result<QueryResult, ExtensionError> {
+fn query_with_timeout<'c>(
+    con: &'c OwnedConnection,
+    sql: &str,
+) -> Result<QueryResult<'c>, ExtensionError> {
     let watchdog = con.interrupt_handle();
     let (done, finished) = channel::<()>();
     std::thread::scope(|scope| {
@@ -302,7 +305,7 @@ Failures carry DuckDB's own message:
 # use quack_rs::query::OwnedConnection;
 # // `Connection` (from entry_point_v2!) only exists during an extension load. An
 # // `OwnedConnection` has the same query / execute / prepare methods.
-# std::mem::forget(quack_rs::testing::InMemoryDb::open().unwrap());
+# std::mem::forget(quack_rs_tools::testing::InMemoryDb::open().unwrap());
 # let mut db = std::ptr::null_mut();
 # unsafe { assert_eq!(libduckdb_sys::duckdb_open(std::ptr::null(), &mut db), libduckdb_sys::DuckDBSuccess); }
 # let con = unsafe { OwnedConnection::open(db) }.unwrap();

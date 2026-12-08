@@ -141,7 +141,7 @@ impl StatementType {
     }
 }
 
-impl PreparedStatement {
+impl PreparedStatement<'_> {
     /// What kind of statement this is.
     ///
     /// Returns [`StatementType::Invalid`] for a statement whose prepare
@@ -222,7 +222,7 @@ fn known(ty: LogicalType) -> Option<LogicalType> {
 }
 
 #[cfg(feature = "duckdb-1-5")]
-impl PreparedStatement {
+impl PreparedStatement<'_> {
     /// The name and type of each column the statement returns, before it
     /// runs (`DuckDB` 1.5.0+).
     ///
@@ -292,7 +292,7 @@ impl PreparedStatement {
     }
 }
 
-impl QueryResult {
+impl QueryResult<'_> {
     /// What kind of statement produced this result: for a string of several
     /// statements, the one whose result this is (see
     /// [`query`][super::query]).

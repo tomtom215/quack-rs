@@ -4,7 +4,7 @@
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use quack_rs::validate::description_yml::parse_description_yml;
+use quack_rs_tools::validate::description_yml::parse_description_yml;
 
 fn dq(s: &str) -> String {
     let mut out = String::from("\"");

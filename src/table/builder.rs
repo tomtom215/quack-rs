@@ -76,9 +76,9 @@ use libduckdb_sys::{
 };
 
 use crate::error::ExtensionError;
+use crate::sql_ident::validate_function_name;
 use crate::types::logical_type::SlotCheck;
 use crate::types::{LogicalType, TypeId};
-use crate::validate::validate_function_name;
 
 /// The bind callback: declare output columns, read parameters, store bind data.
 pub type BindFn = unsafe extern "C" fn(info: duckdb_bind_info);
@@ -195,7 +195,7 @@ impl TableFunctionBuilder {
 
     /// Returns the function name.
     ///
-    /// Useful for introspection and for [`MockRegistrar`][crate::testing::MockRegistrar].
+    /// Useful for introspection and for `MockRegistrar` (in `quack-rs-tools`).
     pub fn name(&self) -> &str {
         self.name.to_str().unwrap_or("")
     }
@@ -499,11 +499,24 @@ impl TableFunctionBuilder {
         }
     }
 
+    /// Returns the simple [`TypeId`] positional parameters added via [`param`][Self::param].
+    #[must_use]
+    pub fn params(&self) -> &[TypeId] {
+        &self.params
+    }
+
+    /// Runs every completeness and type validation check that does not require
+    /// a live `DuckDB` connection.
+    pub fn validate_offline(&self) -> Result<(), ExtensionError> {
+        self.check_parts()?;
+        self.check_types(LogicalType::check_slot_offline)
+    }
+
     /// The checks that need no `DuckDB` call: the bind, init and scan
     /// callbacks are set, and a builder from
     /// [`TypedTableFunctionBuilder::build`][crate::table::TypedTableFunctionBuilder::build]
     /// has neither projection pushdown on nor a callback or `extra_info`
-    /// replaced. [`MockRegistrar`][crate::testing::MockRegistrar] runs them too, so a
+    /// replaced. `MockRegistrar` (in `quack-rs-tools`) runs them too, so a
     /// builder it accepts is not refused at `LOAD`.
     pub(crate) fn check_parts(&self) -> Result<(), ExtensionError> {
         let missing = [
@@ -591,6 +604,12 @@ impl TableFunctionBuilder {
 
         // SAFETY: creates a new table function handle.
         let func = unsafe { duckdb_create_table_function() };
+        if func.is_null() {
+            return Err(ExtensionError::new(format!(
+                "duckdb_create_table_function returned null for '{}'",
+                self.name.to_string_lossy()
+            )));
+        }
         let mut param_types_for_copy_from: Vec<Option<TypeId>> = Vec::new();
 
         // SAFETY: func is a valid newly created handle.
@@ -868,25 +887,39 @@ mod tests {
         assert!(TableFunctionBuilder::try_new("func\0name").is_err());
     }
 
+    #[test]
+    fn offline_params_and_type_validation() {
+        unsafe extern "C" fn my_bind(_: duckdb_bind_info) {}
+        unsafe extern "C" fn my_init(_: duckdb_init_info) {}
+        unsafe extern "C" fn my_scan(_: duckdb_function_info, _: duckdb_data_chunk) {}
+
+        let valid = TableFunctionBuilder::new("f")
+            .param(TypeId::BigInt)
+            .param(TypeId::Varchar)
+            .named_param("limit", TypeId::Integer)
+            .bind(my_bind)
+            .init(my_init)
+            .scan(my_scan);
+        assert_eq!(valid.params(), &[TypeId::BigInt, TypeId::Varchar]);
+        assert!(valid.validate_offline().is_ok());
+
+        let bad_param = TableFunctionBuilder::new("f")
+            .param(TypeId::List)
+            .bind(my_bind)
+            .init(my_init)
+            .scan(my_scan);
+        assert!(bad_param.validate_offline().is_err());
+
+        let bad_named = TableFunctionBuilder::new("f")
+            .named_param("xs", TypeId::List)
+            .bind(my_bind)
+            .init(my_init)
+            .scan(my_scan);
+        assert!(bad_named.validate_offline().is_err());
+    }
+
     // Needs a real `LogicalType`, which needs a live DuckDB. The previous
     // version of this test faked one from `NonNull::dangling()` and then
     // `mem::forget`-ed the whole builder so `Drop` would not hand that address
     // to `duckdb_destroy_logical_type` — a deliberate leak, and an invalid
-    // pointer sitting in a live struct, both of which Miri's leak checker and
-    // its pointer checks report. A real type costs one feature gate and makes
-    // the test honest.
-    #[test]
-    #[cfg(feature = "_duckdb-testing")]
-    fn param_logical_position_tracking() {
-        let _db = crate::testing::InMemoryDb::open().expect("dispatch table");
-
-        // One simple param followed by one logical param.
-        let b = TableFunctionBuilder::new("f")
-            .param(TypeId::Integer)
-            .param_logical(LogicalType::list(TypeId::Integer));
-
-        assert_eq!(b.params.len(), 1);
-        assert_eq!(b.logical_params.len(), 1);
-        assert_eq!(b.logical_params[0].0, 1, "position should be 1, not 0");
-    }
 }
