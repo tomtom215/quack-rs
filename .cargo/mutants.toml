@@ -38,7 +38,7 @@ minimum_test_timeout = 30
 # duckdb-1-5-4 arrow bridge. Without this, mutants in
 # #[cfg(feature = "duckdb-1-5...")] blocks are untestable (the tests that kill
 # them are also feature-gated).
-features = ["duckdb-1-5-4"]
+features = ["duckdb-2-0"]
 
 # ── Exclusions ───────────────────────────────────────────────────────────────
 # Thin re-export modules and test-only code produce unproductive mutants.
@@ -51,12 +51,6 @@ exclude_globs = [
     "src/chunk_writer.rs",      # Drop calls FFI; row tracking tested via unit tests
     "src/vector/struct_writer.rs", # thin delegation to VectorWriter (requires DuckDB runtime)
     "src/vector/struct_reader.rs", # thin delegation to VectorReader (requires DuckDB runtime)
-    "src/testing/harness.rs",   # test harness infrastructure (FFI wiring)
-    "src/testing/in_memory_db.rs", # thin wrapper around DuckDB C API
-    "src/testing/mock_vector.rs",  # test-only vector stub
-    "src/testing/mock_vector/*.rs", # the same stub, split out of mock_vector.rs
-    "src/testing/mod.rs",       # re-exports only
-    "src/bin/**",               # binary entry points
     # DuckDB 1.5.x FFI wrapper modules: every public method calls a DuckDB C
     # function that panics in `cargo test` without a live runtime, so their
     # mutants cannot be killed by unit tests (same rationale as the entries
@@ -87,7 +81,6 @@ exclude_globs = [
     "src/query/bind.rs",
     "src/query/chunk.rs",
     "src/query/connection.rs",
-    "src/query/live_tests.rs",
     "src/query/prepared.rs",
     "src/query/result.rs",
     # Same rationale, added with the September 2026 audit fixes. Their pure

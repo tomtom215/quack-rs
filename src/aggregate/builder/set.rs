@@ -20,7 +20,7 @@ use crate::error::ExtensionError;
 use crate::scalar::builder::signature::{merged_params, reject_duplicate_overloads};
 use crate::types::logical_type::SlotCheck;
 use crate::types::{LogicalType, NullHandling, TypeId};
-use crate::validate::validate_function_name;
+use crate::sql_ident::validate_function_name;
 
 /// Builder for registering a `DuckDB` aggregate function set (multiple overloads).
 ///
@@ -195,7 +195,7 @@ impl AggregateFunctionSetBuilder {
 
     /// Returns the function set name.
     ///
-    /// Useful for introspection and for [`MockRegistrar`][crate::testing::MockRegistrar].
+    /// Useful for introspection and for `MockRegistrar` (in `quack-rs-tools`).
     pub fn name(&self) -> &str {
         self.name.to_str().unwrap_or("")
     }
@@ -313,9 +313,28 @@ impl AggregateFunctionSetBuilder {
         self
     }
 
+    /// Returns the number of overloads currently added to this set.
+    #[must_use]
+    pub fn overload_count(&self) -> usize {
+        self.overloads.len()
+    }
+
+    /// Returns the simple [`TypeId`] parameter lists for each overload in order.
+    #[must_use]
+    pub fn overload_param_types(&self) -> Vec<Vec<TypeId>> {
+        self.overloads.iter().map(|o| o.params.clone()).collect()
+    }
+
+    /// Runs every completeness and type validation check that does not require
+    /// a live `DuckDB` connection.
+    pub fn validate_offline(&self) -> Result<(), ExtensionError> {
+        self.check_parts()?;
+        self.check_types(LogicalType::check_slot_offline)
+    }
+
     /// The completeness checks that need no `DuckDB` call: at least one
     /// overload, each with a return type (its own or the set's) and every
-    /// required callback. [`MockRegistrar`][crate::testing::MockRegistrar]
+    /// required callback. `MockRegistrar` (in `quack-rs-tools`)
     /// runs them too.
     pub(crate) fn check_parts(&self) -> Result<(), ExtensionError> {
         if self.overloads.is_empty() {

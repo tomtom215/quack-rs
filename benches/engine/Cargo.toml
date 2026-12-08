@@ -8,7 +8,8 @@
 name = "quack-rs-engine-bench"
 version = "0.0.0"
 edition = "2021"
-rust-version = "1.86.0"
+rust-version = "1.88.0"
+resolver = "3"
 publish = false
 description = "Engine-level benchmark extension for quack-rs: SDK functions beside hand-written twins"
 

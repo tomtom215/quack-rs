@@ -96,7 +96,7 @@ use libduckdb_sys::{
 };
 
 use crate::error::ExtensionError;
-use crate::validate::{validate_function_name, validate_parameter_name};
+use crate::sql_ident::{validate_function_name, validate_parameter_name};
 
 /// The body of a SQL macro: a scalar expression or a table query.
 ///

@@ -55,6 +55,7 @@
 //! | [`cast`] | Builder for custom type cast functions |
 //! | [`table`] | Builders for table function registration (raw `TableFunctionBuilder` + closure-based `TypedTableFunctionBuilder<S>`) |
 //! | [`replacement_scan`] | `SELECT * FROM 'file.xyz'` replacement scan registration |
+//! | [`sql_ident`] | SQL function and macro parameter name validation + keyword tables |
 //! | [`sql_macro`] | SQL macro registration (`CREATE MACRO`) — no FFI callbacks |
 //! | [`vector`] | Safe helpers for reading/writing `DuckDB` data vectors |
 //! | [`vector::complex`] | STRUCT / LIST / MAP / ARRAY vector access (child vectors, offsets) |
@@ -70,10 +71,6 @@
 //! | [`tls`] | Type-erased TLS configuration provider for HTTP-capable extensions |
 //! | [`warning`] | Structured security warning API (`ExtensionWarning`, `WarningCollector`) |
 //! | [`secrets`] | Secrets manager bridge trait (`SecretsManager`, `SecretEntry`) |
-//! | [`validate`] | Community extension compliance validators |
-//! | [`validate::description_yml`] | Parse and validate `description.yml` metadata |
-//! | [`scaffold`] | Project generator for new extensions (no C++ glue needed) |
-//! | [`testing`] | Test utilities: `AggregateTestHarness`, mock vectors (`MockVectorReader`, `MockVectorWriter`), `MockRegistrar`, and `InMemoryDb` (`bundled-test` feature) |
 //! | [`query`] | Running SQL from an extension (`QueryResult`, `PreparedStatement`, `OwnedConnection`) |
 //! | [`prelude`] | Convenience re-exports of the most commonly used items |
 //! | [`appender`] | Bulk row appender (`Appender`) |
@@ -185,15 +182,13 @@ pub mod interval;
 pub mod prelude;
 pub mod query;
 pub mod replacement_scan;
-pub mod scaffold;
 pub mod scalar;
 pub mod secrets;
+pub mod sql_ident;
 pub mod sql_macro;
 pub mod table;
-pub mod testing;
 pub mod tls;
 pub mod types;
-pub mod validate;
 pub mod value;
 pub mod vector;
 pub mod warning;

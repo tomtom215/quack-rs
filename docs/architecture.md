@@ -83,6 +83,7 @@ quack_rs
 │   └── null_handling NullHandling — NULL propagation behaviour
 ├── datetime         Date, Time, TimeTz, Timestamp, Decimal — calendar conversions for temporal types
 ├── table_description TableDescription — table metadata queries (column_count/column_type need `duckdb-1-5`)
+├── sql_ident        SQL function and macro parameter name validation + keyword tables
 ├── sql_macro        SqlMacro — SQL macro registration (scalar and table macros)
 ├── interval         DuckInterval, interval_to_micros (checked + saturating)
 ├── config           DbConfig — RAII wrapper for duckdb_config
@@ -90,15 +91,9 @@ quack_rs
 ├── secrets          SecretsManager, SecretEntry, DuckDbSecretInfo — credential handling
 ├── tls              TlsConfigProvider, TlsVersion — type-erased TLS configuration provider
 ├── warning          ExtensionWarning, WarningSeverity, WarningCollector — structured security warnings
-├── validate         Validation utilities for community extension compliance
-├── scaffold         Project scaffolding for DuckDB Rust extensions
-├── prelude          Convenience re-exports for common extension development
-└── testing
-    ├── harness          AggregateTestHarness<S> — pure-Rust aggregate testing
-    ├── mock_vector      MockVectorReader, MockVectorWriter, MockDuckValue
-    ├── mock_registrar   MockRegistrar, CastRecord — registration verification
-    └── in_memory_db     InMemoryDb — real DuckDB for SQL-level tests (requires `bundled-test` or `bundled-test-prebuilt`)
+└── prelude          Convenience re-exports for common extension development
 ```
+(Non-SDK tooling — `validate`, `scaffold`, `testing`, `append_metadata`, and `quack_scaffold` — lives in the companion workspace crate `crates/quack-rs-tools`.)
 
 ### Module responsibilities
 
@@ -159,17 +154,12 @@ quack_rs
 | `config` | `DbConfig` — RAII wrapper for `duckdb_config` | Yes |
 | `interval` | Fixed-point microsecond arithmetic with overflow detection | No |
 | `error` | `std::error::Error` + `CString` conversion | No |
+| `sql_ident` | SQL function and macro parameter name validation + DuckDB keyword tables | No |
 | `sql_macro` | `SqlMacro` — register scalar and table SQL macros via `CREATE MACRO` | Yes |
 | `secrets` | `SecretsManager`, `SecretEntry`, `DuckDbSecretInfo` — credential handling for extensions (reads `duckdb_secrets()` through `query`) | Yes |
 | `tls` | `TlsConfigProvider`, `TlsVersion` — type-erased TLS configuration provider for HTTP-capable extensions | No |
 | `warning` | `ExtensionWarning`, `WarningSeverity`, `WarningCollector` — structured security warnings | No |
-| `validate` | Validation utilities for community extension compliance (names, SPDX, semver, etc.) | No |
-| `scaffold` | Project scaffolding — generates the full file set for a DuckDB Rust extension | No |
 | `prelude` | Convenience re-exports for the most commonly used items | No |
-| `testing::harness` | Simulate DuckDB aggregate lifecycle in pure Rust | No |
-| `testing::mock_vector` | In-memory `MockVectorReader` / `MockVectorWriter` for callback testing | No |
-| `testing::mock_registrar` | `MockRegistrar` — records registrations without a DuckDB connection | No |
-| `testing::in_memory_db` | `InMemoryDb` — real DuckDB for SQL-level tests (requires `bundled-test` or `bundled-test-prebuilt`) | Yes |
 
 ---
 

@@ -308,7 +308,7 @@ impl LogicalType {
 
     /// [`check_slot`][Self::check_slot] without its `DuckDB` call: the
     /// refusals that need no engine, with the same messages.
-    /// [`MockRegistrar`][crate::testing::MockRegistrar] runs this; it cannot
+    /// `MockRegistrar` (in `quack-rs-tools`) runs this; it cannot
     /// tell that the running `DuckDB` lacks a type (`TIME_NS` before 1.5.0).
     pub(crate) fn check_slot_offline(
         type_id: TypeId,

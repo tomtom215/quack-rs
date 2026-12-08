@@ -63,7 +63,7 @@ def read_with_retry(url: str, timeout: int, attempts: int = 3) -> bytes:
 
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-PLATFORM_RS = REPO_ROOT / "src" / "validate" / "platform.rs"
+PLATFORM_RS = REPO_ROOT / "crates" / "quack-rs-tools" / "src" / "validate" / "platform.rs"
 
 MATRIX_URL = (
     "https://raw.githubusercontent.com/duckdb/extension-ci-tools/"

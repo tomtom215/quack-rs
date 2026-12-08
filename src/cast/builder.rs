@@ -329,7 +329,7 @@ impl CastFunctionBuilder {
     ///
     /// Returns `None` if the source was set via [`new_logical`][Self::new_logical].
     ///
-    /// Useful for introspection and for [`MockRegistrar`][crate::testing::MockRegistrar].
+    /// Useful for introspection and for `MockRegistrar` (in `quack-rs-tools`).
     pub const fn source(&self) -> Option<TypeId> {
         self.source
     }
@@ -338,7 +338,7 @@ impl CastFunctionBuilder {
     ///
     /// Returns `None` if the target was set via [`new_logical`][Self::new_logical].
     ///
-    /// Useful for introspection and for [`MockRegistrar`][crate::testing::MockRegistrar].
+    /// Useful for introspection and for `MockRegistrar` (in `quack-rs-tools`).
     pub const fn target(&self) -> Option<TypeId> {
         self.target
     }
@@ -421,9 +421,16 @@ impl CastFunctionBuilder {
         unsafe { self.extra_info(data, Some(destroy)) }
     }
 
+    /// Runs every completeness and type validation check that does not require
+    /// a live `DuckDB` connection.
+    pub fn validate_offline(&self) -> Result<(), ExtensionError> {
+        self.check_parts()?;
+        self.check_types(LogicalType::check_slot_offline)
+    }
+
     /// The completeness checks that need no `DuckDB` call: a function
     /// callback, a source type and a target type.
-    /// [`MockRegistrar`][crate::testing::MockRegistrar] runs them too.
+    /// `MockRegistrar` (in `quack-rs-tools`) runs them too.
     pub(crate) fn check_parts(&self) -> Result<(), ExtensionError> {
         if self.function.is_none() {
             return Err(ExtensionError::new("cast function callback not set"));

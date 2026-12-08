@@ -154,7 +154,7 @@
 //!
 //! Build against `DuckDB` v1.5.2 or newer bindings and stamp the binary
 //! `--abi-type C_STRUCT --duckdb-version v1.5.6` with
-//! [`append_metadata`][crate::validate] (with `extension-ci-tools`:
+//! `append_metadata` (in `quack-rs-tools`, or with `extension-ci-tools`:
 //! `TARGET_DUCKDB_VERSION=v1.5.6` and no `USE_UNSTABLE_C_API`). `DuckDB`
 //! v1.5.0 – v1.5.5 then refuse it at `LOAD` (their C API is v1.2.0), and
 //! v1.5.6 and v2.0.0 load it: v1.5.6 declared that whole layout stable, and
@@ -1352,51 +1352,4 @@ mod tests {
     }
 }
 
-/// End-to-end checks that need a live `DuckDB` dispatch table.
-///
-/// `InMemoryDb::open()` initialises the `loadable-extension` dispatch table from
-/// the linked `DuckDB`, which is exactly the state an extension is in after
-/// `duckdb_rs_extension_api_init` succeeds — so these exercise the real probe
-/// rather than a stub.
-#[cfg(all(test, feature = "_duckdb-testing"))]
-mod live_tests {
-    use super::*;
 
-    #[test]
-    fn engine_version_is_readable_and_parses() {
-        let _db = crate::testing::InMemoryDb::open().expect("open in-memory DuckDB");
-        // SAFETY: InMemoryDb::open() initialised the dispatch table.
-        let version = unsafe { engine_version() }.expect("duckdb_library_version()");
-        assert!(
-            parse_version(&version).is_some(),
-            "engine reported an unparseable version: {version:?}"
-        );
-    }
-
-    #[test]
-    fn linked_engine_layout_matches_the_compiled_bindings() {
-        let _db = crate::testing::InMemoryDb::open().expect("open in-memory DuckDB");
-        // SAFETY: InMemoryDb::open() initialised the dispatch table.
-        let version = unsafe { engine_version() }.expect("duckdb_library_version()");
-        assert_eq!(
-            expected_slot_count(&version),
-            Some(compiled_slot_count()),
-            "KNOWN_LAYOUTS says DuckDB {version} has a different duckdb_ext_api_v1 slot count \
-             than the libduckdb-sys bindings this crate compiled against ({} slots). Re-run \
-             scripts/check-abi-table.py.",
-            compiled_slot_count()
-        );
-    }
-
-    #[test]
-    fn check_reports_compatibility_against_the_linked_engine() {
-        let _db = crate::testing::InMemoryDb::open().expect("open in-memory DuckDB");
-        // SAFETY: InMemoryDb::open() initialised the dispatch table.
-        let result = unsafe { check() };
-        assert!(
-            result.is_compatible(),
-            "ABI check failed against the linked DuckDB: {result:?}"
-        );
-        assert!(result.error_message().is_none());
-    }
-}

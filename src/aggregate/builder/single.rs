@@ -14,7 +14,7 @@ use crate::aggregate::callbacks::{
 use crate::error::ExtensionError;
 use crate::types::logical_type::SlotCheck;
 use crate::types::{LogicalType, NullHandling, TypeId};
-use crate::validate::validate_function_name;
+use crate::sql_ident::validate_function_name;
 
 mod register;
 
@@ -181,7 +181,7 @@ impl AggregateFunctionBuilder {
 
     /// Returns the function name.
     ///
-    /// Useful for introspection and for [`MockRegistrar`][crate::testing::MockRegistrar].
+    /// Useful for introspection and for `MockRegistrar` (in `quack-rs-tools`).
     pub fn name(&self) -> &str {
         self.name.to_str().unwrap_or("")
     }
@@ -424,8 +424,27 @@ impl AggregateFunctionBuilder {
         unsafe { self.extra_info(data, Some(destroy)) }
     }
 
+    /// Returns the simple [`TypeId`] parameters added via [`param`][Self::param].
+    #[must_use]
+    pub fn params(&self) -> &[TypeId] {
+        &self.params
+    }
+
+    /// Returns the simple [`TypeId`] return type set via [`returns`][Self::returns], if any.
+    #[must_use]
+    pub const fn return_type(&self) -> Option<TypeId> {
+        self.return_type
+    }
+
+    /// Runs every completeness and type validation check that does not require
+    /// a live `DuckDB` connection.
+    pub fn validate_offline(&self) -> Result<(), ExtensionError> {
+        self.check_parts()?;
+        self.check_types(LogicalType::check_slot_offline)
+    }
+
     /// The completeness checks that need no `DuckDB` call: a return type and
-    /// the five required callbacks. [`MockRegistrar`][crate::testing::MockRegistrar]
+    /// the five required callbacks. `MockRegistrar` (in `quack-rs-tools`)
     /// runs them too, so a builder it accepts is not refused at `LOAD` for a
     /// missing part.
     pub(crate) fn check_parts(&self) -> Result<(), ExtensionError> {

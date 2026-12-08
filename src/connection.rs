@@ -85,7 +85,7 @@ use crate::table::TableFunctionBuilder;
 /// implement it around any handle, so a safe method could not rely on the
 /// handle being valid. Making them safe would mean `unsafe trait Registrar`, a
 /// breaking change for every implementor (including test doubles like
-/// [`MockRegistrar`][crate::testing::MockRegistrar]) that buys nothing for the
+/// `MockRegistrar` in `quack-rs-tools`) that buys nothing for the
 /// one implementation the entry point hands out.
 ///
 /// # Example
@@ -118,7 +118,7 @@ pub trait Registrar {
     ///
     /// The default implementation hands the underlying builder to
     /// [`register_scalar`][Self::register_scalar], so existing implementations
-    /// (including [`MockRegistrar`][crate::testing::MockRegistrar]) need no
+    /// (including `MockRegistrar` in `quack-rs-tools`) need no
     /// change. An implementation must register that builder as it receives it:
     /// the closure's trampoline refuses to run, with a SQL error, if the
     /// signature was edited on the way.

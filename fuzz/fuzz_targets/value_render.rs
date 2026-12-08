@@ -19,7 +19,7 @@
 use std::sync::OnceLock;
 
 use libfuzzer_sys::fuzz_target;
-use quack_rs::testing::InMemoryDb;
+use quack_rs_tools::testing::InMemoryDb;
 use quack_rs::types::{LogicalType, TypeId};
 use quack_rs::value::Value;
 

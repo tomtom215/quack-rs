@@ -20,8 +20,8 @@ use libduckdb_sys::{duckdb_scalar_function_set_bind, duckdb_scalar_function_set_
 use crate::error::ExtensionError;
 use crate::scalar::TypedScalarFunctionBuilder;
 use crate::types::logical_type::SlotCheck;
-use crate::types::{LogicalType, NullHandling};
-use crate::validate::validate_function_name;
+use crate::types::{LogicalType, NullHandling, TypeId};
+use crate::sql_ident::validate_function_name;
 
 use super::overload::{ScalarOverloadBuilder, ScalarOverloadSpec};
 use super::signature::{merged_params, reject_duplicate_overloads};
@@ -108,7 +108,7 @@ impl ScalarFunctionSetBuilder {
 
     /// Returns the function set name.
     ///
-    /// Useful for introspection and for [`MockRegistrar`][crate::testing::MockRegistrar].
+    /// Useful for introspection and for `MockRegistrar` (in `quack-rs-tools`).
     pub fn name(&self) -> &str {
         self.name.to_str().unwrap_or("")
     }
@@ -215,9 +215,33 @@ impl ScalarFunctionSetBuilder {
         unsafe { self.register_with(con, None) }
     }
 
+    /// Returns the number of overloads currently added to this set.
+    #[must_use]
+    pub fn overload_count(&self) -> usize {
+        self.overloads.len()
+    }
+
+    /// Returns the simple [`TypeId`] parameter lists for each overload in order.
+    ///
+    /// Useful for offline overload/collision tracking (e.g., `MockRegistrar`).
+    #[must_use]
+    pub fn overload_param_types(&self) -> Vec<(Vec<TypeId>, bool)> {
+        self.overloads
+            .iter()
+            .map(|o| (o.params.clone(), o.varargs.is_some()))
+            .collect()
+    }
+
+    /// Runs every completeness and type validation check that does not require
+    /// a live `DuckDB` connection.
+    pub fn validate_offline(&self) -> Result<(), ExtensionError> {
+        self.check_parts()?;
+        self.check_types(LogicalType::check_slot_offline)
+    }
+
     /// The completeness checks that need no `DuckDB` call: at least one
     /// overload, each with a return type and a function callback.
-    /// [`MockRegistrar`][crate::testing::MockRegistrar] runs them too.
+    /// `MockRegistrar` (in `quack-rs-tools`) runs them too.
     pub(crate) fn check_parts(&self) -> Result<(), ExtensionError> {
         if self.overloads.is_empty() {
             return Err(ExtensionError::new(

@@ -1,13 +1,50 @@
-[package]
-name = "quack-rs"
-version = "0.20.0"
+[workspace]
+members = [".", "crates/quack-rs-tools"]
+resolver = "3"
+
+[workspace.package]
+version = "0.21.0"
 edition = "2021"
-rust-version = "1.86.0"
+rust-version = "1.88.0"
 authors = ["Tom F. <tomf@tomtomtech.net>"]
-description = "Rust SDK for building DuckDB loadable extensions on the DuckDB C Extension API"
 license = "MIT"
 repository = "https://github.com/tomtom215/quack-rs"
 homepage = "https://quack-rs.com"
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+missing_docs = "warn"
+# Rust API guideline C-DEBUG. Not cosmetic: without `Debug`, `Result::unwrap`,
+# `Result::expect_err`, `assert_eq!` and `#[derive(Debug)]` on any downstream
+# struct holding one of our types all fail to compile. CI runs clippy with
+# `-D warnings`, which promotes this to an error there.
+missing_debug_implementations = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+nursery = { level = "warn", priority = -1 }
+cargo = { level = "warn", priority = -1 }
+# Allow common SDK API patterns that trigger noisy false-positives
+module_name_repetitions = "allow"
+must_use_candidate = "allow"
+missing_errors_doc = "allow"
+return_self_not_must_use = "allow"
+# Every `unsafe` block in library code states why it is sound. Test code is
+# exempt (`cfg_attr(test, ...)` in src/lib.rs and each tests/*.rs crate root):
+# its invariants are the test's own setup.
+undocumented_unsafe_blocks = "warn"
+
+[package]
+name = "quack-rs"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+description = "Rust SDK for building DuckDB loadable extensions on the DuckDB C Extension API"
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
 documentation = "https://docs.rs/quack-rs"
 readme = "README.md"
 keywords = ["duckdb", "extension", "ffi", "sql", "analytics"]
@@ -15,14 +52,11 @@ categories = ["database", "api-bindings", "development-tools::ffi"]
 autobenches = false
 # An allow-list: a new top-level file or directory is NOT published unless it is
 # named here (the previous `exclude` list shipped anything new by default).
-# `examples/*.rs` ship because Cargo packages every auto-discovered example and
-# warns ("ignoring example ...") when its file is missing; `examples/hello-ext`
-# is a separate package and is not matched.
+# `examples/hello-ext` is a separate package and is not matched.
 include = [
     "/src/**",
     "/tests/**",
     "/benches/interval_bench.rs",
-    "/examples/*.rs",
     "/build.rs",
     "/README.md",
     "/LICENSE",
@@ -36,65 +70,6 @@ name = "quack_rs"
 crate-type = ["rlib"]
 
 [features]
-
-## Enables the `testing::InMemoryDb` helper — a real in-memory DuckDB database
-## for SQL-level integration tests — by **compiling DuckDB from C++ source**
-## (the `duckdb` crate's `bundled` feature). No env vars required; cold builds
-## take ~5-10 min. This is the safe, reproducible default for SQL-level tests.
-##
-## Prefer `bundled-test-prebuilt` to link a pre-built libduckdb instead (faster,
-## no C++ compile). The two are mutually exclusive in intent; if both are
-## enabled, the source (`bundled`) build wins.
-##
-## Enabling this feature also initialises the `loadable-extension` dispatch
-## table from the linked DuckDB symbols, so `InMemoryDb::open()` works in
-## `cargo test` even though no DuckDB host process loads the extension.
-##
-## # What this makes testable
-##
-## Once the dispatch table is populated, the **whole** C API works — including
-## quack-rs's own wrappers. You can register a scalar/table/aggregate function on
-## a raw connection, run SQL against it, and assert on the result, all inside
-## `cargo test`. See `tests/ffi_roundtrip.rs`, which round-trips every vector type
-## that way.
-##
-## `MockVectorWriter` / `MockVectorReader` remain useful for unit-testing callback
-## logic without a database, and are the only option when the `bundled-test`
-## features are off.
-##
-## # Usage in your extension
-##
-## ```toml
-## [dev-dependencies]
-## quack-rs = { version = "0.20", features = ["bundled-test"] }
-## ```
-bundled-test = ["_duckdb-testing", "duckdb/bundled"]
-
-## Same capability as `bundled-test`, but links a **pre-built libduckdb** rather
-## than compiling DuckDB from C++ source — much faster, at the cost of supplying
-## the library yourself via exactly one of:
-##   - `DUCKDB_DOWNLOAD_LIB=1` — `libduckdb-sys` downloads the upstream DuckDB
-##     release zip (~40 MB, cached under `target/`). Recommended.
-##   - `DUCKDB_LIB_DIR=/path/to/libduckdb` — link a libduckdb tree you already
-##     have: an extracted 1.x `libduckdb-<platform>.zip` or 2.0
-##     `duckdb-shared-libs-<platform>.tar.gz` (also set `DUCKDB_INCLUDE_DIR` if
-##     neither `duckdb_extension.h` nor `duckdb.hpp` is beside the lib).
-##
-## Requires `libduckdb-sys >= 1.10503` (which publishes the header directory via
-## `DEP_DUCKDB_INCLUDE`); older versions need `DUCKDB_INCLUDE_DIR` set explicitly.
-##
-## ```toml
-## [dev-dependencies]
-## quack-rs = { version = "0.20", features = ["bundled-test-prebuilt"] }
-## ```
-bundled-test-prebuilt = ["_duckdb-testing"]
-
-## Internal implementation detail — **do not enable directly.** Activates the
-## optional `duckdb` dependency and gates the `InMemoryDb` helper and its tests.
-## Enabled transitively by `bundled-test` (source build) and
-## `bundled-test-prebuilt` (pre-built libduckdb); those two differ only in
-## whether `duckdb/bundled` is also turned on.
-_duckdb-testing = ["dep:duckdb"]
 ## Requires `libduckdb-sys >= 1.10500.0` (DuckDB 1.5.0+) to be resolved by Cargo.
 ## Enables wrappers for new C Extension API surfaces:
 ## - Scalar function bind/init lifecycle and local state
@@ -110,25 +85,19 @@ _duckdb-testing = ["dep:duckdb"]
 ##   itself needs no feature, and reports richer errors with this one on)
 ## - Zero-copy selection vectors (`SelectionVector`)
 ## - Database instance cache (`InstanceCache`)
+## - Log storage registration (`LogStorageBuilder`)
 ## - `Value::display_string` and `TIME_NS` accessors (`Value::time_ns` / `as_time_ns`)
+## - Fast UTF-8 string vector writes (`duckdb_unsafe_vector_assign_string_element_len`)
 duckdb-1-5 = []
 
 ## Enables wrappers layered on top of `duckdb-1-5` that require DuckDB **1.5.3+**.
 ## Implies (and re-enables) `duckdb-1-5`.
 ##
-## Requires `libduckdb-sys >= 1.10503.0` (DuckDB 1.5.3; CI's `test-older-engines`
-## job builds it against exactly that) to be resolved by Cargo:
-## the gated items reference C type-enum constants that do not exist in
-## libduckdb-sys 1.5.0–1.5.2, so enabling this feature against an older binding
-## is a compile error (by design — it surfaces the version mismatch immediately).
-## This is the same soft-contract style as `duckdb-1-5` (which targets 1.5.0).
-##
+## Requires `libduckdb-sys >= 1.10503.0` (DuckDB 1.5.3) to be resolved by Cargo.
 ## Gates:
-## - `TypeId::Variant` (`DUCKDB_TYPE_VARIANT`, 41) — added to the C type enum in
-##   DuckDB 1.5.3.
-## - `TypeId::Geometry` (`DUCKDB_TYPE_GEOMETRY`, 40) — present earlier in the
-##   1.5.x line, but gated here at the 1.5.3 floor so one feature covers both new
-##   type-enum values behind a single, verifiable version requirement.
+## - `TypeId::Variant` (`DUCKDB_TYPE_VARIANT`, 41)
+## - `TypeId::Geometry` (`DUCKDB_TYPE_GEOMETRY`, 40)
+## - `LogicalType::geometry_crs` (`duckdb_geometry_type_get_crs`, slot 493)
 duckdb-1-5-3 = ["duckdb-1-5"]
 
 ## Enables the Arrow C Data Interface bridge ([`arrow`](arrow) module) — the
@@ -136,80 +105,39 @@ duckdb-1-5-3 = ["duckdb-1-5"]
 ## `duckdb_schema_from_arrow` / `duckdb_data_chunk_from_arrow` family plus the
 ## `duckdb_arrow_options` accessors. Implies (and re-enables) `duckdb-1-5-3`.
 ##
-## Unlike the other version features, the floor here is set by the **bindings**,
-## not by DuckDB: every one of these functions is present in `duckdb_ext_api_v1`
-## from DuckDB **1.4.4** onward (verified against the v1.4.4 and v1.5.0
-## `duckdb_extension.h`), but `libduckdb-sys` declared `ArrowSchema` / `ArrowArray` as opaque
-## zero-sized bindgen placeholders (`_unused: [u8; 0]`) until **1.10504.0**,
-## which is the first release to ship the real `#[repr(C)]` Arrow C Data
-## Interface layouts. You cannot allocate the caller-owned structs these APIs
-## require before that.
-##
-## So: requires `libduckdb-sys >= 1.10504.0` to be resolved by Cargo, and, as
-## it implies `duckdb-1-5`, a DuckDB **1.5.0+** engine at run time. Enabling it against an older binding is
-## a compile error (by design — `src/arrow.rs` carries a `const` assertion that
-## names the cause).
-##
-## No `arrow` crate dependency is added: the module works on the ABI structs
-## `libduckdb-sys` defines, which have the same layout as arrow-rs's
-## `FFI_ArrowSchema` / `FFI_ArrowArray` (libduckdb-sys asserts this in its own
-## test suite), so bridging is a pointer cast rather than a shared dependency.
+## Requires `libduckdb-sys >= 1.10504.0` (real `#[repr(C)]` `ArrowSchema`/`ArrowArray`).
 duckdb-1-5-4 = ["duckdb-1-5-3"]
 
-# No `duckdb-1-5-5` feature exists, deliberately. DuckDB 1.5.5 (2026-07-21)
-# adds **no** C Extension API surface: `src/include/duckdb/main/capi/
-# extension_api.hpp` is byte-identical between v1.5.4 and v1.5.5 (sha256
-# 0232a22a1ea7f503fe934c024c11f4699138ff64b62db3b8a31451b563017031, 89456
-# bytes, both tags), 546 function pointers in each. The only ABI change in
-# 1.5.5 is three new `duckdb_statement_type` enum values, which this crate does
-# not model. There would be nothing for such a feature to gate.
-#
-# Nor a `duckdb-1-5-6` feature: DuckDB 1.5.6 (2026-09) bumps the C API version
-# to v1.5.6 and declares every slot stable, but its 546 declarations are the
-# v1.5.5 ones (scripts/check-abi-table.py hashes them identically), so again
-# there is nothing new to gate. DuckDB 2.0.0 (2026-10-21) appends
-# `duckdb_create_timestamp_tz_ns` / `duckdb_get_timestamp_tz_ns` (548 slots) and
-# still declares C API v1.5.6; those two would warrant a feature gate on the
-# 2.0 bindings (`libduckdb-sys` 1.20000.0, published 2026-10-22, rust-version
-# 1.88), which this release does not add. Note that the `<2` bound below admits
-# 1.20000.0: `libduckdb-sys` numbers DuckDB vX.Y.Z as 1.(10000*X + 100*Y + Z).N,
-# so it does not keep out the DuckDB 2.0 bindings.
+## Enables wrappers for DuckDB **2.0.0+** C Extension API v1 additions (slots 546–547):
+## - Native `TIMESTAMPTZ_NS` value construction and extraction
+##   (`duckdb_create_timestamp_tz_ns` / `duckdb_get_timestamp_tz_ns`)
+## - Entry-point layout requirement of 548 slots (refuses DuckDB 1.5.x hosts under
+##   `AbiPolicy::Strict`)
+##
+## Requires `libduckdb-sys >= 1.20000.0`. Implies `duckdb-1-5-4`.
+duckdb-2-0 = ["duckdb-1-5-4"]
+
+## Enables the opt-in DuckDB 2.0 C Extension API **v2** entry-point and core
+## handle scaffold (`quack_rs::v2`), mirroring `libduckdb_sys::v2`.
+##
+## **Unstable ABI**: DuckDB 2.0.1 LTS marks C API v2 as `C_STRUCT_UNSTABLE`
+## (pinned to the exact DuckDB release version). Extensions using `quack_rs::v2`
+## must stamp `--abi-type C_STRUCT_UNSTABLE --duckdb-version v2.0.1` and export
+## `<name>_init_c_api_v2`. Additive with all v1 features (`--all-features`).
+##
+## Requires `libduckdb-sys >= 1.20001.0`. Implies `duckdb-2-0`.
+capi-v2-unstable = ["duckdb-2-0", "libduckdb-sys/loadable-extension-v2"]
 
 [dependencies]
 # `libduckdb-sys` numbers DuckDB vX.Y.Z as 1.(10000*X + 100*Y + Z).N, so `<1.20100`
 # admits every DuckDB 1.4.4 - 2.0.x binding and stops before DuckDB 2.1 (1.20100.0).
-# The bound is deliberate: 1.20000.x keeps the root-level re-exports quack-rs and its
-# exported macros name (`libduckdb_sys::duckdb_connection`, ...) behind the default
-# feature `capi-v1`, next to a `// TODO: Remove in the future`. If a later binding
-# drops them, an unbounded range would resolve to bindings this crate cannot compile
-# against (214 errors, reproduced). Widen it in a patch release once a new DuckDB
-# minor has been run through CI (AUDIT.md section 14).
 libduckdb-sys = { version = ">=1.4.4, <1.20100", default-features = false, features = ["loadable-extension"] }
-duckdb = { version = ">=1.4.4, <1.20100", optional = true }
-
-[build-dependencies]
-# Used only when `bundled-test` / `bundled-test-prebuilt` is active: compiles the
-# thin C++ shim that calls DuckDB's internal CreateAPIv1() to initialise the
-# loadable-extension dispatch table from the linked DuckDB symbols.
-# 1.0.69 is what a minimal-versions resolution needs: `cargo update -Z
-# direct-minimal-versions` cannot resolve `cc = "1"`, because a transitive
-# dependency requires `^1.0.69`.
-cc = "1.0.69"
 
 [dev-dependencies]
 # Only for `#[cfg_attr(test, mutants::skip)]`, the form cargo-mutants
 # documents for crates that should not make every dependant build `mutants`.
 mutants = "0.0.4"
-# `duckdb` is intentionally NOT a dev-dependency: it is an optional regular
-# dependency activated only by `bundled-test` / `bundled-test-prebuilt`, so that
-# a plain `cargo test` (and every downstream consumer's lockfile) stays free of
-# the DuckDB + arrow tree.
 proptest = "1"
-# tempfile is version-pinned for reproducible dev builds. It was originally held
-# back to avoid getrandom >=0.4 (edition2024 / Rust >=1.85) when MSRV was 1.84.1;
-# now that MSRV is 1.86.0 that constraint no longer applies, but the pin is kept
-# to avoid unrelated dev-dependency churn. proptest only needs `tempfile ^3`.
-tempfile = "=3.27.0"
 
 # Only the benchmark uses criterion, and its rayon dependency does not build
 # for wasm32; the `wasm` CI job runs the unit tests there.
@@ -224,48 +152,14 @@ harness = false
 opt-level = 3
 lto = true
 codegen-units = 1
-# `unwind`, matching what quack-rs tells extensions to use and what the scaffold
-# generates. quack-rs catches panics at every FFI boundary with `catch_unwind`,
-# which cannot catch anything under `panic = "abort"`. This crate is an rlib, so
-# Cargo ignores the setting downstream either way — but it should not contradict
-# the crate's own guidance.
 panic = "unwind"
 strip = true
 
-[lints.rust]
-unsafe_op_in_unsafe_fn = "deny"
-missing_docs = "warn"
-# Rust API guideline C-DEBUG. Not cosmetic: without `Debug`, `Result::unwrap`,
-# `Result::expect_err`, `assert_eq!` and `#[derive(Debug)]` on any downstream
-# struct holding one of our types all fail to compile. CI runs clippy with
-# `-D warnings`, which promotes this to an error there.
-missing_debug_implementations = "warn"
-
-[lints.clippy]
-all = { level = "warn", priority = -1 }
-pedantic = { level = "warn", priority = -1 }
-nursery = { level = "warn", priority = -1 }
-cargo = { level = "warn", priority = -1 }
-# Allow common SDK API patterns that trigger noisy false-positives
-module_name_repetitions = "allow"
-must_use_candidate = "allow"
-missing_errors_doc = "allow"
-return_self_not_must_use = "allow"
-# Every `unsafe` block in library code states why it is sound. Test code is
-# exempt (`cfg_attr(test, ...)` in src/lib.rs and each tests/*.rs crate root):
-# its invariants are the test's own setup.
-undocumented_unsafe_blocks = "warn"
+[lints]
+workspace = true
 
 [package.metadata.docs.rs]
-# Render the full API on docs.rs — including everything gated behind
-# `duckdb-1-5`, `duckdb-1-5-3` and `duckdb-1-5-4` (which implies the other two)
-# — so the documentation (and the book's and README's docs.rs links) resolve.
-# Without this, docs.rs builds the empty default feature set and every
-# feature-gated item would be missing. `bundled-test` is
-# intentionally excluded (it compiles DuckDB from source).
-features = ["duckdb-1-5-4"]
+features = ["duckdb-2-0", "capi-v2-unstable"]
 
 [package.metadata.cargo-machete]
-# Used, but outside the places cargo-machete looks: `cc` by build.rs, `criterion`
-# by benches/interval_bench.rs (a `[[bench]]` with `autobenches = false`).
-ignored = ["cc", "criterion"]
+ignored = ["criterion"]

@@ -53,8 +53,10 @@ fn build_script() -> PathBuf {
                 {
                     consider(&hashed.path().join("out"));
                 }
-            } else if name.starts_with("quack-rs-") {
-                consider(&entry.path());
+            } else if let Some(hash) = name.strip_prefix("quack-rs-") {
+                if !hash.is_empty() && hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    consider(&entry.path());
+                }
             }
         }
     }

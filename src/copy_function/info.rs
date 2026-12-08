@@ -720,16 +720,4 @@ mod tests {
         }
     }
 
-    /// A null bind info reports no columns, so `column_type` refuses every
-    /// index before reaching `duckdb_copy_function_bind_get_column_type`.
-    #[test]
-    #[cfg(feature = "_duckdb-testing")]
-    fn column_type_is_none_out_of_range() {
-        let _db = crate::testing::InMemoryDb::open().expect("dispatch table");
-        // SAFETY: DuckDB null-checks the bind info in both calls.
-        let info = unsafe { CopyBindInfo::new(std::ptr::null_mut()) };
-        assert_eq!(info.column_count(), 0);
-        // SAFETY: as above.
-        assert!(unsafe { info.column_type(0) }.is_none());
-    }
 }

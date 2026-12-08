@@ -1,0 +1,83 @@
+[package]
+name = "quack-rs-tools"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+description = "Validation, scaffolding, testing harnesses, and metadata CLI tools for quack-rs DuckDB extensions"
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+documentation = "https://docs.rs/quack-rs-tools"
+readme = "../../README.md"
+keywords = ["duckdb", "extension", "testing", "scaffold", "cli"]
+categories = ["database", "development-tools::testing", "command-line-utilities"]
+include = [
+    "/src/**",
+    "/tests/**",
+    "/examples/**",
+    "/build.rs",
+    "/README.md",
+]
+
+[lib]
+name = "quack_rs_tools"
+crate-type = ["rlib"]
+
+[[bin]]
+name = "append_metadata"
+path = "src/bin/append_metadata.rs"
+
+[[bin]]
+name = "quack_scaffold"
+path = "src/bin/quack_scaffold/main.rs"
+
+[features]
+## Enables `testing::InMemoryDb` by compiling DuckDB from C++ source (`duckdb/bundled`).
+bundled-test = ["_duckdb-testing", "duckdb/bundled"]
+
+## Enables `testing::InMemoryDb` against a pre-built `libduckdb` (`DUCKDB_DOWNLOAD_LIB=1`
+## or `DUCKDB_LIB_DIR=/path/to/libduckdb`).
+bundled-test-prebuilt = ["_duckdb-testing"]
+
+## Internal feature — enabled transitively by `bundled-test` and `bundled-test-prebuilt`.
+_duckdb-testing = ["dep:duckdb"]
+
+## Forwards `quack-rs/duckdb-1-5`.
+duckdb-1-5 = ["quack-rs/duckdb-1-5"]
+
+## Forwards `quack-rs/duckdb-1-5-3`.
+duckdb-1-5-3 = ["duckdb-1-5", "quack-rs/duckdb-1-5-3"]
+
+## Forwards `quack-rs/duckdb-1-5-4`.
+duckdb-1-5-4 = ["duckdb-1-5-3", "quack-rs/duckdb-1-5-4"]
+
+## Forwards `quack-rs/duckdb-2-0`.
+duckdb-2-0 = ["duckdb-1-5-4", "quack-rs/duckdb-2-0"]
+
+## Forwards `quack-rs/capi-v2-unstable`.
+capi-v2-unstable = ["duckdb-2-0", "quack-rs/capi-v2-unstable"]
+
+[dependencies]
+quack-rs = { version = "0.21.0", path = "../.." }
+# Direct dependency on `libduckdb-sys` (`links = "duckdb"`) is required so Cargo
+# passes `DEP_DUCKDB_INCLUDE` to `crates/quack-rs-tools/build.rs`.
+libduckdb-sys = { version = ">=1.4.4, <1.20100", default-features = false, features = ["loadable-extension"] }
+duckdb = { version = ">=1.4.4, <1.20100", optional = true }
+
+[build-dependencies]
+cc = "1.11.3"
+
+[dev-dependencies]
+mutants = "0.0.4"
+proptest = "1"
+tempfile = "=3.27.0"
+
+[lints]
+workspace = true
+
+[package.metadata.docs.rs]
+features = ["duckdb-2-0", "capi-v2-unstable"]
+
+[package.metadata.cargo-machete]
+ignored = ["cc"]

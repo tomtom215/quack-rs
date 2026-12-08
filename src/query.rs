@@ -488,6 +488,4 @@ mod tests {
     }
 }
 
-/// Tests that need a live `DuckDB`.
-#[cfg(all(test, feature = "_duckdb-testing"))]
-mod live_tests;
+

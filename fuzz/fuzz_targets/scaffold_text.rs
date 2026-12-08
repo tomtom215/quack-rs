@@ -5,8 +5,8 @@
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use quack_rs::scaffold::{generate_scaffold, ScaffoldConfig};
-use quack_rs::validate::description_yml::parse_description_yml;
+use quack_rs_tools::scaffold::{generate_scaffold, ScaffoldConfig};
+use quack_rs_tools::validate::description_yml::parse_description_yml;
 
 fuzz_target!(|data: &[u8]| {
     let Ok(text) = std::str::from_utf8(data) else {

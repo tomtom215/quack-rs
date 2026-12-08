@@ -14,6 +14,7 @@
 name = "quack-rs-book-doctest"
 version = "0.0.0"
 edition = "2021"
+rust-version = "1.88.0"
 publish = false
 build = "build.rs"
 
@@ -22,15 +23,17 @@ path = "src/lib.rs"
 test = false
 
 [dependencies]
-quack-rs = { path = "../..", features = ["duckdb-1-5-4", "bundled-test-prebuilt"] }
+quack-rs = { path = "../..", features = ["duckdb-2-0"] }
+quack-rs-tools = { path = "../../crates/quack-rs-tools", features = ["duckdb-2-0", "bundled-test-prebuilt"] }
 libduckdb-sys = { version = ">=1.4.4, <1.20100", default-features = false, features = ["loadable-extension"] }
 
 [dev-dependencies]
 proptest = "1"
 
 [workspace]
+resolver = "3"
 
 [package.metadata.cargo-machete]
 # Used by the doctests that build.rs generates from the book and README, which
 # cargo-machete does not read.
-ignored = ["libduckdb-sys", "proptest", "quack-rs"]
+ignored = ["libduckdb-sys", "proptest", "quack-rs", "quack-rs-tools"]

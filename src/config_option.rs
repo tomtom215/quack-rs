@@ -161,8 +161,15 @@ impl ConfigOptionBuilder {
         self
     }
 
+    /// Runs every completeness and type validation check that does not require
+    /// a live `DuckDB` connection.
+    pub fn validate_offline(&self) -> Result<(), ExtensionError> {
+        self.check_parts()?;
+        self.check_types(LogicalType::check_slot_offline)
+    }
+
     /// The checks that need no `DuckDB` call: a concrete option type and a
-    /// default value. [`MockRegistrar`][crate::testing::MockRegistrar] runs
+    /// default value. `MockRegistrar` (in `quack-rs-tools`) runs
     /// them too.
     pub(crate) fn check_parts(&self) -> Result<(), ExtensionError> {
         let name = self.name.to_string_lossy();

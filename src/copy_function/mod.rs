@@ -347,9 +347,15 @@ impl CopyFunctionBuilder {
         unsafe { self.extra_info(data, Some(destroy)) }
     }
 
+    /// Runs every completeness validation check that does not require
+    /// a live `DuckDB` connection.
+    pub fn validate_offline(&self) -> Result<(), ExtensionError> {
+        self.check_parts()
+    }
+
     /// The completeness checks that need no `DuckDB` call: all of bind, sink
     /// and finalize for `COPY ... TO`, or a `copy_from` for `COPY ... FROM`,
-    /// or both. [`MockRegistrar`][crate::testing::MockRegistrar] runs them
+    /// or both. `MockRegistrar` (in `quack-rs-tools`) runs them
     /// too.
     pub(crate) fn check_parts(&self) -> Result<(), ExtensionError> {
         let writer_parts = [

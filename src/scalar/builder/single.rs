@@ -25,7 +25,7 @@ use libduckdb_sys::{
 use crate::error::ExtensionError;
 use crate::types::logical_type::SlotCheck;
 use crate::types::{LogicalType, NullHandling, TypeId};
-use crate::validate::validate_function_name;
+use crate::sql_ident::validate_function_name;
 
 /// The scalar function bind callback signature (`DuckDB` 1.5.0+).
 ///
@@ -183,7 +183,7 @@ impl ScalarFunctionBuilder {
 
     /// Returns the function name.
     ///
-    /// Useful for introspection and for [`MockRegistrar`][crate::testing::MockRegistrar].
+    /// Useful for introspection and for `MockRegistrar` (in `quack-rs-tools`).
     pub fn name(&self) -> &str {
         self.name.to_str().unwrap_or("")
     }
@@ -378,8 +378,38 @@ impl ScalarFunctionBuilder {
     /// the diagnostic names the offending slot instead of surfacing as an
     /// opaque `duckdb_register_scalar_function failed`. See
     /// `TypeId::is_composite`.
+    /// Returns the simple [`TypeId`] parameters added via [`param`][Self::param].
+    ///
+    /// Useful for offline signature inspection (e.g., `MockRegistrar`).
+    #[must_use]
+    pub fn params(&self) -> &[TypeId] {
+        &self.params
+    }
+
+    /// Returns the simple [`TypeId`] return type set via [`returns`][Self::returns], if any.
+    #[must_use]
+    pub const fn return_type(&self) -> Option<TypeId> {
+        self.return_type
+    }
+
+    /// Returns `true` if a variadic argument type was configured.
+    #[must_use]
+    pub const fn is_varargs(&self) -> bool {
+        self.varargs.is_some()
+    }
+
+    /// Runs every completeness and type validation check that does not require
+    /// a live `DuckDB` connection.
+    ///
+    /// Used by `MockRegistrar` (in `quack-rs-tools`) and useful for offline
+    /// unit tests.
+    pub fn validate_offline(&self) -> Result<(), ExtensionError> {
+        self.check_parts()?;
+        self.check_types(LogicalType::check_slot_offline)
+    }
+
     /// The completeness checks that need no `DuckDB` call: a return type and
-    /// a function callback. [`MockRegistrar`][crate::testing::MockRegistrar]
+    /// a function callback. `MockRegistrar` (in `quack-rs-tools`)
     /// runs them too, so a builder it accepts is not refused at `LOAD` for a
     /// missing part.
     pub(crate) fn check_parts(&self) -> Result<(), ExtensionError> {

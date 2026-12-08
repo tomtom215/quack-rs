@@ -11,7 +11,7 @@
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use quack_rs::validate::{
+use quack_rs_tools::validate::{
     validate_extension_name, validate_extension_version, validate_function_name, validate_platform,
     validate_semver, validate_spdx_license,
 };

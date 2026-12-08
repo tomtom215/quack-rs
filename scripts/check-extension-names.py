@@ -66,7 +66,7 @@ def read_with_retry(url: str, timeout: int, attempts: int = 3) -> bytes:
 
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-NAMES_RS = REPO_ROOT / "src" / "validate" / "extension_name.rs"
+NAMES_RS = REPO_ROOT / "crates" / "quack-rs-tools" / "src" / "validate" / "extension_name.rs"
 
 RAW = "https://raw.githubusercontent.com"
 DUCKDB = RAW + "/duckdb/duckdb/{ref}/"
