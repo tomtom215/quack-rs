@@ -120,11 +120,31 @@ impl<'stmt> PendingResult<'stmt> {
 
     /// Checks the current [`PendingState`] without executing any additional
     /// task work.
+    ///
+    /// On `DuckDB` 1.x (`pending-c.cpp`), `duckdb_pending_execute_check_state`
+    /// omitted `PendingExecutionResult::EXECUTION_FINISHED` from its `switch`,
+    /// returning `DUCKDB_PENDING_ERROR` if background workers finished the
+    /// query before `check_state()` ran (fixed in `DuckDB` 2.0). When
+    /// `check_state()` reports `DUCKDB_PENDING_ERROR` on `DuckDB` `< 2.0`, we
+    /// confirm via `duckdb_pending_execute_task` — which short-circuits with
+    /// zero work on `HasError()` and maps `EXECUTION_FINISHED` accurately to
+    /// [`PendingState::Ready`].
     #[must_use]
     pub fn check_state(&self) -> PendingState {
         // SAFETY: `self.pending` is valid for the lifetime of `self`.
         let raw = unsafe { duckdb_pending_execute_check_state(self.pending) };
-        PendingState::from_raw(raw).unwrap_or(PendingState::Error)
+        let state = PendingState::from_raw(raw).unwrap_or(PendingState::Error);
+        if state == PendingState::Error
+            && !self.pending.is_null()
+            && !crate::value::temporal_checks::engine_is_2_0_or_later()
+        {
+            // SAFETY: `self.pending` is valid and either already errored
+            // (`HasError()` short-circuits immediately) or already finished
+            // (`EXECUTION_FINISHED`, zero remaining tasks to run).
+            let confirmed = unsafe { duckdb_pending_execute_task(self.pending) };
+            return PendingState::from_raw(confirmed).unwrap_or(PendingState::Error);
+        }
+        state
     }
 
     /// Returns the error message attached to this pending result, if any.
