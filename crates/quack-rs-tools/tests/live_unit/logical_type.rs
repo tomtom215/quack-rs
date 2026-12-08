@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
-use quack_rs::types::{LogicalType, TypeId, MAX_UNION_MEMBERS};
+use quack_rs::types::logical_type::MAX_UNION_MEMBERS;
+use quack_rs::types::{LogicalType, TypeId};
 use quack_rs_tools::testing::InMemoryDb;
 
 #[test]

@@ -2061,7 +2061,7 @@ jobs:
       # requires the job to notice). A two-frame stack is useless for
       # attributing a leak to a missing destructor; 30 is enough to name the
       # quack-rs frame.
-      LSAN_OPTIONS: "suppressions=lsan-suppressions.txt:print_suppressions=0:malloc_context_size=30"
+      LSAN_OPTIONS: "suppressions=${{ github.workspace }}/lsan-suppressions.txt:print_suppressions=0:malloc_context_size=30"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
