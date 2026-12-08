@@ -19,7 +19,7 @@ use quack_rs::instance_cache::InstanceCache;
 # fn demo() -> Result<(), quack_rs::error::ExtensionError> {
 let cache = InstanceCache::new();
 
-// Returns a duckdb_database the caller OWNS and must close with duckdb_close.
+// Returns an OwnedDatabase RAII handle (automatically closed on drop).
 let db = cache.get_or_create(c"analytics.db", None)?;
 # let _ = db;
 # Ok(())
@@ -40,9 +40,9 @@ use quack_rs::config::DbConfig;
 
 # fn demo() -> Result<(), quack_rs::error::ExtensionError> {
 let cache = InstanceCache::new();
-let config = DbConfig::new()?;
+let mut config = DbConfig::new()?;
 // configure `config` as needed...
-let db = cache.get_or_create(c"analytics.db", Some(&config))?;
+let db = cache.get_or_create(c"analytics.db", Some(&mut config))?;
 # let _ = db;
 # Ok(())
 # }
@@ -56,7 +56,7 @@ let db = cache.get_or_create(c"analytics.db", Some(&config))?;
 | `get_or_create(path, config)` | Open `path`, creating the instance if needed |
 | `as_raw()` | The raw `duckdb_instance_cache` handle |
 
-`get_or_create` returns `Result<duckdb_database, `[`ExtensionError`]`>`; on failure
+`get_or_create` returns `Result<OwnedDatabase, `[`ExtensionError`]`>`; on failure
 the error carries DuckDB's message.
 
 ## Threads
@@ -71,9 +71,9 @@ retry.
 
 ## Ownership
 
-`InstanceCache` is RAII and destroys the cache on drop. The `duckdb_database`
-returned by `get_or_create` is, however, **owned by the caller**: close it with
-`duckdb_close` when finished. The cache holds only a weak reference to each
+`InstanceCache` is RAII and destroys the cache on drop. The `OwnedDatabase`
+returned by `get_or_create` is also RAII and closes its database handle on drop
+(or via `OwnedDatabase::into_raw` if you need manual ownership). The cache holds only a weak reference to each
 instance. An instance stays alive while at least one handle opened through the
 cache is open, and a handle stays valid after the cache itself is dropped. Once
 the last handle is closed, the next `get_or_create` for that path creates a

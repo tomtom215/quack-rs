@@ -114,9 +114,32 @@ impl<'con> ProfilingInfo<'con> {
     /// Retrieves a single profiling metric by `key` (e.g., `c"OPERATOR_TYPE"`
     /// on `DuckDB` 1.x or `c"type"` on `DuckDB` 2.0+, `c"OPERATOR_TIMING"`,
     /// `c"CPU_TIME"`), or `None` if the metric is not present on this node.
+    ///
+    /// # Safety against `DuckDB` 1.x C++ exception aborts
+    ///
+    /// On `DuckDB` 1.x (`profiling_info-c.cpp`), `duckdb_profiling_info_get_value`
+    /// converts `key` via `EnumUtil::FromString<MetricType>` without a `try/catch`
+    /// block and throws a C++ exception across `extern "C"` (aborting the process)
+    /// for any unknown key. Before `DuckDB` 2.0, this wrapper first checks whether
+    /// `key` appears (case-insensitively) in [`Self::metrics`] and returns `None`
+    /// without invoking the throwing lookup if it does not.
     #[must_use]
     pub fn value(&self, key: &CStr) -> Option<Value> {
-        // SAFETY: `self.info` is valid for `'con`; `key` is NUL-terminated.
+        if !crate::value::temporal_checks::engine_is_2_0_or_later() {
+            let metrics = self.metrics()?;
+            let present = (0..metrics.map_len()).any(|i| {
+                metrics
+                    .map_key(i)
+                    .and_then(|k| k.as_str().ok())
+                    .is_some_and(|k| metric_key_matches(&k, key))
+            });
+            if !present {
+                return None;
+            }
+        }
+        // SAFETY: `self.info` is valid for `'con`; `key` is NUL-terminated and
+        // (on DuckDB 1.x) verified present in `metrics`, so
+        // `duckdb_profiling_info_get_value` cannot throw on an unknown enum name.
         // DuckDB returns null or an owned `duckdb_value`.
         let raw = unsafe { duckdb_profiling_info_get_value(self.info, key.as_ptr()) };
         if raw.is_null() {
@@ -177,6 +200,12 @@ impl<'con> ProfilingInfo<'con> {
     }
 }
 
+fn metric_key_matches(candidate: &str, wanted: &CStr) -> bool {
+    wanted
+        .to_str()
+        .is_ok_and(|key| candidate.eq_ignore_ascii_case(key))
+}
+
 impl core::fmt::Debug for ProfilingInfo<'_> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("ProfilingInfo")
@@ -195,5 +224,15 @@ mod tests {
         assert!(unsafe { ProfilingInfo::from_raw(std::ptr::null_mut()) }.is_none());
         // SAFETY: null connection returns `None` without calling FFI.
         assert!(unsafe { ProfilingInfo::from_raw_connection(std::ptr::null_mut()) }.is_none());
+    }
+
+    #[test]
+    fn metric_key_matches_is_ascii_case_insensitive_and_rejects_invalid_utf8() {
+        assert!(metric_key_matches("OPERATOR_TYPE", c"OPERATOR_TYPE"));
+        assert!(metric_key_matches("OPERATOR_TYPE", c"operator_type"));
+        assert!(!metric_key_matches("OPERATOR_TYPE", c"type"));
+        assert!(!metric_key_matches("OPERATOR_TYPE", c""));
+        let non_utf8 = CStr::from_bytes_with_nul(&[0xff, 0]).expect("valid CStr");
+        assert!(!metric_key_matches("OPERATOR_TYPE", non_utf8));
     }
 }

@@ -276,7 +276,10 @@ progress (`-1.0` was read throughout one query on 1.5.6 where 2.0.0 reported
 use std::sync::mpsc::{channel, RecvTimeoutError};
 use std::time::Duration;
 
-fn query_with_timeout(con: &OwnedConnection, sql: &str) -> Result<QueryResult, ExtensionError> {
+fn query_with_timeout<'c>(
+    con: &'c OwnedConnection,
+    sql: &str,
+) -> Result<QueryResult<'c>, ExtensionError> {
     let watchdog = con.interrupt_handle();
     let (done, finished) = channel::<()>();
     std::thread::scope(|scope| {

@@ -85,7 +85,7 @@ impl CastGuard {
 
 /// Returns `true` if the running `DuckDB` engine is version `2.0.0` or newer.
 #[inline]
-pub(super) fn engine_is_2_0_or_later() -> bool {
+pub fn engine_is_2_0_or_later() -> bool {
     crate::abi::cached_engine_version().is_some_and(|v| v >= (2, 0, 0))
 }
 
