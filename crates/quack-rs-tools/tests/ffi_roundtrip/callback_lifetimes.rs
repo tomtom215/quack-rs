@@ -11,6 +11,9 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 fn isolated(case: &str) {
+    // Backtraces can fill a pipe before the child exits. Keep stderr available
+    // even when the timeout kills a child during a callback.
+    let stderr = tempfile::NamedTempFile::new().unwrap();
     let mut child = Command::new(std::env::current_exe().unwrap())
         .args([
             "--exact",
@@ -20,32 +23,36 @@ fn isolated(case: &str) {
         ])
         .env("QUACK_CALLBACK_PROBE", case)
         .stdout(Stdio::null())
-        .stderr(Stdio::piped())
+        .stderr(stderr.reopen().unwrap())
         .spawn()
         .unwrap();
     let start = Instant::now();
     let timeout = Duration::from_secs(if case == "direct" { 5 } else { 60 });
-    while child.try_wait().unwrap().is_none() {
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break Some(status);
+        }
         if start.elapsed() >= timeout {
             child.kill().unwrap();
-            let output = child.wait_with_output().unwrap();
-            let log = String::from_utf8_lossy(&output.stderr);
-            assert!(
-                case == "direct"
-                    && log.contains("entered callback")
-                    && !log.contains("returned from SQL"),
-                "{case} timed out: {log}"
-            );
-            return;
+            child.wait().unwrap();
+            break None;
         }
         std::thread::sleep(Duration::from_millis(20));
-    }
-    let output = child.wait_with_output().unwrap();
-    let log = String::from_utf8_lossy(&output.stderr);
+    };
+    let bytes = std::fs::read(stderr.path()).unwrap();
+    let log = String::from_utf8_lossy(&bytes);
+    let Some(status) = status else {
+        assert!(
+            case == "direct"
+                && log.contains("entered callback")
+                && !log.contains("returned from SQL"),
+            "{case} timed out: {log}"
+        );
+        return;
+    };
     assert!(
-        output.status.success() && log.contains("probe complete"),
-        "{case}: {} {log}",
-        output.status
+        status.success() && log.contains("probe complete"),
+        "{case}: {status} {log}"
     );
     assert_ne!(
         case, "direct",

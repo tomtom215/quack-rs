@@ -900,21 +900,27 @@ macro_rules! cast_callback_result {
                 $output: ::libduckdb_sys::duckdb_vector,
             ) -> $ret $body
             let outcome = ::std::panic::catch_unwind(::std::panic::AssertUnwindSafe(|| {
-                // Keep user Display and Drop inside the same unwind boundary.
-                __quack_rs_body($info, $count, $input, $output).map_err(|err| {
-                    let text = ::std::string::ToString::to_string(&err);
-                    if text.is_empty() {
-                        ::std::borrow::ToOwned::to_owned(
-                            $crate::callback::CAST_FAILED_WITHOUT_MESSAGE,
-                        )
-                    } else {
-                        $crate::callback::message_to_c_string(&text)
+                // Drop the user error at the end of the match, before building
+                // the return value. If Drop panics, the local text is unwound.
+                // A CString already moved into the return slot would leak.
+                let text;
+                match __quack_rs_body($info, $count, $input, $output) {
+                    ::std::result::Result::Ok(()) => return ::std::option::Option::None,
+                    ::std::result::Result::Err(err) => {
+                        text = ::std::string::ToString::to_string(&err);
                     }
+                }
+                ::std::option::Option::Some(if text.is_empty() {
+                    ::std::borrow::ToOwned::to_owned(
+                        $crate::callback::CAST_FAILED_WITHOUT_MESSAGE,
+                    )
+                } else {
+                    $crate::callback::message_to_c_string(&text)
                 })
             }));
             let c_msg = match outcome {
-                ::std::result::Result::Ok(::std::result::Result::Ok(())) => return true,
-                ::std::result::Result::Ok(::std::result::Result::Err(message)) => message,
+                ::std::result::Result::Ok(::std::option::Option::None) => return true,
+                ::std::result::Result::Ok(::std::option::Option::Some(message)) => message,
                 ::std::result::Result::Err(panic) => $crate::callback::panic_c_message(panic),
             };
             // SAFETY: `info` is the pointer DuckDB passed in.
