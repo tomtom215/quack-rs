@@ -42,6 +42,11 @@ fn claim_v2_engine(cell: &AtomicUsize, slot0: usize) -> bool {
 
 /// Initialises the `DuckDB` C API v2 dispatch table and runs `register`.
 ///
+/// The loader enforces the exact release stamp. `api_version` selects the
+/// table from that host. An interior NUL stops initialization before
+/// `get_api`, so only the loader can report the missing initialization.
+/// A second engine image receives an error through its own table.
+///
 /// Safety and error-reporting invariants (`duckdb_extension_v2.h`):
 ///
 /// 1. Validates `input`, `input.extension`, `input.context`, and `api_version`
@@ -67,7 +72,7 @@ pub unsafe fn init_extension_v2<F>(
 ) where
     F: FnOnce(ExtensionHandle<'_>, ContextHandle<'_>) -> Result<(), V2Error>,
 {
-    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+    let _ = crate::callback::catch_ffi_panic(|| {
         if input.is_null() {
             return;
         }
@@ -102,15 +107,17 @@ pub unsafe fn init_extension_v2<F>(
                     unsafe { load_v2_table(table) };
                     true
                 } else {
+                    // SAFETY: get_api succeeded for this caller. Its error
+                    // handle belongs to this table, never the published one.
+                    unsafe { super::ffi::refuse_second_image(table, inp.err) };
                     false
                 }
             }
         };
 
         if !init_ok {
-            // Do NOT touch `*inp.err`: if `get_api` failed, DuckDB already
-            // recorded the error and the V2 dispatch table is not guaranteed to
-            // be populated for this engine.
+            // Either get_api recorded its own failure or we already reported
+            // the mismatch through the caller's table.
             return;
         }
 
@@ -141,7 +148,7 @@ pub unsafe fn init_extension_v2<F>(
                 }
             }
         }
-    }));
+    });
 }
 
 /// Generates the `DuckDB` C API v2 entry point `<name>_init_c_api_v2`.
@@ -269,6 +276,69 @@ mod tests {
         let s = unsafe { super::super::str::v2_str_to_string(*text) };
         LAST_TEXT.with(|t| *t.borrow_mut() = Some(s));
         DUCKDB_V2_ERROR::DUCKDB_V2_ERROR_NONE
+    }
+
+    unsafe extern "C" fn second_set_text(
+        _info: duckdb_v2_error_info_handle,
+        text: *const duckdb_v2_str,
+    ) -> DUCKDB_V2_ERROR {
+        // SAFETY: the caller keeps the borrowed error text live for this call.
+        let message = unsafe { super::super::str::v2_str_to_string(*text) };
+        LAST_TEXT.with(|t| *t.borrow_mut() = Some(format!("second: {message}")));
+        DUCKDB_V2_ERROR::DUCKDB_V2_ERROR_NONE
+    }
+
+    #[test]
+    fn second_image_uses_its_own_error_slot_and_leaves_dispatch_intact() {
+        let mut first = [std::ptr::null::<()>(); 552];
+        first[0] = mock_set_text as *const ();
+        first[SLOT_ERROR_INFO_SET_CODE] = mock_set_code as *const ();
+        first[SLOT_ERROR_INFO_SET_TEXT] = mock_set_text as *const ();
+        let mut second = first;
+        second[0] = second_set_text as *const ();
+        second[SLOT_ERROR_INFO_SET_TEXT] = second_set_text as *const ();
+        let _guard = DispatchTestGuard::lock_and_install(&first);
+        let mut ctx = ffi::_duckdb_v2_context {
+            internal_ptr: std::ptr::null_mut(),
+        };
+        let mut err = ffi::_duckdb_v2_error_info {
+            internal_ptr: std::ptr::null_mut(),
+        };
+        let mut handle = &raw mut err;
+        let mut marker = 0u8;
+        let mut input = duckdb_v2_extension_input {
+            get_api: Some(mock_get_api),
+            extension: (&raw mut marker).cast(),
+            context: &raw mut ctx,
+            err: &raw mut handle,
+        };
+        let mut calls = 0;
+        for table in [&first, &first, &second] {
+            MOCK_TABLE_PTR.with(|c| c.set(table.as_ptr().cast()));
+            // SAFETY: the mock table and borrowed handles outlive registration.
+            unsafe {
+                init_extension_v2(&raw mut input, DUCKDB_V2_API_VERSION, |_, _| {
+                    calls += 1;
+                    Ok(())
+                });
+            }
+        }
+        V2_ENGINE_IDENTITY.store(0, Ordering::Release);
+        assert_eq!(calls, 2);
+        assert_eq!(
+            LAST_CODE.with(Cell::get),
+            Some(DUCKDB_V2_ERROR::DUCKDB_V2_ERROR_API)
+        );
+        LAST_TEXT.with(|t| {
+            assert!(t
+                .borrow()
+                .as_deref()
+                .unwrap()
+                .starts_with("second: quack-rs v2"));
+        });
+        // SAFETY: the guard keeps the original dispatch and mock slot live.
+        unsafe { write_load_error(input.err, DUCKDB_V2_ERROR::DUCKDB_V2_ERROR_API, "first") };
+        LAST_TEXT.with(|t| assert_eq!(t.borrow().as_deref(), Some("first")));
     }
 
     #[test]

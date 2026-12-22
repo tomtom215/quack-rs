@@ -211,6 +211,14 @@ fn process_salt() -> usize {
 /// 506–510). Until `DuckDB` fixes the stopped scan, prefer a state that owns
 /// no heap memory and is small enough to be stored inline.
 ///
+/// An initializer failure can also skip cleanup. With 64 distinct ungrouped
+/// aggregates and a panic in initializer 38, `DuckDB` 2.0.1 skipped all 37
+/// completed states even after database shutdown. The grouped control and
+/// both 1.5.6 cases dropped each completed state once (upstream report 38).
+/// Keep `Default` infallible and validate configuration before registration.
+/// The SDK cannot reclaim earlier slots on its own. They belong to `DuckDB`,
+/// which may still call their destructors.
+///
 /// # States `DuckDB` never initialised
 ///
 /// When a `state_init` call fails — a panicking `T::default()`, or an

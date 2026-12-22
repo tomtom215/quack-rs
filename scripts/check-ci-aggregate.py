@@ -42,6 +42,7 @@ import sys
 from pathlib import Path
 
 CI = Path(__file__).resolve().parent.parent / ".github" / "workflows" / "ci.yml"
+COVERAGE = CI.parent / "coverage.yml"
 README = CI.parent / "README.md"
 AGGREGATE = "ci-ok"
 
@@ -182,11 +183,14 @@ def readme_errors(jobs: dict[str, dict]) -> list[str]:
     return errors
 
 
-def bundled_cache_errors(jobs: dict[str, dict]) -> list[str]:
+def bundled_cache_errors(jobs: dict[str, dict], names: tuple[str, ...]) -> list[str]:
     """A cached Cargo fingerprint can outlive the extracted DuckDB headers."""
     errors = []
-    for job in ("test-bundled", "test-bundled-duckdb-2-0"):
-        lines = jobs.get(job, {}).get("lines", [])
+    for job in names:
+        if job not in jobs:
+            errors.append(f"{job}: missing bundled job, update the target cache check")
+            continue
+        lines = jobs[job]["lines"]
         for step in re.split(r"^      - ", "\n".join(lines), flags=re.MULTILINE):
             if re.search(r"^ *uses:\s+Swatinem/rust-cache@", step, re.MULTILINE):
                 if not re.search(r"""^          cache-targets:\s+(['"]?)false\1 *(?:#.*)?$""", step, re.MULTILINE):
@@ -226,7 +230,10 @@ def main() -> int:
     for job in sorted(needs - set(jobs)):
         print(f"error: `{AGGREGATE}`.needs names `{job}`, which is not a job")
         failed = True
-    for message in bundled_cache_errors(jobs) + readme_errors(jobs):
+    coverage = parse_jobs(COVERAGE.read_text(encoding="utf-8"))
+    cache_errors = bundled_cache_errors(jobs, ("test-bundled", "test-bundled-duckdb-2-0"))
+    cache_errors += bundled_cache_errors(coverage, ("coverage",))
+    for message in cache_errors + readme_errors(jobs):
         print(f"error: {message}")
         failed = True
     for message in safety_errors(aggregate_block(text)):

@@ -92,6 +92,14 @@ struct Fixture {
 
 impl Fixture {
     fn open() -> Self {
+        let fx = Self::open_without_extensions();
+        install_extensions_once(fx.con());
+        fx
+    }
+
+    // Child processes do not share the install guard. Callback probes need
+    // only core SQL, so avoid racing installs or timing out on a download.
+    fn open_without_extensions() -> Self {
         // Populates the loadable-extension dispatch table from the linked DuckDB.
         let dispatch = InMemoryDb::open().expect("initialise the DuckDB C API dispatch table");
         let mut db: libduckdb_sys::duckdb_database = std::ptr::null_mut();
@@ -109,7 +117,6 @@ impl Fixture {
                 "duckdb_connect"
             );
         }
-        install_extensions_once(con);
         Self {
             db,
             con,
@@ -6354,3 +6361,7 @@ mod database_task_profiling;
 #[cfg(feature = "duckdb-1-5")]
 #[path = "ffi_roundtrip/log_storage_and_config_logical.rs"]
 mod log_storage_and_config_logical;
+
+#[cfg(panic = "unwind")]
+#[path = "ffi_roundtrip/callback_lifetimes.rs"]
+mod callback_lifetimes;

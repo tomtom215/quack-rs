@@ -638,9 +638,14 @@ runs this build.
 
 ## L20: `duckdb_register_log_storage` frees the extra data twice when the name is taken
 
-**Status**: Documented. quack-rs does not wrap the log-storage functions because of it.
-This is a DuckDB defect, present since 1.5.0 and still on `main` (2026-10-30), not a
-quack-rs one.
+**Status**: `LogStorageBuilder` pins the callback through registration and wrapper
+destruction. Its registry frees the callback once even on duplicate registration.
+
+**Callback re-entry**. Keep SQL on the logging database outside the handler.
+On 1.5.6 and 2.0.1 even another connection to that database hung past a
+five-second cutoff. A separate database completed the control. Use a bounded
+queue with `try_send` and consume owned messages after the statement returns.
+Filter consumer events or disable logging before running consumer SQL.
 
 **Symptom**: registering a log storage under a name that is already taken returns
 `DuckDBError`, and the extra-data destructor you gave DuckDB has already run. The
@@ -1226,7 +1231,7 @@ inherits are the ones it asks DuckDB to apply.
 | L17: `COPY … FROM` reader declares columns | Prevented (typed) / Documented | Read the target's columns; declare none |
 | L18: `LIST` reserve moves nested buffers | Documented | Fetch writers again after each reserve |
 | L19: constant addresses as identities | Fixed | `FfiState` salts its tag with a hash of `TypeId` |
-| L20: log-storage registration frees its extra data twice | DuckDB defect; not wrapped | Do not call `duckdb_register_log_storage` with a name that can exist |
+| L20: log-storage registration frees its extra data twice | Protected by `LogStorageBuilder` | Use the builder and defer same-database SQL until after the callback |
 | L21: a claimed chunk row is published unwritten | Documented | Claim a row only when you will write it |
 | P1: lib name mismatch | Scaffold | Set `[lib] name` in `Cargo.toml` |
 | P2: API version string | Constant | Use `DUCKDB_API_VERSION` |
