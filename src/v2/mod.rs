@@ -14,6 +14,11 @@
 //! `--abi-type C_STRUCT_UNSTABLE --duckdb-version v2.0.1` (pinned to the exact
 //! `DuckDB` release they were compiled against).
 //!
+//! The loader checks the release stamp and supplies the table via `get_api`.
+//! The requested API string is not a release check. The SDK performs no
+//! independent release comparison. Static linking supplies no table and
+//! [`crate::static_extension_descriptor!`] refuses it at registration.
+//!
 //! This module is completely opt-in behind `capi-v2-unstable`, additive with
 //! `--all-features`, and adds zero overhead when disabled. Extensions seeking
 //! cross-release portability across `DuckDB` 1.5.6 and 2.0.x should continue

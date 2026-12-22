@@ -260,6 +260,37 @@ pub(super) unsafe fn slot0_addr(table: *const c_void) -> usize {
     slot0.addr()
 }
 
+/// Reports an identity mismatch without publishing any slot from this image.
+///
+/// # Safety
+///
+/// `table` must be the successful result of this caller's `get_api`, and
+/// `err` its borrowed error slot. Neither may be retained.
+pub(super) unsafe fn refuse_second_image(
+    table: *const c_void,
+    err: *mut duckdb_v2_error_info_handle,
+) {
+    type SetCode =
+        unsafe extern "C" fn(duckdb_v2_error_info_handle, DUCKDB_V2_ERROR) -> DUCKDB_V2_ERROR;
+    type SetText =
+        unsafe extern "C" fn(duckdb_v2_error_info_handle, *const duckdb_v2_str) -> DUCKDB_V2_ERROR;
+    // SAFETY: the caller supplies the live host slot and matching table.
+    // Slots 57 and 58 have the signatures above in duckdb_extension_v2.h.
+    unsafe {
+        if err.is_null() || (*err).is_null() {
+            return;
+        }
+        let slots = table.cast::<*const ()>();
+        let set_code = slots.add(SLOT_ERROR_INFO_SET_CODE).cast::<SetCode>().read();
+        let set_text = slots.add(SLOT_ERROR_INFO_SET_TEXT).cast::<SetText>().read();
+        let text = super::v2_str_from_rust(
+            "quack-rs v2 is already bound to a different DuckDB library image",
+        );
+        set_code(*err, DUCKDB_V2_ERROR::DUCKDB_V2_ERROR_API);
+        set_text(*err, &raw const text);
+    }
+}
+
 /// Copies a single function pointer from slot `slot` of `table` into `target`
 /// when non-null.
 ///
