@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Query appenders discard failed row batches before destruction can replay them on DuckDB 1.5.x. Earlier successful flushes and sequence advances are unaffected.
+- Prepared statements reject out-of-range bind indices before they invalidate statement metadata.
+- `Value::display_string` returns `None` for an incomplete quoted SQL literal cut short by a NUL, including nested strings.
+- SQL macros accept dollar signs in identifiers and UTF-8 dollar tags. Both constructors reject duplicate parameter names ignoring ASCII case.
+
+### Added
+
+- `SecretEntry::try_with_scopes` rejects mixed global and explicit scopes. Existing `with_scopes` callers retain empty-string filtering.
+
 ## [0.21.0] - 2026-12-08
 
 ### Summary & Breaking-Changes Migration Guide
