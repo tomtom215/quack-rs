@@ -21,7 +21,9 @@ impl Appender {
     /// Returns an [`AppendError`] if the flush fails — a constraint violation,
     /// typically. On failure every buffered row is invalidated: up to `DuckDB`
     /// 1.5.x they stay buffered and, with `duckdb-1-5`, can be discarded with
-    /// `clear`; from 2.0.0 `DuckDB` discards them itself. Also an error when
+    /// `clear`. Query appenders created by `for_query` discard a failed
+    /// batch at a row boundary to avoid replay on drop. From 2.0.0 `DuckDB`
+    /// discards it itself. Also an error when
     /// the appender is closed or poisoned, or a row is in progress. On 2.0.0
     /// the flush also fails, losing the buffered rows, while a streaming
     /// result is open on the appender's connection (see the
@@ -30,7 +32,23 @@ impl Appender {
         self.usable()?;
         // SAFETY: self.handle is valid.
         let state = unsafe { duckdb_appender_flush(self.handle) };
-        self.flushed(state)
+        let result = self.flushed(state);
+        #[cfg(feature = "duckdb-1-5")]
+        if result.is_err() && self.query_batch && self.column.get() == 0 {
+            self.discard_failed_batch();
+        }
+        result
+    }
+
+    // Native destroy calls Close again. On 1.5.x a failed flush leaves the
+    // batch queued. Only clear after copying the original error, and leave
+    // the wrapper's error tracking intact. Clear itself is best effort.
+    #[cfg(feature = "duckdb-1-5")]
+    pub(super) fn discard_failed_batch(&self) {
+        // SAFETY: the handle is live until destroy.
+        if unsafe { duckdb_appender_clear(self.handle) } == libduckdb_sys::DuckDBSuccess {
+            self.buffered.set(0);
+        }
     }
 
     /// Flushes, closes, and destroys the appender, consuming `self` (`ACID-D1`).
@@ -57,7 +75,10 @@ impl Appender {
     /// Returns an [`AppendError`] if the final flush fails, or — instead of
     /// `DuckDB`'s silent success — when a row is unfinished or the appender is
     /// poisoned. In all cases the underlying C handle is destroyed once before
-    /// returning so `Drop` is a no-op.
+    /// returning so `Drop` is a no-op. With `duckdb-1-5`, a failed native
+    /// close clears the batch before destruction to prevent an implicit
+    /// second flush. This cannot undo earlier flushes. If clearing fails or
+    /// is unavailable, check the destination before retrying.
     pub fn close(mut self) -> Result<(), AppendError> {
         let outcome = match self.lifecycle.get() {
             Lifecycle::Closed => Ok(()),
@@ -69,6 +90,10 @@ impl Appender {
                 self.flushed(state)
             }
         };
+        #[cfg(feature = "duckdb-1-5")]
+        if outcome.is_err() && !self.handle.is_null() {
+            self.discard_failed_batch();
+        }
         self.lifecycle.set(Lifecycle::Closed);
         if !self.handle.is_null() {
             // Destroy the handle once here and null it out so `Drop` will never

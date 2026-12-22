@@ -39,6 +39,75 @@ mod for_query {
 
     use super::{count, Fixture};
 
+    #[test]
+    fn failed_query_close_does_not_retry_during_destroy() {
+        check_failed_batch(false);
+    }
+
+    #[test]
+    fn failed_query_flush_does_not_retry_on_drop() {
+        check_failed_batch(true);
+    }
+
+    fn check_failed_batch(flush_first: bool) {
+        let fx = Fixture::open();
+        fx.query("CREATE TABLE aq(a INTEGER)");
+        fx.query("CREATE SEQUENCE attempts");
+        let append = |flush| {
+            // SAFETY: the fixture owns the open connection for both attempts.
+            let app = unsafe {
+                Appender::for_query(
+                    fx.con(),
+                    "INSERT INTO aq SELECT CASE WHEN nextval('attempts') = 1 THEN error('first attempt') ELSE col1 END FROM appended_data",
+                    &[LogicalType::new(TypeId::Integer)], None, None,
+                )
+            }.expect("create query appender");
+            app.row(|row| row.append_i32(5)).expect("buffer one row");
+            if flush {
+                app.flush()
+            } else {
+                app.close()
+            }
+        };
+        let err = append(flush_first).expect_err("first flush fails");
+        assert!(err.to_string().contains("first attempt"), "{err}");
+        assert_eq!(count(&fx, "SELECT count(*) FROM aq"), Some(0));
+        assert_eq!(count(&fx, "SELECT currval('attempts')"), Some(1));
+        append(false).expect("explicit retry");
+        assert_eq!(count(&fx, "SELECT count(*) FROM aq WHERE a = 5"), Some(1));
+        assert_eq!(count(&fx, "SELECT currval('attempts')"), Some(2));
+    }
+
+    #[test]
+    fn failed_query_auto_flush_discards_only_the_failed_batch() {
+        let fx = Fixture::open();
+        fx.query("CREATE TABLE aq(a BIGINT)");
+        fx.query("CREATE SEQUENCE attempts");
+        // SAFETY: the fixture owns the connection until the appender closes.
+        let app = unsafe {
+            Appender::for_query(
+                fx.con(),
+                "INSERT INTO aq SELECT CASE WHEN nextval('attempts') = 1
+                    THEN error('first batch') ELSE count(*) END FROM appended_data",
+                &[LogicalType::new(TypeId::Integer)],
+                None,
+                None,
+            )
+        }
+        .expect("create query appender");
+        for _ in 1..204_800 {
+            app.row(|row| row.append_i32(5)).expect("buffer");
+        }
+        let err = app
+            .row(|row| row.append_i32(5))
+            .expect_err("automatic flush");
+        assert!(err.to_string().contains("first batch"), "{err}");
+        app.row(|row| row.append_i32(6)).expect("new batch");
+        app.close().expect("flush the new batch only");
+        assert_eq!(count(&fx, "SELECT a FROM aq"), Some(1));
+        assert_eq!(count(&fx, "SELECT currval('attempts')"), Some(2));
+    }
+
     fn types() -> [LogicalType; 2] {
         [
             LogicalType::new(TypeId::Integer),

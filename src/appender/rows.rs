@@ -135,7 +135,8 @@ impl Appender {
     /// the appender is closed or poisoned. Also when the automatic flush
     /// `DuckDB` runs every 204,800 rows fails — a constraint violation in any
     /// buffered row. The row has then ended and the appender stays usable.
-    /// Up to `DuckDB` 1.5.x the rows that failed stay buffered: the next flush
+    /// Query appenders created by `for_query` discard a failed batch.
+    /// For ordinary appenders up to 1.5.x the rows stay buffered: the next flush
     /// reports the same error until `clear` (`duckdb-1-5`) discards them. From
     /// 2.0.0 a failed flush discards every buffered row itself, so the next
     /// flush writes only the rows appended after it.
@@ -155,6 +156,10 @@ impl Appender {
         if result.is_ok() || self.column.get() == self.column_count() {
             self.column.set(0);
             self.buffered.set(self.buffered.get().saturating_add(1));
+            #[cfg(feature = "duckdb-1-5")]
+            if result.is_err() && self.query_batch {
+                self.discard_failed_batch();
+            }
         }
         result
     }
