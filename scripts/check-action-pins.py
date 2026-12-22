@@ -7,7 +7,7 @@ Every remote `uses:` in .github/workflows/ names its action by full commit SHA,
 with the release (or branch) in a trailing comment:
 `Swatinem/rust-cache@d1527c8f... # v2.9.3`. Dependabot moves those together.
 The scaffold carries its own copies of the same pins in
-src/scaffold/templates_ci.rs, for the workflows it generates for an extension,
+crates/quack-rs-tools/src/scaffold/templates_ci.rs, for the workflows it generates for an extension,
 and Dependabot never sees them: when it bumped this repository's actions
 (#145), the generated workflows would have kept the old commits with no test
 failing (DEPS-15). This fails when
@@ -15,7 +15,7 @@ failing (DEPS-15). This fails when
 * a remote `uses:` is not pinned to a 40-hex commit;
 * two uses of one action repository name different commits, or comments with
   a different first word (`# v2.9.2` beside `# v2.9.3`);
-* a pin in src/scaffold/templates_ci.rs names an action repository this
+* a pin in crates/quack-rs-tools/src/scaffold/templates_ci.rs names an action repository this
   repository's workflows use, at another commit or with another version;
 * a workflow names a floating runner image (`ubuntu-latest`, `macos-latest`,
   `windows-latest`): GitHub moves those labels (`macos-latest` and
@@ -32,10 +32,12 @@ listed, not compared.
 
 Usage:
     python3 scripts/check-action-pins.py
+    python3 scripts/check-action-pins.py --sync  # copy agreed workflow pins into the scaffold
 """
 
 from __future__ import annotations
 
+import argparse
 import re
 import sys
 from pathlib import Path
@@ -67,7 +69,11 @@ def version_of(comment: str | None) -> str:
 
 
 def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--sync", action="store_true", help="update shared scaffold pins from consistent workflows")
+    args = parser.parse_args()
     problems: list[str] = []
+    edits: list[tuple[int, int, str]] = []
     # repo -> {(sha, version): [where, ...]}
     pins: dict[str, dict[tuple[str, str], list[str]]] = {}
     count = 0
@@ -116,6 +122,12 @@ def main() -> int:
         if len(variants) == 1:
             (want_sha, want_ver), _ = next(iter(variants.items()))
             if (sha, ver) != (want_sha, want_ver):
+                if args.sync and re.fullmatch(r"[A-Za-z0-9._/-]+", want_ver):
+                    # Keep the scaffold action path, including any subdirectory.
+                    end = m.end("comment") if m.group("comment") is not None else m.end("ref")
+                    edits.append((m.start("ref"), end, f"{want_sha} # {want_ver}"))
+                    compared.append(repo)
+                    continue
                 problems.append(
                     f"{where} pins {repo}@{sha[:12]} # {ver}; the workflows use "
                     f"{want_sha[:12]} # {want_ver}: update the scaffold's pin to `{repo}@{want_sha} # {want_ver}`"
@@ -127,6 +139,11 @@ def main() -> int:
         print(f"error: {problem}")
     if problems:
         return 1
+    if edits:
+        for start, end, replacement in reversed(edits):
+            template_text = template_text[:start] + replacement + template_text[end:]
+        TEMPLATES.write_text(template_text, encoding="utf-8")
+        print(f"Updated {len(edits)} scaffold pin(s) in {TEMPLATES.relative_to(ROOT)}")
     print(
         f"{count} workflow `uses:` pin {len(pins)} action repositories, one commit each; "
         f"the scaffold's pins agree: {', '.join(compared)}"

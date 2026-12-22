@@ -175,6 +175,11 @@ jobs:
           toolchain: 1.99.1
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
+          # A restored build record can skip header extraction after rust-cache
+          # removes target/duckdb-sources. Keep registry downloads only, as in
+          # test-bundled-duckdb-2-0. Rotate the key to exclude older targets.
+          key: bundled-registry-only-v1
+          cache-targets: "false"
           save-if: ${{ github.ref == 'refs/heads/main' }}
       # --no-fail-fast: cargo otherwise stops at the first failing test
       # binary, hiding failures in the ones after it.
@@ -763,8 +768,7 @@ jobs:
       # `run:` block as an opaque string. See scripts/check-workflow-expressions.py.
       - name: Workflow files contain no invalid expressions
         run: scripts/check-workflow-expressions.py
-      # `ci-ok` is the one check branch protection should require (not yet
-      # required on `main`; AUDIT.md section 16); it is only as good as its `needs`.
+      # The required check on main must cover every blocking job.
       - name: The ci-ok job waits on every blocking job
         run: scripts/check-ci-aggregate.py
       # The six upstream-comparison steps run through this wrapper; a mapping
@@ -782,10 +786,12 @@ jobs:
       - name: Workflows use the pinned Rust toolchain
         run: python3 scripts/check-toolchain-pin.py
       # One commit per action across the workflows, and the same commits in the
-      # workflows the scaffold generates (src/scaffold/templates_ci.rs), which
+      # workflows the tools crate generates (templates_ci.rs), which
       # Dependabot does not update.
       - name: Action pins agree, here and in the scaffold's templates
         run: python3 scripts/check-action-pins.py
+      - name: Exercise cache and action pin regressions
+        run: python3 scripts/test-ci-guards.py
       # LESSONS.md (long form) and the book's pitfall page (condensed form) are two
       # hand-kept copies; they must list the same pitfalls with the same titles.
       - name: LESSONS.md and the book describe the same pitfalls
@@ -946,7 +952,7 @@ jobs:
         run: |
           SO="examples/hello-ext/target/release/libhello_ext.so"
           if [ ! -f "$SO" ]; then echo "No libhello_ext.so found"; exit 1; fi
-          nm -D "$SO" | grep -q 'T hello_ext_init_c_api' || {
+          nm -D "$SO" | grep 'T hello_ext_init_c_api' >/dev/null || {
             echo "ERROR: entry point symbol hello_ext_init_c_api not found in $SO"
             nm -D "$SO" | head -20
             exit 1
@@ -957,7 +963,7 @@ jobs:
         run: |
           DYLIB="examples/hello-ext/target/release/libhello_ext.dylib"
           if [ ! -f "$DYLIB" ]; then echo "No libhello_ext.dylib found"; exit 1; fi
-          nm -g "$DYLIB" | grep -q '_hello_ext_init_c_api' || {
+          nm -g "$DYLIB" | grep '_hello_ext_init_c_api' >/dev/null || {
             echo "ERROR: entry point symbol _hello_ext_init_c_api not found in $DYLIB"
             nm -g "$DYLIB" | head -20
             exit 1
@@ -2269,7 +2275,7 @@ jobs:
             # gitignored: keeping a growing corpus in the history would add a
             # megabyte per PR for no review value.
             mkdir -p "fuzz/corpus/$target"
-            cp -r "fuzz/seeds/$target/." "fuzz/corpus/$target/"
+            cp -R "fuzz/seeds/$target/." "fuzz/corpus/$target/"
             cargo +nightly fuzz run --fuzz-dir fuzz "$target" -- \
               -max_total_time="$FUZZ_SECONDS" -rss_limit_mb=4096
             echo "::endgroup::"
@@ -2294,7 +2300,7 @@ jobs:
           for target in value_render; do
             echo "::group::$target"
             mkdir -p "fuzz/corpus/$target"
-            cp -r "fuzz/seeds/$target/." "fuzz/corpus/$target/"
+            cp -R "fuzz/seeds/$target/." "fuzz/corpus/$target/"
             cargo +nightly fuzz run --fuzz-dir fuzz --features live "$target" -- \
               -max_total_time="$FUZZ_SECONDS" -rss_limit_mb=4096
             echo "::endgroup::"
@@ -2340,7 +2346,7 @@ jobs:
           # SC2129 ("group these redirects") is style, not a defect.
           ./actionlint -color -ignore 'SC2129'
 
-  # The one check branch protection should require. Every blocking job is in
+  # The required check on main. Every blocking job is in
   # `needs` (scripts/check-ci-aggregate.py, run by the `doc` job, fails when one
   # is missing), so adding or renaming a job never silently drops it from the
   # required set. `if: always()` makes this run, and fail, when a dependency
