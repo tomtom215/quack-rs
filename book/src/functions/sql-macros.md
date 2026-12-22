@@ -169,6 +169,11 @@ Macro names are validated with
 [`validate_function_name`](https://docs.rs/quack-rs-tools/latest/quack_rs_tools/validate/function_name/fn.validate_function_name.html),
 the same rules as function names, and parameter names with
 [`validate_parameter_name`](https://docs.rs/quack-rs-tools/latest/quack_rs_tools/validate/function_name/fn.validate_parameter_name.html).
+Both constructors reject duplicate parameter names, including `x` and `X`.
+The scalar parenthesis check recognizes dollar-quoted strings and dollar
+signs within identifiers. Table macros take a query and skip that expression
+check. Only use trusted SQL for either body.
+
 A name must:
 
 - start with an ASCII letter or underscore, followed by ASCII letters, digits or
