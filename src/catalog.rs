@@ -218,7 +218,9 @@ pub struct CatalogEntry {
 impl CatalogEntry {
     /// Look up a catalog entry by type, schema, and name.
     ///
-    /// Returns `Ok(None)` if no such entry exists.
+    /// Returns `Ok(None)` if no such entry exists. Table and view lookups
+    /// share a namespace. Either request can return either kind, so compare
+    /// [`Self::entry_type`] with the requested kind when it matters.
     ///
     /// # Errors
     ///
@@ -324,9 +326,8 @@ impl CatalogEntry {
 
     /// Returns the type of this catalog entry, as it was at lookup time.
     ///
-    /// A lookup for [`CatalogEntryType::Table`] also finds a view of that name
-    /// (`DuckDB` resolves both through the same table-or-view lookup), so
-    /// check this when the difference matters.
+    /// A table lookup can find a view and a view lookup can find a table.
+    /// Check this when the difference matters.
     #[must_use]
     pub const fn entry_type(&self) -> CatalogEntryType {
         self.entry_type

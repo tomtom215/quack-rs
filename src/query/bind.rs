@@ -23,7 +23,7 @@ impl PreparedStatement<'_> {
     pub fn bind_i64(&self, index: usize, value: i64) -> Result<(), ExtensionError> {
         // SAFETY: `self.statement` is valid for this value's lifetime.
         self.check(
-            unsafe { duckdb_bind_int64(self.statement, index as idx_t, value) },
+            unsafe { duckdb_bind_int64(self.statement, self.bind_index(index)?, value) },
             index,
         )
     }
@@ -36,7 +36,7 @@ impl PreparedStatement<'_> {
     pub fn bind_f64(&self, index: usize, value: f64) -> Result<(), ExtensionError> {
         // SAFETY: `self.statement` is valid for this value's lifetime.
         self.check(
-            unsafe { duckdb_bind_double(self.statement, index as idx_t, value) },
+            unsafe { duckdb_bind_double(self.statement, self.bind_index(index)?, value) },
             index,
         )
     }
@@ -49,7 +49,7 @@ impl PreparedStatement<'_> {
     pub fn bind_bool(&self, index: usize, value: bool) -> Result<(), ExtensionError> {
         // SAFETY: `self.statement` is valid for this value's lifetime.
         self.check(
-            unsafe { duckdb_bind_boolean(self.statement, index as idx_t, value) },
+            unsafe { duckdb_bind_boolean(self.statement, self.bind_index(index)?, value) },
             index,
         )
     }
@@ -70,7 +70,7 @@ impl PreparedStatement<'_> {
         let state = unsafe {
             duckdb_bind_varchar_length(
                 self.statement,
-                index as idx_t,
+                self.bind_index(index)?,
                 value.as_ptr().cast::<std::os::raw::c_char>(),
                 idx_t::try_from(value.len()).unwrap_or(idx_t::MAX),
             )
@@ -90,7 +90,7 @@ impl PreparedStatement<'_> {
         let state = unsafe {
             duckdb_bind_blob(
                 self.statement,
-                index as idx_t,
+                self.bind_index(index)?,
                 value.as_ptr().cast::<std::os::raw::c_void>(),
                 idx_t::try_from(value.len()).unwrap_or(idx_t::MAX),
             )
@@ -106,7 +106,7 @@ impl PreparedStatement<'_> {
     pub fn bind_null(&self, index: usize) -> Result<(), ExtensionError> {
         // SAFETY: `self.statement` is valid for this value's lifetime.
         self.check(
-            unsafe { duckdb_bind_null(self.statement, index as idx_t) },
+            unsafe { duckdb_bind_null(self.statement, self.bind_index(index)?) },
             index,
         )
     }
@@ -119,7 +119,9 @@ impl PreparedStatement<'_> {
     pub fn bind_i8(&self, index: usize, value: i8) -> Result<(), ExtensionError> {
         // SAFETY: `self.statement` is valid for this value's lifetime.
         self.check(
-            unsafe { libduckdb_sys::duckdb_bind_int8(self.statement, index as idx_t, value) },
+            unsafe {
+                libduckdb_sys::duckdb_bind_int8(self.statement, self.bind_index(index)?, value)
+            },
             index,
         )
     }
@@ -132,7 +134,9 @@ impl PreparedStatement<'_> {
     pub fn bind_i16(&self, index: usize, value: i16) -> Result<(), ExtensionError> {
         // SAFETY: `self.statement` is valid for this value's lifetime.
         self.check(
-            unsafe { libduckdb_sys::duckdb_bind_int16(self.statement, index as idx_t, value) },
+            unsafe {
+                libduckdb_sys::duckdb_bind_int16(self.statement, self.bind_index(index)?, value)
+            },
             index,
         )
     }
@@ -145,7 +149,9 @@ impl PreparedStatement<'_> {
     pub fn bind_i32(&self, index: usize, value: i32) -> Result<(), ExtensionError> {
         // SAFETY: `self.statement` is valid for this value's lifetime.
         self.check(
-            unsafe { libduckdb_sys::duckdb_bind_int32(self.statement, index as idx_t, value) },
+            unsafe {
+                libduckdb_sys::duckdb_bind_int32(self.statement, self.bind_index(index)?, value)
+            },
             index,
         )
     }
@@ -158,7 +164,9 @@ impl PreparedStatement<'_> {
     pub fn bind_u8(&self, index: usize, value: u8) -> Result<(), ExtensionError> {
         // SAFETY: `self.statement` is valid for this value's lifetime.
         self.check(
-            unsafe { libduckdb_sys::duckdb_bind_uint8(self.statement, index as idx_t, value) },
+            unsafe {
+                libduckdb_sys::duckdb_bind_uint8(self.statement, self.bind_index(index)?, value)
+            },
             index,
         )
     }
@@ -171,7 +179,9 @@ impl PreparedStatement<'_> {
     pub fn bind_u16(&self, index: usize, value: u16) -> Result<(), ExtensionError> {
         // SAFETY: `self.statement` is valid for this value's lifetime.
         self.check(
-            unsafe { libduckdb_sys::duckdb_bind_uint16(self.statement, index as idx_t, value) },
+            unsafe {
+                libduckdb_sys::duckdb_bind_uint16(self.statement, self.bind_index(index)?, value)
+            },
             index,
         )
     }
@@ -184,7 +194,9 @@ impl PreparedStatement<'_> {
     pub fn bind_u32(&self, index: usize, value: u32) -> Result<(), ExtensionError> {
         // SAFETY: `self.statement` is valid for this value's lifetime.
         self.check(
-            unsafe { libduckdb_sys::duckdb_bind_uint32(self.statement, index as idx_t, value) },
+            unsafe {
+                libduckdb_sys::duckdb_bind_uint32(self.statement, self.bind_index(index)?, value)
+            },
             index,
         )
     }
@@ -197,7 +209,9 @@ impl PreparedStatement<'_> {
     pub fn bind_u64(&self, index: usize, value: u64) -> Result<(), ExtensionError> {
         // SAFETY: `self.statement` is valid for this value's lifetime.
         self.check(
-            unsafe { libduckdb_sys::duckdb_bind_uint64(self.statement, index as idx_t, value) },
+            unsafe {
+                libduckdb_sys::duckdb_bind_uint64(self.statement, self.bind_index(index)?, value)
+            },
             index,
         )
     }
@@ -210,7 +224,9 @@ impl PreparedStatement<'_> {
     pub fn bind_f32(&self, index: usize, value: f32) -> Result<(), ExtensionError> {
         // SAFETY: `self.statement` is valid for this value's lifetime.
         self.check(
-            unsafe { libduckdb_sys::duckdb_bind_float(self.statement, index as idx_t, value) },
+            unsafe {
+                libduckdb_sys::duckdb_bind_float(self.statement, self.bind_index(index)?, value)
+            },
             index,
         )
     }
@@ -224,7 +240,9 @@ impl PreparedStatement<'_> {
         let raw = crate::value::hugeint_from_i128(value);
         // SAFETY: `self.statement` is valid for this value's lifetime.
         self.check(
-            unsafe { libduckdb_sys::duckdb_bind_hugeint(self.statement, index as idx_t, raw) },
+            unsafe {
+                libduckdb_sys::duckdb_bind_hugeint(self.statement, self.bind_index(index)?, raw)
+            },
             index,
         )
     }
@@ -238,7 +256,9 @@ impl PreparedStatement<'_> {
         let raw = crate::value::uhugeint_from_u128(value);
         // SAFETY: `self.statement` is valid for this value's lifetime.
         self.check(
-            unsafe { libduckdb_sys::duckdb_bind_uhugeint(self.statement, index as idx_t, raw) },
+            unsafe {
+                libduckdb_sys::duckdb_bind_uhugeint(self.statement, self.bind_index(index)?, raw)
+            },
             index,
         )
     }
@@ -272,7 +292,9 @@ impl PreparedStatement<'_> {
         // SAFETY: `self.statement` is valid for this value's lifetime, and the
         // decimal was validated above so `Value::DECIMAL` cannot throw.
         self.check(
-            unsafe { libduckdb_sys::duckdb_bind_decimal(self.statement, index as idx_t, raw) },
+            unsafe {
+                libduckdb_sys::duckdb_bind_decimal(self.statement, self.bind_index(index)?, raw)
+            },
             index,
         )
     }
@@ -293,7 +315,7 @@ impl PreparedStatement<'_> {
             unsafe {
                 libduckdb_sys::duckdb_bind_date(
                     self.statement,
-                    index as idx_t,
+                    self.bind_index(index)?,
                     libduckdb_sys::duckdb_date { days },
                 )
             },
@@ -322,7 +344,7 @@ impl PreparedStatement<'_> {
             unsafe {
                 libduckdb_sys::duckdb_bind_time(
                     self.statement,
-                    index as idx_t,
+                    self.bind_index(index)?,
                     libduckdb_sys::duckdb_time { micros },
                 )
             },
@@ -351,7 +373,7 @@ impl PreparedStatement<'_> {
             unsafe {
                 libduckdb_sys::duckdb_bind_timestamp(
                     self.statement,
-                    index as idx_t,
+                    self.bind_index(index)?,
                     libduckdb_sys::duckdb_timestamp { micros },
                 )
             },
@@ -379,7 +401,7 @@ impl PreparedStatement<'_> {
             unsafe {
                 libduckdb_sys::duckdb_bind_timestamp_tz(
                     self.statement,
-                    index as idx_t,
+                    self.bind_index(index)?,
                     libduckdb_sys::duckdb_timestamp { micros },
                 )
             },
@@ -402,7 +424,7 @@ impl PreparedStatement<'_> {
             unsafe {
                 libduckdb_sys::duckdb_bind_interval(
                     self.statement,
-                    index as idx_t,
+                    self.bind_index(index)?,
                     libduckdb_sys::duckdb_interval {
                         months: value.months,
                         days: value.days,
@@ -453,10 +475,24 @@ impl PreparedStatement<'_> {
         // `value` outlives the call (DuckDB copies it).
         self.check(
             unsafe {
-                libduckdb_sys::duckdb_bind_value(self.statement, index as idx_t, value.as_raw())
+                libduckdb_sys::duckdb_bind_value(
+                    self.statement,
+                    self.bind_index(index)?,
+                    value.as_raw(),
+                )
             },
             index,
         )
+    }
+
+    // An out-of-range native bind sets duckdb_prepare_error permanently,
+    // hiding valid metadata even after the statement executes successfully.
+    fn bind_index(&self, index: usize) -> Result<idx_t, ExtensionError> {
+        let count = self.parameter_count();
+        if index == 0 || index > count {
+            return Err(bind_error(index, count));
+        }
+        Ok(index as idx_t)
     }
 
     fn check(
@@ -467,12 +503,15 @@ impl PreparedStatement<'_> {
         if state == DuckDBSuccess {
             Ok(())
         } else {
-            Err(ExtensionError::new(format!(
-                "failed to bind parameter {index} (statement has {} parameter(s))",
-                self.parameter_count()
-            )))
+            Err(bind_error(index, self.parameter_count()))
         }
     }
+}
+
+fn bind_error(index: usize, count: usize) -> ExtensionError {
+    ExtensionError::new(format!(
+        "failed to bind parameter {index} (statement has {count} parameter(s))"
+    ))
 }
 
 /// Refuses a 64-bit temporal payload outside the range `DuckDB` can render,

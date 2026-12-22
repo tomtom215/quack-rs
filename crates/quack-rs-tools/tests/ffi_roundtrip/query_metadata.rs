@@ -25,6 +25,41 @@ fn engine_at_least(version: (u64, u64, u64)) -> bool {
 }
 
 #[test]
+fn invalid_bind_indices_preserve_metadata_and_bindings() {
+    let fx = Fixture::open();
+    let con = owned(&fx);
+    let stmt = con.prepare("SELECT ?::BIGINT AS x").expect("prepare");
+    stmt.bind_i64(1, 42).expect("bind");
+    for index in [0, 2, usize::MAX] {
+        assert!(stmt.bind_i64(index, 7).is_err());
+        assert!(stmt.bind_str(index, "x").is_err());
+        assert!(stmt.bind_null(index).is_err());
+        assert!(stmt
+            .bind_value(index, &quack_rs::value::Value::bigint(7))
+            .is_err());
+        assert_eq!(stmt.statement_type(), StatementType::Select);
+        #[cfg(feature = "duckdb-1-5")]
+        assert_eq!(stmt.columns().expect("columns")[0].0, "x");
+    }
+    let mut result = stmt.execute().expect("original binding still works");
+    let chunk = result.next_chunk().expect("fetch").expect("one row");
+    // SAFETY: one BIGINT column and one row.
+    assert_eq!(unsafe { chunk.reader(0).read_i64(0) }, 42);
+    assert_eq!(stmt.statement_type(), StatementType::Select);
+}
+
+#[test]
+fn dynamic_pivot_uses_the_engine_statement_count() {
+    let fx = Fixture::open();
+    let con = owned(&fx);
+    let sql = "PIVOT (VALUES ('a',1),('b',2)) t(k,v) ON k USING sum(v)";
+    con.query(sql).expect("regular query");
+    let single = engine_at_least((2, 0, 0));
+    assert_eq!(con.query_one(sql).is_ok(), single);
+    assert_eq!(con.prepare(sql).is_ok(), single);
+}
+
+#[test]
 fn prepared_statements_and_results_report_their_statement_type() {
     let fx = Fixture::open();
     let con = owned(&fx);

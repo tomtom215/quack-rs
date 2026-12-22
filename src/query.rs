@@ -268,6 +268,10 @@ pub unsafe fn execute(con: duckdb_connection, sql: &str) -> Result<u64, Extensio
 /// anything** — preventing `DuckDB` 2.0's partial-execution behaviour on
 /// malformed multi-statement scripts.
 ///
+/// The count is after parser expansion. A dynamic `PIVOT` without an
+/// explicit `IN` list can expand to two statements on `DuckDB` 1.5.6.
+/// Specify the columns explicitly when a single statement is required.
+///
 /// # Errors
 ///
 /// Returns [`ExtensionError`] if `sql` contains an interior NUL byte, fails to
@@ -394,7 +398,8 @@ pub struct PreparedStatement<'con> {
 /// Prepares `sql` on `con`.
 ///
 /// `sql` must hold exactly one statement; unlike [`query`], a string with
-/// several is an error.
+/// several is an error. This includes parser-generated statements, such
+/// as the extra statement for a dynamic `PIVOT` on `DuckDB` 1.5.6.
 ///
 /// # Errors
 ///
