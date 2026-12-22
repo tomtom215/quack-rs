@@ -380,6 +380,65 @@ mod cast_extra_info {
 
 // ─── SQL macros: quoted identifiers ──────────────────────────────────────────
 
+#[test]
+fn dollar_tags_and_dollars_in_identifiers_register() {
+    use quack_rs::sql_macro::SqlMacro;
+
+    let fx = Fixture::open();
+    for (body, expected) in [
+        ("$abc$)$abc$", ")"),
+        ("$é$)$é$", ")"),
+        ("(SELECT a$b$c FROM (SELECT 42 AS a$b$c))", "42"),
+        ("(SELECT a$$c FROM (SELECT 42 AS a$$c))", "42"),
+    ] {
+        let m = SqlMacro::scalar("dollar_case", &[], body).expect("valid macro");
+        // SAFETY: the fixture keeps the connection open.
+        unsafe { m.register(fx.con()) }.expect("register");
+        // SAFETY: the result is a single VARCHAR.
+        assert_eq!(
+            fx.scalar("SELECT dollar_case()::VARCHAR", |r, i| unsafe {
+                r.read_str(i).to_owned()
+            })
+            .as_deref(),
+            Some(expected),
+            "{body}"
+        );
+    }
+}
+
+#[cfg(feature = "duckdb-1-5")]
+#[test]
+fn sql_literals_never_return_a_truncated_varchar() {
+    use quack_rs::types::{LogicalType, TypeId};
+    use quack_rs::value::Value;
+
+    let fx = Fixture::open();
+    let ty = LogicalType::new(TypeId::Varchar);
+    for text in ["a\0b", "\0abc", "abc\0", "a'\0b", "é\0😊"] {
+        let value = Value::varchar(text);
+        assert!(value.display_string().is_none());
+        let nested = Value::list_value(&ty, &[Value::varchar("ok"), value]).expect("list");
+        assert!(nested.display_string().is_none());
+    }
+    for text in ["abc", "a'b", "é😊", "a\"'b", ""] {
+        let value = Value::varchar(text);
+        let list = Value::list_value(&ty, &[Value::varchar(text)]).expect("list");
+        for literal in [
+            value.display_string().expect("literal"),
+            format!("({})[1]", list.display_string().expect("list")),
+        ] {
+            // SAFETY: both expressions return a single VARCHAR.
+            assert_eq!(
+                fx.scalar(&format!("SELECT {literal}"), |r, i| unsafe {
+                    r.read_str(i).to_owned()
+                })
+                .as_deref(),
+                Some(text)
+            );
+        }
+    }
+}
+
 /// `SqlMacro` now emits its name and parameters as quoted identifiers. That
 /// fixes keyword names (before the fix `CREATE OR REPLACE MACRO order(select)`
 /// was a parser error), and must not change how the macro is called: `DuckDB`
@@ -1657,6 +1716,18 @@ fn a_catalog_entry_keeps_its_name_after_the_table_is_dropped() {
     }
     .expect("lookup")
     .expect("the table exists");
+    // SAFETY: the same catalog and transaction are still active.
+    let by_view = unsafe {
+        catalog.get_entry(
+            ctx.as_raw(),
+            c"main",
+            c"a_rather_long_table_name_to_spot",
+            CatalogEntryType::View,
+        )
+    }
+    .expect("lookup")
+    .expect("shared table/view namespace");
+    assert_eq!(by_view.entry_type(), CatalogEntryType::Table);
     exec("COMMIT");
     exec("DROP TABLE a_rather_long_table_name_to_spot");
     exec("CREATE TABLE filler AS SELECT repeat('Z', 200) AS s FROM range(100)");

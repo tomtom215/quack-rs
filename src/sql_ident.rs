@@ -7,7 +7,7 @@
 //!
 //! A function name that needs quoting in SQL, or that cannot survive the trip
 //! through a C string, will fail at registration or produce a function nobody
-//! can call. This validator rejects those, and nothing else.
+//! can call. The SDK also limits names to 256 bytes of ASCII.
 //!
 //! # What it deliberately does not do
 //!

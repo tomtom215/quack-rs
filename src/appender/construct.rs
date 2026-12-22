@@ -124,7 +124,11 @@ impl Appender {
     /// `sql` until a flush runs it (`QueryAppender`'s constructor only stores
     /// it), so a query that does not parse or bind, like a constraint it
     /// violates, fails at [`flush`][Self::flush] or [`close`][Self::close],
-    /// and the rows buffered for it are lost as for any failed flush.
+    /// and the failed batch is discarded before destruction can replay it.
+    /// Earlier successful batches and side effects such as sequence advances
+    /// are not rolled back. Check the destination before retrying a batch.
+    /// A raw handle adopted with [`Self::from_raw`] has no query marker, so
+    /// explicitly clear it after a failed flush before dropping it.
     ///
     /// Requires `duckdb-1-5`: `duckdb_appender_create_query` sits in the
     /// unstable region of the C API struct.
@@ -235,7 +239,8 @@ impl Appender {
         };
         // As in `new`: on a failure after allocation DuckDB still hands out
         // the wrapper, so that its error is readable and it is destroyed.
-        let appender = Self::wrap(raw);
+        let mut appender = Self::wrap(raw);
+        appender.query_batch = true;
         if state == DuckDBSuccess {
             Ok(appender)
         } else if appender.handle.is_null() {

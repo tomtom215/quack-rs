@@ -289,8 +289,11 @@ pub struct SecretMetadata {
     pub scope_count: usize,
 }
 
-/// Checks whether `target` matches a single `scope` prefix using `DuckDB` 2.0.1
-/// strict host and path-boundary matching.
+/// Checks a literal target against the SDK's scope policy.
+///
+/// This can differ from `DuckDB`'s `which_secret` lookup. Canonicalize both
+/// inputs according to the consuming service before matching. This helper
+/// does not decode percent escapes, follow symlinks or resolve paths.
 ///
 /// Unlike naive `target.starts_with(scope)`:
 /// - An empty `scope` matches any `target` (global scope).
@@ -302,8 +305,8 @@ pub struct SecretMetadata {
 /// - For URI paths and filesystem paths, matching enforces a segment boundary —
 ///   `"s3://bucket/prod"` and `"/data/prod"` refuse `"s3://bucket/prod_evil"`
 ///   and `"/data/prod_evil"`.
-/// - Targets containing path-traversal segments (`..`) after a non-empty scope
-///   are rejected so a scoped credential cannot escape its prefix.
+/// - For non-empty scopes, literal `..` path segments are rejected.
+///   Encoded segments such as `%2e%2e` are ordinary text here.
 #[must_use]
 pub fn scope_matches(scope: &str, target: &str) -> bool {
     if scope.is_empty() {
@@ -458,8 +461,7 @@ impl SecretEntry {
         &self.scopes
     }
 
-    /// Returns `true` if this secret applies to `target` using `DuckDB` 2.0.1
-    /// strict host and path-boundary matching ([`scope_matches`]).
+    /// Tests the target using the SDK's [`scope_matches`] policy.
     ///
     /// An entry with no scopes attached applies globally and returns `true`.
     #[must_use]
@@ -513,8 +515,34 @@ impl SecretEntry {
         self
     }
 
+    /// Replaces the scopes, rejecting ambiguous global and scoped access.
+    ///
+    /// An empty collection or only empty strings means global access.
+    /// Use this method for scope lists read from configuration.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if an empty scope occurs alongside a non-empty one.
+    pub fn try_with_scopes<I, S>(self, scopes: I) -> Result<Self, ExtensionError>
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        let mut global = false;
+        let entry = self.with_scopes(scopes.into_iter().map(Into::into).inspect(|s: &String| {
+            global |= s.is_empty();
+        }));
+        if global && !entry.scopes.is_empty() {
+            return Err(ExtensionError::new(
+                "cannot mix global (empty) and non-empty secret scopes",
+            ));
+        }
+        Ok(entry)
+    }
+
     /// Sets multiple scopes for this secret entry, replacing and zeroizing any
-    /// previously attached scopes.
+    /// previously attached scopes. For compatibility, empty strings are
+    /// filtered out. Use [`Self::try_with_scopes`] to reject mixed lists.
     #[must_use]
     pub fn with_scopes<I, S>(mut self, scopes: I) -> Self
     where
@@ -534,7 +562,7 @@ impl SecretEntry {
         self
     }
 
-    /// Appends an additional scope prefix to this secret entry.
+    /// Appends a scope prefix. An empty string leaves the entry unchanged.
     #[must_use]
     pub fn add_scope(mut self, scope: impl Into<String>) -> Self {
         let scope = scope.into();
@@ -727,12 +755,12 @@ impl fmt::Display for SecretEntry {
     }
 }
 
-/// Trait for accessing `DuckDB`'s secrets management system.
+/// Credential storage supplied by the extension.
 ///
-/// Extensions implement this trait to provide a safe Rust interface over
-/// `DuckDB`'s native `CREATE SECRET` / `DROP SECRET` storage. A typical
-/// implementation wraps `DuckDB`'s C API or maintains an in-memory cache
-/// synchronized with the `DuckDB` catalog.
+/// The extension C API does not expose native secret storage. Use an
+/// extension-owned source for credentials. [`list_duckdb_secrets`] reads
+/// catalog metadata through SQL.
+///
 ///
 /// # Thread safety
 ///
@@ -1203,6 +1231,30 @@ mod tests {
             .add_scope("")
             .add_scope("s3://bucket-z/");
         assert_eq!(added.scopes(), &["s3://bucket-z/"]);
+    }
+
+    #[test]
+    fn checked_scopes_distinguish_global_and_scoped_entries() {
+        let new = || SecretEntry::new("demo", "s3");
+        let path = "s3://bucket/a";
+        for scopes in [["", path], [path, ""]] {
+            let err = new().try_with_scopes(scopes).unwrap_err();
+            assert!(err.as_str().contains("cannot mix"));
+            assert!(!err.as_str().contains(path));
+            assert_eq!(new().with_scopes(scopes).scopes(), &[path]);
+        }
+        for scopes in [vec![], vec![""], vec!["", ""]] {
+            let global = new().with_scope(path).try_with_scopes(scopes).unwrap();
+            assert!(global.matches_scope("s3://other"));
+        }
+        let scoped = new().try_with_scopes([path, "s3://second"]).unwrap();
+        assert!(scoped.matches_scope("s3://second/b"));
+        assert!(!scoped.matches_scope("s3://other"));
+        assert!(scoped.matches_scope("s3://BUCKET/a/b"));
+        assert!(scoped.matches_scope("s3://bucket/a?q"));
+        assert!(!scoped.matches_scope("s3://bucket/abc"));
+        assert!(scoped.matches_scope("s3://bucket/a/%2e%2e/b"));
+        assert!(!scoped.matches_scope("s3://bucket/a/../b"));
     }
 
     #[test]

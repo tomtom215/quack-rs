@@ -45,8 +45,8 @@ if !secrets.iter().any(|s| s.secret_type == "s3") {
 A single secret entry with metadata and key-value fields. Designed to minimize
 accidental credential leakage:
 
-- **`Debug` redacts field values and the scope** — field keys are shown, and
-  every value and a non-empty scope are replaced with `"[REDACTED]"`
+- **`Debug` redacts field values, provider and scopes** — field keys are shown, and
+  every value and any configured provider and scopes are replaced with `"[REDACTED]"`
 - **`Drop` zeroizes sensitive data** — every field key and value, the provider
   and the scope are overwritten with zeros using `std::ptr::write_volatile`
   before deallocation. This covers the buffers a `SecretEntry` owns, not a
@@ -123,17 +123,41 @@ keys.sort_unstable(); // the fields are a HashMap, so the order is unspecified
 assert_eq!(keys, ["access_key", "secret_key"]);
 ```
 
+## Choosing scopes
+
+Use `try_with_scopes` for configuration input. An empty list or only empty
+strings means global access. Mixing an empty string with a narrower prefix
+returns an error in either order. When migrating from `with_scopes`, which
+filters out empty strings, choose either global access or explicit prefixes.
+
+```rust
+use quack_rs::secrets::SecretEntry;
+
+let entry = SecretEntry::new("reports", "s3")
+    .try_with_scopes(["s3://bucket/team", "s3://bucket/shared"])?;
+assert!(entry.matches_scope("s3://BUCKET/team/file"));
+assert!(!entry.matches_scope("s3://bucket/team2/file"));
+# Ok::<_, quack_rs::error::ExtensionError>(())
+```
+
+The SDK compares URI authorities without regard to ASCII case and checks
+path boundaries. DuckDB 2.0.1's `which_secret` can disagree on host case,
+query suffixes and partial path segments. Canonicalize inputs using the
+destination service's rules first. The matcher treats percent escapes
+literally and cannot predict later decoding or filesystem resolution.
+
 ## Debug Output
 
-The `Debug` implementation redacts field values and the scope. For an entry
-with a scope and one field, `{:#?}` prints:
+The `Debug` implementation redacts field values, provider and scopes. For an entry
+with a provider, one scope and one field, `{:#?}` prints:
 
 ```text
 SecretEntry {
     name: "api_key",
     secret_type: "bearer",
-    provider: "config",
+    provider: "[REDACTED]",
     scope: "[REDACTED]",
+    scope_count: 1,
     fields: {
         "token": "[REDACTED]",
     },

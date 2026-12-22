@@ -190,6 +190,10 @@ impl Value {
     /// Use [`as_str`][Self::as_str] for a VARCHAR's contents. This is for
     /// diagnostics and error messages, where it works for any value type.
     ///
+    /// A NUL can terminate the C API string inside a quoted literal, even
+    /// in a nested value. Such incomplete output returns `None`. For SQL
+    /// parameters use [`crate::query::PreparedStatement::bind_str`] instead.
+    ///
     /// Returns `None` if the handle is null, the rendered text is not valid
     /// UTF-8, or the value is one `DuckDB` cannot render (see
     /// [`UNRENDERABLE`]).
@@ -208,6 +212,7 @@ impl Value {
         let result = unsafe { CStr::from_ptr(c_str) }
             .to_str()
             .ok()
+            .filter(|text| complete_sql_quotes(text))
             .map(str::to_owned);
         // SAFETY: c_str was allocated by DuckDB and must be freed with duckdb_free.
         unsafe { duckdb_free(c_str.cast()) };
@@ -328,6 +333,23 @@ pub const UNRENDERABLE: &str = "Value cannot be rendered: it holds a timestamp o
      which cannot be checked), and DuckDB's rendering would throw through the C API and abort \
      the process";
 
+// DuckDB's ToSQLString encloses VARCHAR payloads in single quotes and
+// doubles embedded quotes. Track both kinds of delimiters so an apostrophe
+// in a quoted type identifier cannot close a string (or vice versa). Doubled
+// delimiters toggle twice. This checks engine output, not arbitrary SQL.
+#[cfg(feature = "duckdb-1-5")]
+fn complete_sql_quotes(text: &str) -> bool {
+    let mut quote = None;
+    for byte in text.bytes() {
+        match quote {
+            Some(open) if byte == open => quote = None,
+            None if matches!(byte, b'\'' | b'"') => quote = Some(byte),
+            _ => {}
+        }
+    }
+    quote.is_none()
+}
+
 impl Drop for Value {
     fn drop(&mut self) {
         if !self.raw.is_null() {
@@ -362,6 +384,24 @@ impl core::fmt::Debug for Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "duckdb-1-5")]
+    #[test]
+    fn truncated_literals_are_detected_after_escaped_delimiters() {
+        for complete in [
+            "''",
+            "'a''b'",
+            "['a', 'b']",
+            "chr(0)",
+            r#"NULL::STRUCT("a'b" INT)"#,
+            r#"'a"b'"#,
+        ] {
+            assert!(super::complete_sql_quotes(complete), "{complete}");
+        }
+        for prefix in ["'", "'a''", "['a', 'b", r#"NULL::STRUCT("a'b"#] {
+            assert!(!super::complete_sql_quotes(prefix), "{prefix}");
+        }
+    }
 
     #[test]
     fn null_value_is_null() {

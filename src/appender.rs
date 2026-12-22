@@ -174,6 +174,9 @@ pub struct Appender {
     /// performed — what a poisoned appender loses.
     buffered: Cell<u64>,
     lifecycle: Cell<Lifecycle>,
+    /// Query batches can have non-repeatable effects on a second flush.
+    #[cfg(feature = "duckdb-1-5")]
+    query_batch: bool,
     /// Whether the most recent C API call on `self.handle` failed. Cleared on
     /// successful operations (`flush`, `clear`, appends) so stale `error_data`
     /// from an earlier recovered error is not reported afterwards.
@@ -291,6 +294,8 @@ impl Appender {
             column: Cell::new(0),
             buffered: Cell::new(0),
             lifecycle: Cell::new(Lifecycle::Open),
+            #[cfg(feature = "duckdb-1-5")]
+            query_batch: false,
             has_error: Cell::new(false),
         }
     }
@@ -302,6 +307,8 @@ impl Appender {
             column: Cell::new(0),
             buffered: Cell::new(0),
             lifecycle: Cell::new(Lifecycle::Open),
+            #[cfg(feature = "duckdb-1-5")]
+            query_batch: false,
             has_error: Cell::new(true),
         }
     }

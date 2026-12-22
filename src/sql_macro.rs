@@ -151,7 +151,7 @@ impl SqlMacro {
     ///
     /// # Errors
     ///
-    /// Returns [`ExtensionError`] if `name` or any parameter name is invalid, or
+    /// Returns [`ExtensionError`] for invalid names, duplicate parameters (ignoring ASCII case), or
     /// if `expression` contains an interior NUL byte. See
     /// [`validate_function_name`] for naming rules.
     ///
@@ -191,7 +191,7 @@ impl SqlMacro {
     ///
     /// # Errors
     ///
-    /// Returns [`ExtensionError`] if `name` or any parameter name is invalid, or
+    /// Returns [`ExtensionError`] for invalid names, duplicate parameters (ignoring ASCII case), or
     /// if `query` contains an interior NUL byte.
     ///
     /// # Example
@@ -375,6 +375,14 @@ fn validate_scalar_parens(expr: &str) -> Result<(), ExtensionError> {
                     .map_or(b.len(), |off| start + off);
             }
             b'/' if b.get(i + 1) == Some(&b'*') => i = skip_block_comment(b, i)?,
+            // DuckDB consumes '$' as part of an unquoted identifier once
+            // that token has started. Only a new token can open a literal.
+            c if identifier_start(c) => {
+                i += b[i..]
+                    .iter()
+                    .take_while(|&&c| identifier_start(c) || c.is_ascii_digit() || c == b'$')
+                    .count();
+            }
             b'$' => i = skip_dollar_quoted(b, i)?,
             b'(' => {
                 depth += 1;
@@ -481,22 +489,28 @@ fn skip_dollar_quoted(b: &[u8], start: usize) -> Result<usize, ExtensionError> {
         })
 }
 
+// The scanner accepts UTF-8 bytes in both unquoted identifiers and tags.
+const fn identifier_start(c: u8) -> bool {
+    c.is_ascii_alphabetic() || c == b'_' || !c.is_ascii()
+}
+
 /// Parses a PostgreSQL/`DuckDB` dollar-quote tag starting at `b[start] == b'$'`.
 ///
 /// Returns the index of the closing `$` if `b[start..]` begins with `$$` or
-/// `$[A-Za-z_][A-Za-z0-9_]*$`, or `None` for positional parameters like `$1`.
+/// a tag with an identifier start and optional letters or digits. A positional
+/// parameter like `$1` does not start a tag.
 fn parse_dollar_tag(b: &[u8], start: usize) -> Option<usize> {
     let rest = b.get(start + 1..)?;
     let &first = rest.first()?;
     if first == b'$' {
         return Some(start + 1);
     }
-    if !(first.is_ascii_alphabetic() || first == b'_') {
+    if !identifier_start(first) {
         return None;
     }
     let tail_len = rest[1..]
         .iter()
-        .take_while(|&&c| c.is_ascii_alphanumeric() || c == b'_')
+        .take_while(|&&c| identifier_start(c) || c.is_ascii_digit())
         .count();
     let close_off = 1 + tail_len;
     (rest.get(close_off) == Some(&b'$')).then_some(start + 1 + close_off)
@@ -509,8 +523,14 @@ fn validate_name_and_params(
     params: &[&str],
 ) -> Result<(String, Vec<String>), ExtensionError> {
     validate_function_name(name)?;
+    let mut seen = std::collections::HashSet::new();
     for &param in params {
         validate_parameter_name(param).map_err(|e| param_error(param, e.as_str()))?;
+        if !seen.insert(param.to_ascii_lowercase()) {
+            return Err(ExtensionError::new(format!(
+                "duplicate macro parameter '{param}'"
+            )));
+        }
     }
     Ok((
         name.to_owned(),
@@ -644,6 +664,16 @@ mod tests {
     // -----------------------------------------------------------------------
     // to_sql() — pure-Rust, no DuckDB connection needed
     // -----------------------------------------------------------------------
+
+    #[test]
+    fn duplicate_parameters_are_rejected_before_registration() {
+        for params in [["x", "x"], ["x", "X"]] {
+            assert!(SqlMacro::scalar("f", &params, "x").is_err());
+            assert!(SqlMacro::table("f", &params, "SELECT x").is_err());
+        }
+        assert!(SqlMacro::scalar("f", &["x", "y"], "x + y").is_ok());
+        assert!(SqlMacro::table("f", &["x", "y"], "SELECT x, y").is_ok());
+    }
 
     #[test]
     fn scalar_no_params_to_sql() {
@@ -916,6 +946,13 @@ mod tests {
         assert!(validate_scalar_parens(r#"""#).is_err());
 
         // Dollar-quoted strings and tag parsing.
+        assert!(validate_scalar_parens("a$b$c + a$$c").is_ok());
+        assert!(validate_scalar_parens("x4$tag$").is_ok());
+        assert!(validate_scalar_parens("name(a$b$c)").is_ok());
+        assert!(validate_scalar_parens("a + b)").is_err());
+        assert!(validate_scalar_parens("a$b$c )").is_err());
+        assert!(validate_scalar_parens("$é$)$é$").is_ok());
+        assert!(validate_scalar_parens("$é$)$e$").is_err());
         assert!(validate_scalar_parens("$").is_ok());
         assert!(validate_scalar_parens("$tag").is_ok());
         assert!(validate_scalar_parens("$tag )").is_err());
