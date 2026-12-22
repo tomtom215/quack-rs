@@ -48,6 +48,7 @@ Each entry is written so it can be copied into a DuckDB issue once reviewed.
 | 35 | Window frames with `EXCLUDE` never destroy the aggregate states of their second segment-tree part | C program, below | fixed in DuckDB 2.0.0 (`right_part->Destroy`); documented; small states stored inline |
 | 36 | `duckdb_prepare` frees the statement it already stored in `*out` when an allocation fails while it builds the parameter-name map | C program (fault injection), below | documented; nothing an extension can do |
 | 37 | A `COPY … FROM` reader that calls `duckdb_bind_add_result_column` widens the `INSERT`'s chunks past the table; an assertion build invalidates the database | C program, below | refused for typed readers; documented for raw ones |
+| 38 | Ungrouped aggregate initializer failure skips all destructors on 2.0.1 | C program, below | keep initialization infallible |
 
 ## Before filing
 
@@ -4231,3 +4232,79 @@ if the closure added a column. A raw `TableFunctionBuilder` bind is the
 caller's own callback; `CopyFunctionBuilder::copy_from` and
 `BindInfo::add_result_column` document the rule.
 `tests/ffi_roundtrip/copy_from_columns.rs` checks the refusal.
+
+## 38. Ungrouped aggregate initialization failure skips earlier destructors
+
+On Linux x86-64, run the following against each release's matching header
+and shared library with assertions enabled. For example, with `D` pointing
+at the unpacked libduckdb directory, run
+`cc -I"$D" init.c -L"$D" -lduckdb -o init && LD_LIBRARY_PATH="$D" ./init`.
+
+| Release | Initializer calls | State slots passed to destroy after shutdown |
+|---|---:|---:|
+| 1.4.4 | 38 | 64 |
+| 1.5.0 | 38 | 64 |
+| 1.5.6 | 38 | 64 |
+| 2.0.0 | 38 | 0 |
+| 2.0.1 | 38 | 0 |
+
+Expected each of the first 37 successfully initialized states to be destroyed
+once. The 1.x counts include uninitialized slots (report 10). The reproducer
+counts slots without reading them. No Rust panic or allocation is required.
+
+```c
+#include "duckdb.h"
+#include <assert.h>
+#include <stdio.h>
+#include <string.h>
+
+static unsigned started, destroyed;
+static idx_t bytes(duckdb_function_info f) { return 8; }
+static void init(duckdb_function_info f, duckdb_aggregate_state s) {
+    if (++started == 38)
+        duckdb_aggregate_function_set_error(f, "initializer 38");
+}
+static void destroy(duckdb_aggregate_state *s, idx_t n) { destroyed += n; }
+static void update(duckdb_function_info f, duckdb_data_chunk c, duckdb_aggregate_state *s) {}
+static void combine(duckdb_function_info f, duckdb_aggregate_state *a,
+                    duckdb_aggregate_state *b, idx_t n) {}
+static void finish(duckdb_function_info f, duckdb_aggregate_state *s,
+                   duckdb_vector v, idx_t n, idx_t offset) {}
+
+int main(void) {
+    duckdb_database db;
+    duckdb_connection con;
+    duckdb_result r;
+    assert(!duckdb_open(NULL, &db));
+    assert(!duckdb_connect(db, &con));
+    assert(!duckdb_query(con, "SET threads=1", NULL));
+    duckdb_aggregate_function fn = duckdb_create_aggregate_function();
+    duckdb_logical_type t = duckdb_create_logical_type(DUCKDB_TYPE_BIGINT);
+    duckdb_aggregate_function_set_name(fn, "tracked");
+    duckdb_aggregate_function_add_parameter(fn, t);
+    duckdb_aggregate_function_set_return_type(fn, t);
+    duckdb_aggregate_function_set_functions(fn, bytes, init, update, combine, finish);
+    duckdb_aggregate_function_set_destructor(fn, destroy);
+    assert(!duckdb_register_aggregate_function(con, fn));
+    duckdb_destroy_aggregate_function(&fn);
+    duckdb_destroy_logical_type(&t);
+    char sql[2048] = "SELECT ";
+    for (int i = 0; i < 64; i++)
+        sprintf(sql + strlen(sql), "%stracked(i+%d)", i ? "," : "", i);
+    strcat(sql, " FROM range(100) t(i)");
+    assert(duckdb_query(con, sql, &r) == DuckDBError);
+    assert(strstr(duckdb_result_error(&r), "initializer 38"));
+    duckdb_destroy_result(&r);
+    duckdb_disconnect(&con);
+    duckdb_close(&db);
+    printf("%s started=%u destroyed=%u\n", duckdb_library_version(), started, destroyed);
+}
+```
+
+The SDK control in `crates/quack-rs-tools/tests/ffi_roundtrip/callback_lifetimes.rs`
+records unique IDs on successful initialization and checks drops after closing
+the database. The same error in a grouped query dropped all 37 completed
+states on both releases. The ungrouped case dropped 37 on 1.5.6 and zero on
+2.0.1. Successful queries dropped every state. A fallible constructor would
+still have to signal an initialization error. The SDK cannot safely walk
+other engine-owned slots or assume they will never receive a destructor.
