@@ -608,9 +608,14 @@ runs this build.
 
 ## L20: `duckdb_register_log_storage` frees the extra data twice when the name is taken
 
-**Status**: Documented. quack-rs does not wrap the log-storage functions because of it.
-This is a DuckDB defect, present since 1.5.0 and still on `main` (2026-10-30), not a
-quack-rs one.
+**Status**: `LogStorageBuilder` pins the callback through registration and wrapper
+destruction. Its registry frees the callback once even on duplicate registration.
+
+**Callback re-entry**. Keep SQL on the logging database outside the handler.
+On 1.5.6 and 2.0.1 even another connection to that database hung past a
+five-second cutoff. A separate database completed the control. Use a bounded
+queue with `try_send` and consume owned messages after the statement returns.
+Filter consumer events or disable logging before running consumer SQL.
 
 **Symptom**: registering a log storage under a name that is already taken returns
 `DuckDBError`, and the extra-data destructor you gave DuckDB has already run. The

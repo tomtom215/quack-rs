@@ -200,6 +200,13 @@ one thread, and not on 2.0.0. The behaviour is pinned by
 `aggregate_states_after_update_and_combine_errors` in
 `tests/ffi_roundtrip/lifecycle.rs`.
 
+### Ungrouped aggregate initialization failure can skip cleanup
+
+On DuckDB 2.0.1 an error initializing state 38 of 64 left the first 37
+completed states undestroyed, even after database shutdown. A grouped
+control dropped all 37. Keep initialization infallible and validate inputs
+before registration. See upstream report 38 in `docs/upstream-duckdb-reports.md`.
+
 ### Grouped-aggregate states the scan never reaches are never destroyed (DuckDB defect)
 
 DuckDB 1.4.4 to 2.0.1 destroys a grouped aggregate's states as its result
@@ -315,10 +322,20 @@ the `duckdb_destroy_log_storage` the caller must run frees it again. Observed on
 1.5.6 and 2.0.0: the extra-data destructor ran twice on the same pointer. With a destructor
 that frees its box that is a heap double free, which the eighth review saw abort with
 `free(): double free detected in tcache 2`; the code is the same since 1.5.0 and on `main`
-(read). It is not a quack-rs defect: quack-rs does not wrap the log-storage functions, for this reason.
+(read). The SDK's `LogStorageBuilder` pins the callback during registration and tracks
+destruction so that a duplicate name frees it only once.
 An extension that calls them through the raw bindings must never register a name that can
 already exist, and must treat a failed registration as having consumed the extra data. See
 [Pitfall L20](pitfalls.md#l20-duckdb_register_log_storage-frees-the-extra-data-twice-when-the-name-is-taken).
+
+### SQL inside a log callback can hang
+
+Do not run SQL against the logging database in a `write_log_entry` callback.
+Even a second connection did not return within five seconds on 1.5.6 and
+2.0.1. An independent in-memory database completed the control query.
+Copy the event to a bounded queue with `try_send`, return, then consume it
+after the logging statement finishes. Disable logging for the consumer or
+filter its own events to avoid recursion. See `LogStorageBuilder::write_log_entry`.
 
 ### `duckdb_get_bit` and `duckdb_get_bignum` abort on NULL and on values that do not cast (DuckDB defect, Pitfall P16)
 
@@ -471,9 +488,13 @@ from an engine whose table holds a different one, under every `AbiPolicy`,
 refuses is also decided before anything is stored; up to 0.20.x the table was
 filled first, so a refused load had already replaced a working engine's
 pointers. Both are pinned by `tests/engine_identity.rs`, which serves mock
-engine tables in-process (`AUDIT.md` section 17, F-07); two real DuckDB library
-images in one process have not been tried. The limit itself remains: load a
-quack-rs extension into one DuckDB library per process.
+engine tables in-process (`AUDIT.md` section 17, F-07).
+
+For v2, two databases opened through the same DuckDB 2.0.1 library each
+registered and ran the test macro. A separate copy of the library in the
+same process received a load error through its own table. The original
+database could still run the macro. Load a given extension into one DuckDB
+library image per process.
 
 ### A quack-rs extension cannot be linked statically into a DuckDB 2.0 host
 
@@ -486,8 +507,11 @@ DuckDB's linked symbols directly instead of going through the function-pointer t
 entry points need the table to initialise the bindings, so they refuse with "DuckDB passed no
 get_api function, so the C API cannot be initialised": no panic, no crash, and no extension.
 A Rust program that embeds DuckDB 2.0 and wants a quack-rs extension in-process cannot do
-that; it can `LOAD` the stamped shared library like any other client. Read in the source,
-not run.
+that. Use `LOAD` with the stamped shared library. For v2 the SDK refuses
+static registration in `static_extension_descriptor!` before DuckDB can mark
+an inert extension as loaded. On 2.0.1 the registration returns a nonzero
+status and subsequent database open reports the refusal. Remove the static
+registration from the host before opening databases.
 
 ## Behaviour that changed in DuckDB 2.0
 
