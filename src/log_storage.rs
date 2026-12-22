@@ -144,7 +144,7 @@ unsafe extern "C" fn destroy_callback_state(ptr: *mut c_void) {
     if ptr.is_null() {
         return;
     }
-    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+    let _ = crate::callback::catch_ffi_panic(|| {
         let should_drop = {
             let mut map = live_extra_data()
                 .lock()
@@ -169,7 +169,7 @@ unsafe extern "C" fn destroy_callback_state(ptr: *mut c_void) {
             // `LIVE_EXTRA_DATA` so it is freed exactly once here.
             drop(unsafe { Box::from_raw(ptr.cast::<CallbackState>()) });
         }
-    }));
+    });
 }
 
 /// C trampoline passed to `duckdb_log_storage_set_write_log_entry`.
@@ -183,7 +183,7 @@ unsafe extern "C" fn write_log_entry_trampoline(
     if extra_data.is_null() {
         return;
     }
-    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+    let _ = crate::callback::catch_ffi_panic(|| {
         // SAFETY: `extra_data` was registered via `duckdb_log_storage_set_extra_data`
         // and remains valid for every callback invocation before destruction.
         let state = unsafe { &*extra_data.cast::<CallbackState>() };
@@ -210,7 +210,7 @@ unsafe extern "C" fn write_log_entry_trampoline(
             log_type: &type_cow,
             message: &msg_cow,
         });
-    }));
+    });
 }
 
 /// Builder for registering a custom `DuckDB` log storage backend.
@@ -272,8 +272,38 @@ impl LogStorageBuilder {
 
     /// Sets the Rust callback invoked whenever `DuckDB` writes a log entry.
     ///
-    /// Panics inside `handler` are caught at the FFI boundary and never unwind
-    /// into `DuckDB`.
+    /// Do not issue SQL on this database inside the callback, even through
+    /// another connection. On `DuckDB` 1.5.6 and 2.0.1 that query did not
+    /// return within five seconds. The callback has no database identity
+    /// with which to check arbitrary connections. Avoid waiting for consumers
+    /// that might need the database. Under unwinding, handler panics are caught.
+    ///
+    /// Copy borrowed fields into a bounded queue. Here a full queue drops the
+    /// event. Drain it after the logging statement returns, with logging off
+    /// so the consumer's own SQL cannot generate more events.
+    ///
+    /// ```rust,no_run
+    /// # use quack_rs::{database::OwnedDatabase, log_storage::LogStorageBuilder};
+    /// # fn demo(db: &OwnedDatabase) -> Result<(), quack_rs::error::ExtensionError> {
+    /// let (tx, rx) = std::sync::mpsc::sync_channel(64);
+    /// LogStorageBuilder::try_new("events")?
+    ///     .write_log_entry(move |entry| {
+    ///         let _ = tx.try_send(entry.message.to_owned());
+    ///     })
+    ///     .register_database(db)?;
+    /// let con = db.connect()?;
+    /// con.execute_one("SET logging_storage='events'")?;
+    /// con.execute_one("SET enable_logging=true")?;
+    /// con.query_one("SELECT write_log('event')")?;
+    /// con.execute_one("SET enable_logging=false")?;
+    /// for message in rx.try_iter() {
+    ///     if message == "event" {
+    ///         con.query_one("SELECT 42")?;
+    ///     }
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
     pub fn write_log_entry<F>(mut self, handler: F) -> Self
     where
         F: Fn(LogEntry<'_>) + Send + Sync + 'static,

@@ -861,6 +861,9 @@ macro_rules! cast_callback {
 ///   `duckdb_cast_function_set_row_error` so partially written rows are never
 ///   exposed.
 /// - On panic, reports the panic message identically to [`cast_callback!`].
+///   Formatting and dropping the returned error are guarded too. The fallback
+///   reads the panic payload without formatting the error again. This requires
+///   unwinding. A second panic during unwinding or `panic = "abort"` aborts.
 ///
 /// # Example
 ///
@@ -897,11 +900,8 @@ macro_rules! cast_callback_result {
                 $output: ::libduckdb_sys::duckdb_vector,
             ) -> $ret $body
             let outcome = ::std::panic::catch_unwind(::std::panic::AssertUnwindSafe(|| {
-                __quack_rs_body($info, $count, $input, $output)
-            }));
-            let c_msg = match outcome {
-                ::std::result::Result::Ok(::std::result::Result::Ok(())) => return true,
-                ::std::result::Result::Ok(::std::result::Result::Err(err)) => {
+                // Keep user Display and Drop inside the same unwind boundary.
+                __quack_rs_body($info, $count, $input, $output).map_err(|err| {
                     let text = ::std::string::ToString::to_string(&err);
                     if text.is_empty() {
                         ::std::borrow::ToOwned::to_owned(
@@ -910,7 +910,11 @@ macro_rules! cast_callback_result {
                     } else {
                         $crate::callback::message_to_c_string(&text)
                     }
-                }
+                })
+            }));
+            let c_msg = match outcome {
+                ::std::result::Result::Ok(::std::result::Result::Ok(())) => return true,
+                ::std::result::Result::Ok(::std::result::Result::Err(message)) => message,
                 ::std::result::Result::Err(panic) => $crate::callback::panic_c_message(panic),
             };
             // SAFETY: `info` is the pointer DuckDB passed in.
