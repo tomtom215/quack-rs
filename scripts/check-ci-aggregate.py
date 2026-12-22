@@ -182,6 +182,18 @@ def readme_errors(jobs: dict[str, dict]) -> list[str]:
     return errors
 
 
+def bundled_cache_errors(jobs: dict[str, dict]) -> list[str]:
+    """A cached Cargo fingerprint can outlive the extracted DuckDB headers."""
+    errors = []
+    for job in ("test-bundled", "test-bundled-duckdb-2-0"):
+        lines = jobs.get(job, {}).get("lines", [])
+        for step in re.split(r"^      - ", "\n".join(lines), flags=re.MULTILINE):
+            if re.search(r"^ *uses:\s+Swatinem/rust-cache@", step, re.MULTILINE):
+                if not re.search(r"""^          cache-targets:\s+(['"]?)false\1 *(?:#.*)?$""", step, re.MULTILINE):
+                    errors.append(f"{job}: disable target caching to preserve DuckDB header extraction")
+    return errors
+
+
 def main() -> int:
     text = CI.read_text(encoding="utf-8")
     jobs = parse_jobs(text)
@@ -214,7 +226,7 @@ def main() -> int:
     for job in sorted(needs - set(jobs)):
         print(f"error: `{AGGREGATE}`.needs names `{job}`, which is not a job")
         failed = True
-    for message in readme_errors(jobs):
+    for message in bundled_cache_errors(jobs) + readme_errors(jobs):
         print(f"error: {message}")
         failed = True
     for message in safety_errors(aggregate_block(text)):

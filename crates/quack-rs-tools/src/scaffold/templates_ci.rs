@@ -20,15 +20,14 @@
 
 use super::ScaffoldConfig;
 
-/// `actions/checkout` v7.0.1.
-const CHECKOUT: &str = "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1";
-/// `dtolnay/rust-toolchain`: the action publishes no release tags for its
-/// `master` branch, whose `toolchain:` input is required. The commit of
-/// 2026-10-15 ("Add 1.99.1 patch release").
-const RUST_TOOLCHAIN: &str =
-    "dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master 2026-10-15";
-/// `Swatinem/rust-cache` v2.9.3 (the commit the annotated tag points to).
-const RUST_CACHE: &str = "Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3";
+// Mirrored from the repository workflows by scripts/check-action-pins.py --sync.
+// Use rust-toolchain's master branch with an explicit toolchain input.
+pub(super) const CHECKOUT: &str =
+    "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1";
+pub(super) const RUST_TOOLCHAIN: &str =
+    "dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master";
+pub(super) const RUST_CACHE: &str =
+    "Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3";
 /// `actions/setup-python` v7.0.0 (node24).
 const SETUP_PYTHON: &str = "actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0";
 

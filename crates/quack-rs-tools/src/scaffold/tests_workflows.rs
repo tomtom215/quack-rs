@@ -202,10 +202,10 @@ fn workflow_pins_current_action_releases() {
     let files = generate_scaffold(&valid_config()).unwrap();
     let ci = file(&files, NATIVE_CI);
     for pin in [
-        "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1",
+        templates_ci::CHECKOUT,
         "actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0",
-        "Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3",
-        "dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master 2026-10-15",
+        templates_ci::RUST_CACHE,
+        templates_ci::RUST_TOOLCHAIN,
     ] {
         assert!(ci.contains(pin), "{pin}");
     }

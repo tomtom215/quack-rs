@@ -157,8 +157,9 @@ To load the extension into a live DuckDB session you must first append a
 ### Step 1: Package the extension
 
 ```bash
-# From the workspace root, after cargo build --release:
-cargo run --bin append_metadata -- \
+# From the workspace root:
+cargo build --release --manifest-path examples/hello-ext/Cargo.toml
+cargo run -p quack-rs-tools --bin append_metadata -- \
     examples/hello-ext/target/release/libhello_ext.so \
     hello_ext.duckdb_extension \
     --abi-type C_STRUCT \
@@ -167,7 +168,7 @@ cargo run --bin append_metadata -- \
     --platform linux_amd64
 
 # Or install once and use from anywhere:
-cargo install --path . --bin append_metadata
+cargo install --path crates/quack-rs-tools --bin append_metadata
 append_metadata libhello_ext.so hello_ext.duckdb_extension \
     --extension-version v0.1.0 --duckdb-version v1.2.0 --platform linux_amd64
 ```
