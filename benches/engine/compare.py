@@ -137,7 +137,7 @@ def main() -> int:
     target = (args.target_dir or work / "target").resolve()
     libs = {label: build(tree, label, work, target) for label, tree in (("base", args.base), ("new", args.new))}
     print("building append_metadata", flush=True)
-    run(["cargo", "build", "--release", "--bin", "append_metadata", "--manifest-path", str(args.new.resolve() / "Cargo.toml")],
+    run(["cargo", "build", "--release", "-p", "quack-rs-tools", "--bin", "append_metadata", "--manifest-path", str(args.new.resolve() / "Cargo.toml")],
         env={**os.environ, "CARGO_TARGET_DIR": str(target)})
     tool = target / "release" / "append_metadata"
     ext = {label: stamp(tool, lib, label, work, args.duckdb_version) for label, lib in libs.items()}

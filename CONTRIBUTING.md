@@ -31,8 +31,8 @@ Everyone taking part is expected to follow the
 | Rust 1.88.0 toolchain | `rustup toolchain install 1.88.0` | MSRV check (gate 6) |
 | `rustfmt`, `clippy` | the pinned release (`rust-toolchain.toml` lists both components) | Formatting and linting (gates 3, 4) |
 | Python 3 | 3.11 or later (two scripts use `tomllib`) | `scripts/*.py`, including the live extension check (gates 5b, 7) |
-| DuckDB CLI | 1.4.4 or later; CI also uses 2.0.0 and the latest (currently 2.0.0) | Live extension testing (gate 7, required) |
-| libduckdb shared library | the release `Cargo.lock` pins (currently 1.5.6) | End-to-end tests and book doctests (gate 2c) |
+| DuckDB CLI | 1.4.4 or later; CI also uses 2.0.0 and the latest release | Live extension testing (gate 7, required) |
+| libduckdb shared library | the release printed by `scripts/duckdb-version-from-lock.sh` | End-to-end tests and book doctests (gate 2c) |
 | `cargo-deny` | 0.22.1 (the version CI installs; needs Rust 1.95) | License and advisory checks (gate 8) |
 | `cargo-mutants` | 27.1.0 (the version CI installs) | Mutation testing (gate 9) |
 | `mdbook` | the version in `book/mdbook-version` | Building the book (only for book changes) |
@@ -101,7 +101,7 @@ released. Preview the whole site locally (needs the release tags,
 `git fetch --tags`):
 
 ```bash
-cargo doc --no-deps --features duckdb-1-5-4
+cargo doc --workspace --no-deps --features duckdb-2-0
 python3 scripts/build-versioned-site.py --out target/site --dev-api target/doc
 python3 -m http.server -d target/site 8000   # http://localhost:8000/dev/
 ```
@@ -158,15 +158,15 @@ mirrors a job in `.github/workflows/ci.yml` (job names in brackets).
 ```bash
 # 1. Tests — zero failures [test]. `--all-targets` covers the unit tests,
 #    tests/integration_test.rs, examples and benches, but NOT doctests (2b).
-cargo test --all-targets
+cargo test --workspace --all-targets
 
 # 2. Feature-gated code — the `duckdb-1-5*` modules compile only with a feature
 #    [test-duckdb-1-5]
-cargo test --all-targets --features duckdb-1-5-4
+cargo test -p quack-rs --all-targets --features duckdb-1-5-4
 
 # 2b. Doctests — `--all-targets` does NOT include them, so they need their own
 #     run. For an SDK the rustdoc examples are part of the product. [test]
-cargo test --doc --features duckdb-1-5-4
+cargo test --workspace --doc --features duckdb-2-0
 
 # 2c. End-to-end tests and the book's code blocks, against a real libduckdb
 #     [test-bundled-prebuilt]. Download the libduckdb release that matches
@@ -174,20 +174,20 @@ cargo test --doc --features duckdb-1-5-4
 #     $DUCKDB_LIB_DIR; on linux-amd64:
 #       scripts/fetch-duckdb.sh "$(scripts/duckdb-version-from-lock.sh)" lib "$DUCKDB_LIB_DIR"
 export DUCKDB_LIB_DIR=/path/to/libduckdb LD_LIBRARY_PATH=/path/to/libduckdb
-cargo test --all-targets --features bundled-test-prebuilt,duckdb-1-5-4
+cargo test -p quack-rs-tools --all-targets --features bundled-test-prebuilt,duckdb-2-0
 cargo test --doc --manifest-path book/doctest/Cargo.toml   # every Rust block in book/src and README.md
 
 # 3. Linting — zero warnings (warnings are treated as errors) [clippy, test-duckdb-1-5]
-cargo clippy --all-targets -- -D warnings
-cargo clippy --all-targets --features duckdb-1-5-4 -- -D warnings
+cargo clippy --workspace --all-targets -- -D warnings
+cargo clippy -p quack-rs --all-targets --features duckdb-1-5-4 -- -D warnings
 
 # 4. Formatting [fmt]
-cargo fmt -- --check
+cargo fmt --all -- --check
 
 # 5. Documentation — zero broken links or missing docs, with and without
 #    the feature-gated modules [doc]
-RUSTDOCFLAGS="-D warnings" cargo doc --no-deps
-RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --features duckdb-1-5-4
+RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
+RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --features duckdb-2-0
 
 # 5b. The book's changelog page is GENERATED from CHANGELOG.md. Edit
 #     CHANGELOG.md, then regenerate. CI runs the `--check` form and fails if
@@ -206,7 +206,7 @@ cargo +1.88.0 check -p quack-rs --all-features --locked
 #    statements) in the DuckDB CLI. [extension-load: DuckDB 1.4.4, 1.5.0,
 #    1.5.5, 1.5.6, 2.0.0 and the latest release]
 cargo build --release --manifest-path examples/hello-ext/Cargo.toml
-cargo run --bin append_metadata -- \
+cargo run -p quack-rs-tools --bin append_metadata -- \
     examples/hello-ext/target/release/libhello_ext.so \
     /tmp/hello_ext.duckdb_extension \
     --abi-type C_STRUCT --extension-version v0.1.0 \
@@ -251,7 +251,14 @@ scaffold and ABI-guard end-to-end tests, the book build and its link check,
 and several consistency scripts under `scripts/`. Coverage and mutation testing
 run in separate workflows.
 
-### The Rust toolchain
+### Updating GitHub Actions
+
+After reviewing a workflow pin update, run `python3 scripts/check-action-pins.py --sync`
+to copy shared pins into the scaffold. Review the diff and run the command again
+without `--sync` to check it. Conflicting workflow pins must be resolved first.
+Actions used only by the scaffold or only by this repository are left alone.
+
+## The Rust toolchain
 
 `rust-toolchain.toml` pins one exact stable release (`channel = "1.99.1"`).
 rustup reads it, so a plain `cargo` here uses that release, and every CI job
@@ -299,7 +306,7 @@ are only initialized when `duckdb_rs_extension_api_init` is called from within a
 real DuckDB extension load — or by `testing::InMemoryDb::open()` under the
 `bundled-test` / `bundled-test-prebuilt` features. Without one of those, calling
 any DuckDB API function in a unit test panics ("DuckDB API not initialized").
-Put such tests in `tests/ffi_roundtrip.rs` (below).
+Put such tests in `crates/quack-rs-tools/tests/ffi_roundtrip.rs` (below).
 
 ### Integration tests (`tests/integration_test.rs`)
 
@@ -307,11 +314,11 @@ Pure-Rust tests that cross module boundaries — e.g., testing `interval` with
 `AggregateTestHarness`, or verifying `FfiState` lifecycle across module boundaries.
 These do not call `duckdb_*` functions.
 
-### End-to-end tests (`tests/ffi_roundtrip.rs` and `tests/ffi_roundtrip/`)
+### End-to-end tests (`crates/quack-rs-tools/tests/ffi_roundtrip.rs` and its submodules)
 
 Every test here opens a real in-memory DuckDB through `InMemoryDb`, registers a
 function built with quack-rs, runs SQL and checks the answer. Requires
-`--features bundled-test-prebuilt,duckdb-1-5-4` (with `DUCKDB_LIB_DIR` or
+`-p quack-rs-tools --features bundled-test-prebuilt,duckdb-2-0` (with `DUCKDB_LIB_DIR` or
 `DUCKDB_DOWNLOAD_LIB=1`) or `bundled-test`. CI's `asan` job (AddressSanitizer
 with its LeakSanitizer on) runs exactly this target (`--test ffi_roundtrip`), so new
 end-to-end tests belong in it — as a submodule declared with
@@ -508,9 +515,9 @@ standalone example, benchmark, fuzz, and documentation crates:
 - [ ] SPDX header on every new file
 - [ ] New or split files follow the 500-line guideline (exceed it only where splitting would harm cohesion)
 - [ ] `cargo fmt` passes
-- [ ] `cargo clippy --all-targets -- -D warnings` passes
-- [ ] `cargo test --all-targets` passes
-- [ ] `cargo doc --no-deps` passes without warnings
+- [ ] `cargo clippy --workspace --all-targets -- -D warnings` passes
+- [ ] `cargo test --workspace --all-targets` passes
+- [ ] `cargo doc --workspace --no-deps` passes without warnings
 - [ ] New public types/functions have doc comments
 - [ ] New code has tests
 - [ ] All `unsafe` blocks have a `// SAFETY:` comment

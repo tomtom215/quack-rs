@@ -34,78 +34,73 @@ run_tests=0
 
 failures=0
 run() {
-    printf '%-70s ' "$1"
-    if output=$(eval "$1" 2>&1); then
+    local output
+    printf '%-70s ' "$*"
+    if output=$("$@" 2>&1); then
         echo 'ok'
     else
         echo 'FAILED'
-        printf '%s\n' "$output" | grep -E '^error' -A6 | head -30
+        printf '%s\n' "$output" | tail -40
         failures=$((failures + 1))
     fi
 }
 
-# Keep these lists in step with .github/workflows/ci.yml. CI's highest
-# feature level is `duckdb-1-5-4` -- the only one that compiles `src/arrow.rs`
-# and the 1.5.4 C API wrappers -- so every level it builds is built here too.
-echo '── formatting and lints ─────────────────────────────────────────────────'
-run 'cargo fmt --all -- --check'
-run 'cargo clippy --all-targets -- -D warnings'
-run 'cargo clippy --all-targets --features duckdb-1-5 -- -D warnings'
-run 'cargo clippy --all-targets --features duckdb-1-5-3 -- -D warnings'
-run 'cargo clippy --all-targets --features duckdb-1-5-4 -- -D warnings'
-# `bundled-test` compiles the live-DuckDB tests and the `testing` module,
-# which no other combination lints.
-run 'cargo clippy --all-targets --features bundled-test -- -D warnings'
-run 'cargo clippy --all-targets --features bundled-test,duckdb-1-5-4 -- -D warnings'
+# Keep package selection explicit. The SDK and tools have different feature
+# sets, and a root-only test run misses the tools package entirely.
+check_targets() {
+    run cargo clippy "$@" --all-targets -- -D warnings
+    run cargo check "$@" --all-targets
+    if (( run_tests )); then
+        run cargo test "$@" --all-targets
+    fi
+}
 
-echo '── compile checks, every feature combination CI builds ──────────────────'
-run 'cargo check --all-targets'
-run 'cargo check --all-targets --features duckdb-1-5'
-run 'cargo check --all-targets --features duckdb-1-5-3'
-run 'cargo check --all-targets --features duckdb-1-5-4'
-run 'cargo check --all-targets --features bundled-test'
-run 'cargo check --all-targets --features bundled-test,duckdb-1-5-4'
-# CI's `bundled-test-prebuilt` job links a downloaded libduckdb. Mirror it
-# when one is available (DUCKDB_LIB_DIR), else the bundled check above covers
-# the same quack-rs sources.
+echo '── formatting, lints and native targets ─────────────────────────────────'
+run cargo fmt --all -- --check
+check_targets --workspace
+for feature in duckdb-1-5 duckdb-1-5-3 duckdb-1-5-4 duckdb-2-0 capi-v2-unstable; do
+    check_targets -p quack-rs --features "$feature"
+done
+
+# Keep the base bundled build separate to catch missing feature gates.
+check_targets -p quack-rs-tools --features bundled-test
+check_targets -p quack-rs-tools --features bundled-test,duckdb-1-5-4
+check_targets -p quack-rs-tools --features bundled-test,duckdb-2-0
+check_targets -p quack-rs-tools --all-features
 if [[ -n "${DUCKDB_LIB_DIR:-}" ]]; then
-    run 'cargo clippy --all-targets --features bundled-test-prebuilt,duckdb-1-5-4 -- -D warnings'
+    check_targets -p quack-rs-tools --features bundled-test-prebuilt,duckdb-2-0
 else
     echo 'bundled-test-prebuilt: DUCKDB_LIB_DIR not set — SKIPPED'
 fi
 
 echo '── 32-bit target (const-eval and pointer-width differences) ─────────────'
-if rustup target list --installed 2>/dev/null | grep -q wasm32-unknown-emscripten; then
-    run 'cargo check --lib --target wasm32-unknown-emscripten'
-    run 'cargo check --lib --features duckdb-1-5-4 --target wasm32-unknown-emscripten'
+if rustup target list --installed 2>/dev/null | grep -Fx wasm32-unknown-emscripten >/dev/null; then
+    wasm=(cargo check -p quack-rs --lib --target wasm32-unknown-emscripten)
+    run "${wasm[@]}"
+    run "${wasm[@]}" --features duckdb-2-0
+    run "${wasm[@]}" --features capi-v2-unstable
 else
     echo 'wasm32-unknown-emscripten not installed — SKIPPED'
     echo '  rustup target add wasm32-unknown-emscripten'
 fi
 
 echo '── docs ─────────────────────────────────────────────────────────────────'
-run 'cargo doc --no-deps --features duckdb-1-5-4'
-
+run cargo doc --workspace --no-deps --features duckdb-2-0
+run cargo doc -p quack-rs --no-deps --all-features
 if (( run_tests )); then
-    echo '── test suites ──────────────────────────────────────────────────────────'
-    run 'cargo test --all-targets'
-    run 'cargo test --all-targets --features duckdb-1-5'
-    run 'cargo test --all-targets --features duckdb-1-5-3'
-    run 'cargo test --all-targets --features duckdb-1-5-4'
-    run 'cargo test --all-targets --features bundled-test'
-    if [[ -n "${DUCKDB_LIB_DIR:-}" ]]; then
-        run 'cargo test --all-targets --features bundled-test-prebuilt,duckdb-1-5-4'
-    fi
-    run 'cargo test --doc --features duckdb-1-5-4'
+    run cargo test --workspace --doc --features duckdb-2-0
+    run cargo test -p quack-rs --doc --features capi-v2-unstable
 else
-    echo
     echo 'Test suites skipped. Re-run with --tests to include them.'
 fi
 
 echo '── repository consistency (offline) ─────────────────────────────────────'
-run 'python3 scripts/check-workflow-expressions.py'
-run 'python3 scripts/sync-book-changelog.py --check'
-run 'python3 scripts/generate-sitemap.py --check'
+run python3 scripts/check-workflow-expressions.py
+run python3 scripts/check-ci-aggregate.py
+run python3 scripts/check-action-pins.py
+run python3 scripts/test-ci-guards.py
+run python3 scripts/sync-book-changelog.py --check
+run python3 scripts/generate-sitemap.py --check
 
 echo '── upstream drift guards ────────────────────────────────────────────────'
 for guard in abi-table platform-table spdx-list msrv-vs-duckdb-ci; do
