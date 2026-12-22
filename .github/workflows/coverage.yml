@@ -96,6 +96,10 @@ jobs:
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
+          # llvm-cov also builds bundled DuckDB. Restoring Cargo fingerprints
+          # without llvm-cov-target/duckdb-sources skips header extraction.
+          key: coverage-registry-only-v1
+          cache-targets: "false"
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Install cargo-llvm-cov

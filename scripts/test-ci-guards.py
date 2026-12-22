@@ -16,15 +16,16 @@ SCRIPTS = Path(__file__).resolve().parent
 class BundledCache(unittest.TestCase):
     def test_target_cache_must_be_disabled_on_the_cache_step(self):
         guard = runpy.run_path(str(SCRIPTS / "check-ci-aggregate.py"))
-        jobs = guard["parse_jobs"](guard["CI"].read_text(encoding="utf-8"))
         check = guard["bundled_cache_errors"]
-        self.assertEqual(check(jobs), [])
-        for name in ("test-bundled", "test-bundled-duckdb-2-0"):
+        for workflow, name in (("CI", "test-bundled"), ("CI", "test-bundled-duckdb-2-0"),
+                               ("COVERAGE", "coverage")):
             with self.subTest(job=name):
+                jobs = guard["parse_jobs"](guard[workflow].read_text(encoding="utf-8"))
+                self.assertEqual(check(jobs, (name,)), [])
                 lines = jobs[name]["lines"]
                 broken = [line for line in lines if "cache-targets:" not in line]
                 broken.extend(["      - name: Other step", "        with:", "          cache-targets: false"])
-                self.assertEqual(len(check({name: {"lines": broken}})), 1)
+                self.assertEqual(len(check({name: {"lines": broken}}, (name,))), 1)
 
 
 class ScaffoldPins(unittest.TestCase):
