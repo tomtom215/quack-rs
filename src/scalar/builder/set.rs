@@ -609,6 +609,29 @@ mod tests {
             vec![(vec![TypeId::BigInt], false), (vec![TypeId::Varchar], true),]
         );
         assert!(valid.validate_offline().is_ok());
+        let signatures = valid.checked_signatures().unwrap();
+        let rendered = ScalarFunctionSetBuilder::rendered_signatures(&signatures);
+        assert_eq!(rendered.len(), 2);
+        assert_eq!(rendered[0].0, "overload 0");
+        let first = rendered[0].1.as_ref().unwrap();
+        assert_eq!(first.fixed, ["BIGINT"]);
+        assert_eq!(first.varargs, None);
+        assert_eq!(rendered[1].0, "overload 1");
+        let second = rendered[1].1.as_ref().unwrap();
+        assert_eq!(second.fixed, ["VARCHAR"]);
+        assert_eq!(second.varargs.as_deref(), Some("VARCHAR"));
+
+        let single = crate::scalar::ScalarFunctionBuilder::new("MY_FN")
+            .param(TypeId::BigInt)
+            .returns(TypeId::Integer)
+            .function(dummy_scalar);
+        let mut registry = crate::scalar::builder::OfflineScalarRegistry::default();
+        registry.register_set(&valid).unwrap();
+        assert!(registry.register(&single).is_err());
+        assert!(registry.register_set(&valid).is_err());
+        let mut fresh = crate::scalar::builder::OfflineScalarRegistry::default();
+        fresh.register(&single).unwrap();
+        assert!(fresh.register_set(&valid).is_err());
 
         let bad_type = ScalarFunctionSetBuilder::new("my_fn").overload(
             ScalarOverloadBuilder::new()

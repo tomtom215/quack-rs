@@ -729,6 +729,9 @@ mod tests {
             vec![vec![TypeId::BigInt], vec![TypeId::BigInt, TypeId::Double],]
         );
         assert!(valid.validate_offline().is_ok());
+        let duplicate = valid.overload(complete_overload(&[TypeId::BigInt]));
+        let err = duplicate.validate_offline().unwrap_err();
+        assert!(err.as_str().contains("accept the same arguments"), "{err}");
 
         let bad_type = AggregateFunctionSetBuilder::new("my_agg")
             .returns(TypeId::BigInt)

@@ -929,6 +929,9 @@ mod tests {
             .scan(my_scan);
         assert_eq!(valid.params(), &[TypeId::BigInt, TypeId::Varchar]);
         assert!(valid.validate_offline().is_ok());
+        let duplicate = valid.named_param("LIMIT", TypeId::Varchar);
+        let err = duplicate.validate_offline().unwrap_err();
+        assert!(err.as_str().contains("duplicate named parameter"), "{err}");
 
         let bad_param = TableFunctionBuilder::new("f")
             .param(TypeId::List)
