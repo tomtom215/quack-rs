@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- SDK-only `duckdb-1-5` feature unification now builds. Enable the matching tools feature for mock COPY and config registration. Convert appender errors to `ExtensionError` before sending their messages across threads.
+- Typed scalars check arity on every call. Scalar validation and mock signatures respect the documented logical return type in both setter orders.
+- Registration now rejects empty COPY names, repeated named table parameters and raw payloads or local initializers on typed tables. Use unique names, capture data in typed closures or keep the raw table builder. Offline validation rejects overlapping overloads and the mock allows distinct scalar overloads and same-name tables.
+
 - The v2 descriptor rejects unsupported static registration. Loading a different DuckDB image now reports an error through the calling host and preserves the original dispatch table.
 - `cast_callback_result!` catches panics from formatting and dropping errors under unwinding. Log callbacks also guard panic payload cleanup.
 - The aggregate example compiles with state pointer arrays. Documented missing destructors after failed initialization and how to defer database work from log callbacks.
