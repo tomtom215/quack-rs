@@ -170,14 +170,9 @@ pub fn parse(raw: &[OsString]) -> Result<Command, String> {
                 continue;
             }
         };
-        // A following flag is not a value; `--flag=-value` is taken as given.
         let value = match inline {
             Some(value) => value,
-            None => match iter.next().map(|v| utf8(v)).transpose()? {
-                Some(v) if !v.starts_with('-') => v,
-                Some(v) => return Err(format!("{flag} requires a value, got the flag {v:?}")),
-                None => return Err(format!("{flag} requires a value")),
-            },
+            None => following_value(flag, iter.next())?,
         };
         if slot.replace(value.to_string()).is_some() {
             return Err(format!("{flag} given more than once"));
@@ -227,4 +222,16 @@ fn utf8(arg: &OsStr) -> Result<&str, String> {
             arg.to_string_lossy()
         )
     })
+}
+
+// A following flag is not a value. Inline --flag=-value is taken as given.
+fn following_value<'a>(flag: &str, next: Option<&'a OsString>) -> Result<&'a str, String> {
+    match next.map(|v| utf8(v)).transpose()? {
+        Some(v) if !v.starts_with('-') => Ok(v),
+        Some(v) => Err(format!("{flag} requires a value, got the flag {v:?}")),
+        None if flag == "--version" => {
+            Err("--version requires a value for the generated Cargo package (e.g. 0.1.0)".into())
+        }
+        None => Err(format!("{flag} requires a value")),
+    }
 }

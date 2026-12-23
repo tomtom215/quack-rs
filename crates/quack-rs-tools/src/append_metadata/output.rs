@@ -35,7 +35,14 @@ pub fn read_input(path: &Path) -> Result<Vec<u8>, String> {
             path.display()
         )
     };
-    if !fs::metadata(path).map_err(fail)?.is_file() {
+    let input = fs::metadata(path).map_err(fail)?;
+    if input.is_dir() {
+        return Err(format!(
+            "{} is a directory, not a regular file",
+            path.display()
+        ));
+    }
+    if !input.is_file() {
         return Err(not_a_file());
     }
     let file = fs::File::open(path).map_err(fail)?;
@@ -138,7 +145,23 @@ pub fn write_atomically(path: &Path, bytes: &[u8]) -> Result<(), String> {
             ))
         }
     }
-    let existing = fs::metadata(&target).ok().filter(fs::Metadata::is_file);
+    let existing = match fs::metadata(&target) {
+        Ok(meta) if meta.is_dir() => {
+            return Err(format!(
+                "cannot write {}: output is a directory",
+                path.display()
+            ))
+        }
+        Ok(meta) if meta.is_file() => Some(meta),
+        Ok(_) => {
+            return Err(format!(
+                "cannot write {}: not a regular file",
+                path.display()
+            ))
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => None,
+        Err(e) => return Err(format!("cannot inspect {}: {e}", path.display())),
+    };
 
     let mut temp = create_temp(&target).map_err(|e| {
         format!(

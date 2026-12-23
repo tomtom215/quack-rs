@@ -8,6 +8,7 @@
 //! `src/bin/append_metadata/tests.rs` call its functions directly and never
 //! reach `main`, `run` or the `--dump` output.
 
+use std::fmt::Write as _;
 use std::path::PathBuf;
 use std::process::{Command, Output};
 
@@ -140,9 +141,26 @@ fn stamping_appends_one_footer_and_dump_prints_its_fields() {
 fn an_entry_point_that_does_not_match_the_file_name_is_warned_about() {
     let dir = scratch("entry");
     let input = dir.join("libother.so");
-    let mut library = b"\x7fELF strtab\0".to_vec();
-    library.extend_from_slice(b"other_init_c_api\0");
-    std::fs::write(&input, &library).expect("seed");
+    // Compile a native cdylib so this checks ELF, Mach-O and PE in CI.
+    let source = dir.join("exports.rs");
+    let mut code = String::from("#[no_mangle] pub extern \"C\" fn other_init_c_api() {}\n");
+    for n in 0..12 {
+        writeln!(
+            code,
+            "#[no_mangle] pub extern \"C\" fn demo{n}_init_c_api() {{}}"
+        )
+        .unwrap();
+    }
+    code.push_str("#[no_mangle] pub extern \"C\" fn other_init_c_api_v2() {}");
+    std::fs::write(&source, code).unwrap();
+    assert!(Command::new("rustc")
+        .args(["--crate-type", "cdylib"])
+        .arg(&source)
+        .arg("-o")
+        .arg(&input)
+        .status()
+        .unwrap()
+        .success());
     let stamp = |name: &str| {
         let output = dir.join(name);
         let out = run(&[
@@ -165,12 +183,24 @@ fn an_entry_point_that_does_not_match_the_file_name_is_warned_about() {
     assert!(loud.starts_with("warning: "), "{loud}");
     assert!(loud.contains("`other_init_c_api`"), "{loud}");
     assert!(loud.contains("`mine_init_c_api`"), "{loud}");
-    assert!(loud.contains("other.duckdb_extension"), "{loud}");
+    for n in 0..12 {
+        assert!(loud.contains(&format!("`demo{n}_init_c_api`")), "{loud}");
+        assert_eq!(stamp(&format!("demo{n}.duckdb_extension")), "");
+    }
+    let data = std::fs::read(&input).unwrap();
+    assert!(
+        quack_rs_tools::append_metadata::entry::entry_point_note_for_version(
+            &data,
+            &dir.join("other.duckdb_extension"),
+            true
+        )
+        .is_none()
+    );
 
     // No such symbol anywhere: say what to check.
     std::fs::write(&input, b"\x7fELF nothing exported").expect("seed");
     let none = stamp("none.duckdb_extension");
-    assert!(none.contains("exports no `<name>_init_c_api`"), "{none}");
+    assert!(none.contains("cannot verify exports"), "{none}");
 
     // A C++ extension has other entry points, and is not told about this one.
     let output = dir.join("cpp.duckdb_extension");
@@ -342,4 +372,65 @@ fn a_file_name_that_is_not_utf8_is_used_not_a_panic() {
         b"\x7fELF not really a library".len() + FOOTER
     );
     std::fs::remove_dir_all(&dir).expect("clean up");
+}
+
+#[test]
+fn stamping_reports_limits_and_preserves_empty_destinations() {
+    let tmp = tempfile::tempdir().unwrap();
+    let input = tmp.path().join("tiny.so");
+    let output = tmp.path().join("wrong.so");
+    let stamp = |src: &std::path::Path, dst: &std::path::Path| {
+        run(&[
+            src.to_str().unwrap(),
+            dst.to_str().unwrap(),
+            "--platform",
+            "linux_amd64",
+        ])
+    };
+    std::fs::write(&input, []).unwrap();
+    let result = stamp(&input, &output);
+    assert!(!result.status.success());
+    assert!(text(&result.stderr).contains("empty input"));
+    assert!(!output.exists());
+    std::fs::write(&input, b"12345").unwrap();
+    for result in [stamp(tmp.path(), &output), stamp(&input, tmp.path())] {
+        assert!(!result.status.success());
+        assert!(text(&result.stderr).contains("directory"), "{result:?}");
+    }
+    let tiny = stamp(&input, &output);
+    assert!(tiny.status.success());
+    let warnings = text(&tiny.stderr);
+    assert!(warnings.contains("cannot verify exports") && warnings.contains(".duckdb_extension"));
+    assert_eq!(std::fs::metadata(output).unwrap().len(), 517);
+    let version = run(&["--version"]);
+    assert!(!version.status.success());
+    assert!(text(&version.stderr).contains("--extension-version"));
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn hidden_elf_function_is_not_an_export() {
+    let tmp = tempfile::tempdir().unwrap();
+    let source = tmp.path().join("hidden.c");
+    let input = tmp.path().join("hidden.so");
+    std::fs::write(
+        &source,
+        r#"__attribute__((visibility("hidden"))) void hidden_init_c_api(void) {}"#,
+    )
+    .unwrap();
+    assert!(Command::new("cc")
+        .args(["-shared", "-fPIC", "-o"])
+        .arg(&input)
+        .arg(source)
+        .status()
+        .unwrap()
+        .success());
+    let bytes = std::fs::read(&input).unwrap();
+    let entry = b"hidden_init_c_api";
+    assert!(bytes.windows(entry.len()).any(|w| w == entry));
+    let note = quack_rs_tools::append_metadata::entry::entry_point_note(
+        &bytes,
+        &tmp.path().join("hidden.duckdb_extension"),
+    );
+    assert!(note.unwrap().contains("exports no"));
 }

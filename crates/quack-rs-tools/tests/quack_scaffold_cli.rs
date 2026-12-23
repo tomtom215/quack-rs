@@ -237,3 +237,13 @@ fn invalid_names_refs_and_footer_widths_leave_no_project() {
         assert!(!dest.exists());
     }
 }
+
+#[test]
+fn version_takes_the_generated_package_version() {
+    let out = Command::new(env!("CARGO_BIN_EXE_quack_scaffold"))
+        .arg("--version")
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(text(&out.stderr).contains("generated Cargo package"));
+}

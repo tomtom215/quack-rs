@@ -30,25 +30,11 @@ pub fn extension_name(output: &Path) -> Option<String> {
     (!stem.is_empty()).then(|| stem.to_lowercase())
 }
 
-/// Whether `data` is a Mach-O image (thin 32/64-bit or universal 32/64-bit,
-/// either byte order), whose symbol and export tables carry each C symbol with
-/// a leading underscore.
-fn is_macho(data: &[u8]) -> bool {
-    matches!(
-        data.get(..4),
-        Some(
-            [0xfe, 0xed, 0xfa, 0xce | 0xcf]
-                | [0xce | 0xcf, 0xfa, 0xed, 0xfe]
-                | [0xca, 0xfe, 0xba, 0xbe | 0xbf]
-                | [0xbe | 0xbf, 0xba, 0xfe, 0xca]
-        )
-    )
-}
-
 /// Every `X` for which `data` holds the NUL-terminated string `X<suffix>`,
-/// in first-seen order and without repeats, at most eight of them.
+/// in first-seen order and without repeats. These strings do not prove export visibility.
 fn entry_point_names_with_suffix(data: &[u8], suffix: &[u8]) -> Vec<String> {
-    let mut names: Vec<String> = Vec::new();
+    let mut names = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
     let mut from = 0;
     while let Some(at) = find(&data[from..], suffix) {
         let end = from + at;
@@ -57,12 +43,9 @@ fn entry_point_names_with_suffix(data: &[u8], suffix: &[u8]) -> Vec<String> {
             .rposition(|b| !(b.is_ascii_alphanumeric() || *b == b'_'))
             .map_or(0, |p| p + 1);
         if let Ok(name) = std::str::from_utf8(&data[start..end]) {
-            if !name.is_empty() && !names.iter().any(|n| n == name) {
+            if !name.is_empty() && seen.insert(name) {
                 names.push(name.to_owned());
             }
-        }
-        if names.len() == 8 {
-            break;
         }
         from = end + suffix.len();
     }
@@ -70,7 +53,7 @@ fn entry_point_names_with_suffix(data: &[u8], suffix: &[u8]) -> Vec<String> {
 }
 
 /// Every `X` for which `data` holds the NUL-terminated string `X_init_c_api`,
-/// in first-seen order and without repeats, at most eight of them.
+/// in first-seen order and without repeats. These strings do not prove export visibility.
 ///
 /// `X_init_c_api_v2` (the C API v2 entry point) does not count: its string
 /// continues past `_init_c_api`, so the NUL does not follow.
@@ -79,7 +62,7 @@ pub fn entry_point_names(data: &[u8]) -> Vec<String> {
 }
 
 /// Every `X` for which `data` holds the NUL-terminated string `X_init_c_api_v2`,
-/// in first-seen order and without repeats, at most eight of them.
+/// in first-seen order and without repeats. These strings do not prove export visibility.
 pub fn entry_point_names_v2(data: &[u8]) -> Vec<String> {
     entry_point_names_with_suffix(data, ENTRY_SUFFIX_V2)
 }
@@ -102,19 +85,68 @@ pub fn entry_point_note(data: &[u8], output: &Path) -> Option<String> {
 /// `None` when it matches what `DuckDB` will look for.
 pub fn entry_point_note_for_version(data: &[u8], output: &Path, is_v2: bool) -> Option<String> {
     let expected = extension_name(output)?;
-    let (suffix_str, mut found) = if is_v2 {
-        ("_init_c_api_v2", entry_point_names_v2(data))
+    let suffix_str = if is_v2 {
+        "_init_c_api_v2"
     } else {
-        ("_init_c_api", entry_point_names(data))
+        "_init_c_api"
     };
-    if is_macho(data) {
-        for name in &mut found {
-            if let Some(c_name) = name.strip_prefix('_') {
-                *name = c_name.to_owned();
+    match exported_names(data, suffix_str) {
+        Ok(found) => export_note(&found, &expected, suffix_str, output),
+        Err(e) => Some(format!("cannot verify exports for `{expected}{suffix_str}`: {e}. Stamping only adds metadata and does not prove loadability.")),
+    }
+}
+
+fn exported_names(data: &[u8], suffix: &str) -> Result<Vec<String>, String> {
+    use object::{BinaryFormat, Object, ObjectSymbol, SymbolKind, SymbolScope};
+    let file =
+        object::File::parse(data).map_err(|e| format!("unsupported or malformed binary ({e})"))?;
+    let mut names = Vec::new();
+    let macho = file.format() == BinaryFormat::MachO;
+    let mut record = |raw: &[u8]| {
+        if let Ok(symbol) = std::str::from_utf8(raw) {
+            let symbol = if macho {
+                symbol.strip_prefix('_').unwrap_or(symbol)
+            } else {
+                symbol
+            };
+            if let Some(name) = symbol.strip_suffix(suffix).filter(|s| !s.is_empty()) {
+                names.push(name.to_owned());
             }
         }
+    };
+    match file.format() {
+        BinaryFormat::Elf => {
+            for symbol in file.dynamic_symbols() {
+                if symbol.scope() == SymbolScope::Dynamic
+                    && symbol.kind() == SymbolKind::Text
+                    && symbol.is_definition()
+                {
+                    record(symbol.name_bytes().map_err(|e| e.to_string())?);
+                }
+            }
+        }
+        BinaryFormat::MachO | BinaryFormat::Pe => {
+            for export in file.exports().map_err(|e| e.to_string())? {
+                let export = export.map_err(|e| e.to_string())?;
+                if let object::read::NameOrOrdinal::Name(name) = export.name() {
+                    record(name);
+                }
+            }
+        }
+        _ => return Err("unsupported binary format".into()),
     }
-    if found.contains(&expected) {
+    names.sort_unstable();
+    names.dedup();
+    Ok(names)
+}
+
+pub(super) fn export_note(
+    found: &[String],
+    expected: &str,
+    suffix_str: &str,
+    output: &Path,
+) -> Option<String> {
+    if found.iter().any(|name| name == expected) {
         return None;
     }
     Some(if found.is_empty() {

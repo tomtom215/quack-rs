@@ -37,6 +37,8 @@ pub fn help(prog: &str) -> String {
         "Usage: {prog} <input> <output> [OPTIONS]
 
 Append a DuckDB extension metadata footer to a compiled shared library.
+Stamping does not guarantee that DuckDB can LOAD the result. Native C export
+checks cover ELF, thin Mach-O and PE. Every footer field holds up to 32 ASCII bytes.
 
 Arguments:
   <input>   Input .so / .dylib / .dll / .wasm file
@@ -53,7 +55,7 @@ Options (each value can also be given as --option=VALUE):
                                v1.5.6 and v2.0.0 load and older releases refuse.
                                CPP / C_STRUCT_UNSTABLE: the exact DuckDB release the
                                binary is for (e.g. v1.5.5, v2.0.1, or a dev build's
-                               commit hash). On DuckDB 2.x, C_STRUCT_UNSTABLE loads
+                               lowercase hex commit hash of 7 to 32 characters). On DuckDB 2.x, C_STRUCT_UNSTABLE loads
                                through the C API v2 entry point (<name>_init_c_api_v2,
                                behind quack-rs's `capi-v2-unstable` feature).
                                [default: {api}]
@@ -119,32 +121,37 @@ pub fn parse<S: AsRef<OsStr>>(raw: &[S]) -> Result<Command, String> {
         if inline.is_some() && matches!(arg, "--help" | "--dump" | "--replace" | "--wasm") {
             return Err(format!("{arg} takes no value"));
         }
-        let slot = match arg {
-            "-h" | "--help" => return Ok(Command::Help),
-            "--dump" => {
-                dump = true;
-                continue;
-            }
-            "--replace" => {
-                replace = true;
-                continue;
-            }
-            "--wasm" => {
-                wasm = true;
-                continue;
-            }
-            "--abi-type" => &mut abi_type,
-            "--extension-version" => &mut extension_version,
-            "--duckdb-version" => &mut duckdb_version,
-            "--platform" => &mut platform,
-            flag if flag.starts_with('-') && flag.len() > 1 => {
-                return Err(format!("unknown flag: {flag}"))
-            }
-            _ => {
-                positional.push(raw_os);
-                continue;
-            }
-        };
+        let slot =
+            match arg {
+                "-h" | "--help" => return Ok(Command::Help),
+                "--dump" => {
+                    dump = true;
+                    continue;
+                }
+                "--replace" => {
+                    replace = true;
+                    continue;
+                }
+                "--wasm" => {
+                    wasm = true;
+                    continue;
+                }
+                "--version" => return Err(
+                    "use --extension-version for the extension or --duckdb-version for the target"
+                        .into(),
+                ),
+                "--abi-type" => &mut abi_type,
+                "--extension-version" => &mut extension_version,
+                "--duckdb-version" => &mut duckdb_version,
+                "--platform" => &mut platform,
+                flag if flag.starts_with('-') && flag.len() > 1 => {
+                    return Err(format!("unknown flag: {flag}"))
+                }
+                _ => {
+                    positional.push(raw_os);
+                    continue;
+                }
+            };
         // A following flag is not a value: `--platform --dump` used to stamp
         // the platform "--dump". An inline `--flag=value` is taken as given.
         let value = take_flag_value(arg, inline, &mut iter)?;
@@ -172,14 +179,10 @@ pub fn parse<S: AsRef<OsStr>>(raw: &[S]) -> Result<Command, String> {
     }
 
     let extension_version = extension_version.unwrap_or("v0.1.0");
-    if extension_version.is_empty() || extension_version.contains(char::is_whitespace) {
-        return Err(format!(
-            "--extension-version must be non-empty with no whitespace, got {extension_version:?}"
-        ));
-    }
-
+    check_extension_version(extension_version)?;
     let mut warnings = Vec::new();
     let duckdb_version = duckdb_version.unwrap_or(quack_rs::DUCKDB_API_VERSION);
+    super::footer::make_field(duckdb_version).map_err(|e| format!("--duckdb-version: {e}"))?;
     check_duckdb_version(abi_type, duckdb_version, &mut warnings)?;
 
     let platform = resolve_platform(platform, &mut warnings)?;
@@ -197,6 +200,18 @@ pub fn parse<S: AsRef<OsStr>>(raw: &[S]) -> Result<Command, String> {
         wasm,
         warnings,
     }))
+}
+
+fn check_extension_version(extension_version: &str) -> Result<(), String> {
+    if extension_version.is_empty() || extension_version.contains(char::is_whitespace) {
+        return Err(format!(
+            "--extension-version must be non-empty with no whitespace, got {extension_version:?}"
+        ));
+    }
+
+    super::footer::make_field(extension_version)
+        .map(|_| ())
+        .map_err(|e| format!("--extension-version: {e}"))
 }
 
 fn take_flag_value<'a>(
@@ -368,14 +383,14 @@ fn check_duckdb_version(
         ));
         return Ok(());
     }
-    let is_hash = (7..=40).contains(&version.len())
+    let is_hash = (7..=super::footer::FIELD_SIZE).contains(&version.len())
         && version
             .bytes()
             .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase());
     if parse_release(version).is_none() && !is_hash {
         return Err(format!(
             "--duckdb-version for {abi_type} must be the exact DuckDB release (e.g. v1.5.5) or a \
-             dev build's commit hash, got {version:?}"
+             dev build's 7 to 32 character lowercase hex commit hash, got {version:?}"
         ));
     }
     if version == api {
