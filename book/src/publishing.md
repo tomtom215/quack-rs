@@ -106,7 +106,7 @@ extension:
 
 repo:
   github: "yourorg/duckdb-my-extension"
-  # Must be a commit hash, not a branch.
+  # Use a full commit hash or tag. Replace the starter placeholder before submission.
   ref: "0a11ddc058beb2d480ccbfa83e16a68400c5d076"
   # Optional, each a revision to build instead of `ref` (which is built for
   # the newest release, v2.0.0):
@@ -376,10 +376,17 @@ Two things break the footer: a tag longer than the footer's fixed 32-byte versio
 type for extension`), and several tags on one commit (the tool joins them with newlines;
 measured: tags `v0.1.0` and `v0.1.0-rc1` on one commit give the two-line value
 "v0.1.0" then "v0.1.0-rc1"). Keep tags short and put one tag on a released commit. The
-`Makefile` that the scaffold generates since 0.20.0 sets `EXTENSION_VERSION` itself (the
-first tag on `HEAD` if it fits and holds only `A-Za-z0-9._+-`, else the short hash, else the
-Cargo version before the first commit). A project that does not set it, such as one from an
-older scaffold, gets `extension-ci-tools`' value, so the rules above apply to it.
+current scaffold sets `EXTENSION_VERSION` from the first tag on `HEAD` if it
+contains only `A-Za-z0-9._+-`, otherwise the short hash. Before the first
+commit it uses `v` plus the Cargo version. That prefix leaves 31 bytes for
+the package version. The Makefile rejects a final value over 32 bytes,
+including an explicit override. Use a shorter version and reconfigure.
+
+`append_metadata --extension-version` takes the final value. Stamping adds
+a footer and cannot guarantee a successful load. For native C extensions,
+the tool checks exports in ELF, thin Mach-O and PE files. It warns when
+it cannot verify the format. Load the resulting `.duckdb_extension` in
+the target engine and query its functions before distributing it.
 
 ---
 
@@ -593,7 +600,7 @@ make configure
 make release
 ```
 
-**Commit before `make configure`.** `make configure` writes the extension version
+**For older projects without an `EXTENSION_VERSION` fallback, commit before `make configure`.** `make configure` writes the extension version
 into `configure/extension_version.txt` from the tag on `HEAD`, or else the short hash of
 the commit (see [Which version DuckDB shows](#which-version-duckdb-shows)). In a repository
 with no commit, that command fails and its error text ("error: malformed object name
