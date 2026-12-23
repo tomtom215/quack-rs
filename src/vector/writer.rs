@@ -1184,7 +1184,7 @@ impl VectorWriter {
 }
 
 /// Mirrors `Bignum::Verify` and `Bignum::SetHeader` in `DuckDB`'s `bignum.cpp`.
-fn canonical_bignum(bytes: &[u8]) -> bool {
+const fn canonical_bignum(bytes: &[u8]) -> bool {
     let [hi, mid, lo, first, ..] = *bytes else {
         return false;
     };
@@ -1227,7 +1227,9 @@ mod tests {
             let mut bytes = (count | 0x80_0000).to_be_bytes()[1..].to_vec();
             bytes.resize(3 + count as usize, 1);
             assert!(canonical_bignum(&bytes));
-            bytes.iter_mut().for_each(|b| *b = !*b);
+            for b in &mut bytes {
+                *b = !*b;
+            }
             assert!(canonical_bignum(&bytes));
         }
     }

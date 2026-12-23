@@ -6278,6 +6278,10 @@ mod writer_api;
 #[path = "ffi_roundtrip/vector_ops.rs"]
 mod vector_ops;
 
+#[cfg(feature = "duckdb-1-5")]
+#[path = "ffi_roundtrip/vector_traits.rs"]
+mod vector_traits;
+
 #[path = "ffi_roundtrip/chunk_writer_cols.rs"]
 mod chunk_writer_cols;
 

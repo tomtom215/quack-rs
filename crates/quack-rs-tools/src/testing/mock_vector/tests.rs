@@ -530,3 +530,75 @@ fn new_duckdb_types_round_trip_through_mock_vectors() {
     assert_eq!(w.try_get_bit(4), Some(&[0x03, 0xFF][..]));
     assert_eq!(w.try_get_bignum(5), Some(&[0x80, 0x01][..]));
 }
+
+#[test]
+fn mock_getters_preserve_nulls_and_reject_other_types() {
+    let wrong = MockVectorReader::from_strs([Some("1")]);
+    macro_rules! check {
+        ($from:ident,$get:ident,$value:expr) => {{
+            let reader = MockVectorReader::$from([Some($value), None]);
+            assert_eq!(reader.$get(0), Some($value));
+            assert_eq!(reader.$get(1), None);
+            assert_eq!(wrong.$get(0), None);
+        }};
+    }
+    check!(from_i8s, try_get_i8, i8::MIN);
+    check!(from_i16s, try_get_i16, i16::MIN);
+    check!(from_i32s, try_get_i32, i32::MIN);
+    check!(from_i64s, try_get_i64, i64::MIN);
+    check!(from_i128s, try_get_i128, i128::MIN);
+    check!(from_u8s, try_get_u8, u8::MAX);
+    check!(from_u16s, try_get_u16, u16::MAX);
+    check!(from_u32s, try_get_u32, u32::MAX);
+    check!(from_u64s, try_get_u64, u64::MAX);
+    check!(from_u128s, try_get_u128, u128::MAX);
+    check!(from_f32s, try_get_f32, -0.25);
+    check!(from_f64s, try_get_f64, 0.125);
+    check!(from_bools, try_get_bool, false);
+    check!(from_time_ns, try_get_time_ns, 1234);
+    check!(from_timestamp_tz_ns, try_get_timestamp_tz_ns, -1234);
+    check!(
+        from_intervals,
+        try_get_interval,
+        DuckInterval {
+            months: 1,
+            days: -5,
+            micros: 9
+        }
+    );
+    check!(from_bits, try_get_bit, &[3, 0xfa][..]);
+    check!(from_bignums, try_get_bignum, &[0x80, 0, 1, 42][..]);
+    check!(from_blobs, try_get_blob, &[0, 255][..]);
+    let decimal = MockVectorReader::from_decimals(38, [Some(-42), None]);
+    assert_eq!(decimal.try_get_decimal(0), Some(-42));
+    assert_eq!(decimal.try_get_decimal(1), None);
+    assert_eq!(wrong.try_get_decimal(0), None);
+    assert_eq!(decimal.try_get_str(0), None);
+    assert_eq!(wrong.try_get_uuid(0), None);
+}
+
+#[test]
+fn checked_mock_reads_report_row_and_actual_type() {
+    let reader = MockVectorReader::from_bools([Some(false), None]);
+    macro_rules! check {
+        ($method:ident,$name:literal) => {{
+            assert_eq!(
+                reader.$method(0),
+                Err(MockReadError::WrongType {
+                    row: 0,
+                    expected: $name,
+                    actual: "BOOLEAN"
+                })
+            );
+            assert_eq!(reader.$method(1), Err(MockReadError::Null { row: 1 }));
+            assert_eq!(
+                reader.$method(2),
+                Err(MockReadError::OutOfBounds { row: 2, len: 2 })
+            );
+        }};
+    }
+    check!(read_i32_checked, "INTEGER");
+    check!(read_i64_checked, "BIGINT");
+    check!(read_f64_checked, "DOUBLE");
+    check!(read_str_checked, "VARCHAR");
+}
