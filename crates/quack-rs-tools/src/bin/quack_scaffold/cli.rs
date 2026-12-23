@@ -52,7 +52,8 @@ Options (each value can also be given as --option=VALUE):
   --description <TEXT>            What the extension does  [required]
   --maintainer <NAME>             Primary maintainer, one line  [required]
   --github-repo <OWNER/REPO>      The extension's repository  [required]
-  --version <SEMVER>              Package and extension version  [default: 0.1.0]
+  --version <SEMVER>              Cargo package version, max 31 bytes before the footer's
+                                  v prefix  [default: 0.1.0]
   --license <SPDX>                SPDX identifier or expression, e.g. 'MIT OR Apache-2.0'.
                                   The text is written for MIT, Apache-2.0, BSD-2-Clause,
                                   BSD-3-Clause, ISC, 0BSD, MIT-0 and Unlicense; for

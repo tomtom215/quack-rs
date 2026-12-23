@@ -200,6 +200,10 @@ fn invalid_version_rejected() {
             "{bad}: {err}"
         );
     }
+    for size in [31, 32, 33, 40] {
+        config.version = format!("1.0.0-{}", "a".repeat(size - 6));
+        assert_eq!(generate_scaffold(&config).is_ok(), size == 31);
+    }
     for good in ["0.1.0", "1.2.3-rc.1", "1.2.3+build.5"] {
         config.version = good.to_string();
         assert!(generate_scaffold(&config).is_ok(), "{good}");

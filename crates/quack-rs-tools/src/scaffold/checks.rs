@@ -31,6 +31,9 @@ pub(super) fn check_config(
         ))
     })?;
     validate_cargo_version(&config.version)?;
+    // The generated Makefile includes the prefix in the fixed-width field.
+    crate::append_metadata::footer::make_field(&format!("v{}", config.version))
+        .map_err(|e| ExtensionError::new(format!("extension version after adding 'v': {e}")))?;
     if let Some(unlisted) = check_spdx_expression(&config.license)? {
         warnings.push(unlisted);
     }
