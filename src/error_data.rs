@@ -445,6 +445,9 @@ impl ErrorData {
 
     /// Consumes the `ErrorData` and converts it into an [`ExtensionError`].
     ///
+    /// The native handle is not `Send`. Convert on the originating thread
+    /// before sending the owned message across threads. This discards the category.
+    ///
     /// Useful for propagating a structured `DuckDB` error through `?`.
     #[must_use]
     pub fn into_extension_error(self) -> ExtensionError {

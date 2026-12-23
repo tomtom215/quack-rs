@@ -196,14 +196,19 @@ pub trait Registrar {
 
     /// Register a custom `COPY TO` function (`DuckDB` 1.5.0+).
     ///
+    /// The default returns an unsupported error so downstream feature
+    /// unification does not require every registrar to implement this method.
+    ///
     /// # Safety
     ///
     /// The underlying connection must be valid for the duration of this call.
     #[cfg(feature = "duckdb-1-5")]
     unsafe fn register_copy_function(
         &self,
-        builder: CopyFunctionBuilder,
-    ) -> Result<(), ExtensionError>;
+        _builder: CopyFunctionBuilder,
+    ) -> Result<(), ExtensionError> {
+        Err(ExtensionError::new("register_copy_function unsupported by this registrar (for MockRegistrar enable quack-rs-tools/duckdb-1-5)"))
+    }
 
     /// Registers an extension-defined configuration option.
     ///
@@ -211,14 +216,19 @@ pub trait Registrar {
     ///
     /// Returns [`ExtensionError`] if `DuckDB` rejects the option.
     ///
+    /// The default returns an unsupported error so downstream feature
+    /// unification does not require every registrar to implement this method.
+    ///
     /// # Safety
     ///
     /// The underlying connection must be valid.
     #[cfg(feature = "duckdb-1-5")]
     unsafe fn register_config_option(
         &self,
-        builder: crate::config_option::ConfigOptionBuilder,
-    ) -> Result<(), ExtensionError>;
+        _builder: crate::config_option::ConfigOptionBuilder,
+    ) -> Result<(), ExtensionError> {
+        Err(ExtensionError::new("register_config_option unsupported by this registrar (for MockRegistrar enable quack-rs-tools/duckdb-1-5)"))
+    }
 }
 
 /// Wraps the `duckdb_connection` and `duckdb_database` provided to your
