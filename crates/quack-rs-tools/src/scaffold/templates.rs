@@ -296,7 +296,10 @@ pub(super) fn generate_description_yml(config: &ScaffoldConfig) -> String {
     // branch targeting stable as `ref`". The community repository builds
     // exactly this revision and signs the result, so a branch name would make
     // the build unreproducible.
-    let _ = writeln!(yml, "  # Must be a commit hash, not a branch.");
+    let _ = writeln!(
+        yml,
+        "  # Use a full commit hash or tag. Replace the starter placeholder before submission."
+    );
     let _ = writeln!(yml, "  ref: {}", yaml_quoted(&config.git_ref));
     // scripts/build.py builds `ref` for the newest release, `variegata` for
     // v1.5.6, `andium` for v1.4.5 and `ref_next` for a release in preparation.

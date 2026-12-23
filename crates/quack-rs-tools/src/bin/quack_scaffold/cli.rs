@@ -70,8 +70,9 @@ Options (each value can also be given as --option=VALUE):
                                   (e.g. v1.5.5)  [default: {api}]
   --unstable-c-api                Stamp the binary C_STRUCT_UNSTABLE: it loads into
                                   exactly --target-duckdb-version and no other release
-  --git-ref <REV>                 repo.ref in description.yml: the commit hash the
-                                  community build builds  [default: {placeholder}]
+  --git-ref <REV>                 repo.ref in description.yml. Use a full commit hash
+                                  or tag. Replace the starter value before submission.
+                                  [default: {placeholder}]
   --dir <PATH>                    Where to write the project  [default: ./<name>]
   --force                         Overwrite files the scaffold generates that already
                                   exist in --dir (without it, an existing one is an error

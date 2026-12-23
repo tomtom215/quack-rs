@@ -22,6 +22,21 @@ pub(super) fn check_config(
     warnings: &mut Vec<String>,
 ) -> Result<(), ExtensionError> {
     validate_community_extension_name(&config.name)?;
+    // Cargo exposes hyphenated dependency names with underscores in Rust.
+    match config.name.replace('-', "_").as_str() {
+        "std" | "quack_rs" | "libduckdb_sys" => {
+            return Err(ExtensionError::new(format!(
+                "extension name {:?} conflicts with a generated Rust crate name",
+                config.name
+            )));
+        }
+        "duckdb" => {
+            return Err(ExtensionError::new(
+                "extension name duckdb collides with the linked DuckDB host library (libduckdb)",
+            ))
+        }
+        _ => {}
+    }
     // Semver, not the looser `validate_extension_version` that `description.yml`
     // alone would allow: the version is also `[package] version` in Cargo.toml.
     validate_semver(&config.version).map_err(|e| {
@@ -289,6 +304,11 @@ fn validate_github_repo(repo: &str) -> Result<(), ExtensionError> {
 fn validate_git_ref(git_ref: &str) -> Result<(), ExtensionError> {
     let valid = !git_ref.is_empty()
         && !git_ref.starts_with('-')
+        && !git_ref.ends_with('.')
+        && !git_ref.contains("..")
+        && git_ref.split('/').all(|part| {
+            !part.is_empty() && !part.starts_with('.') && part.strip_suffix(".lock").is_none()
+        })
         && git_ref
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'/'));
@@ -296,7 +316,7 @@ fn validate_git_ref(git_ref: &str) -> Result<(), ExtensionError> {
         Ok(())
     } else {
         Err(ExtensionError::new(format!(
-            "git_ref must be a commit hash or tag (letters, digits, '-', '_', '.', '/'), \
+            "git_ref must be a commit hash or valid Git tag (letters, digits, '-', '_', '.', '/'), \
              got {git_ref:?}"
         )))
     }

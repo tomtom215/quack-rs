@@ -71,7 +71,7 @@ pub(super) fn generate_readme(config: &ScaffoldConfig) -> String {
          A pull request to [duckdb/community-extensions](https://github.com/duckdb/community-extensions)\n\
          adds `extensions/{name}/` with two files from this repository:\n\
          \n\
-         - `description.yml`, with `repo.ref` set to the hash of the commit to build.\n\
+         - `description.yml`, with `repo.ref` set to a full commit hash or tag before submission.\n\
          - `docs/function_descriptions.csv`, as `extensions/{name}/docs/function_descriptions.csv`.\n\
            \x20 The extension's page on duckdb.org lists every function it registers, but takes\n\
            \x20 their descriptions and examples only from this file (the C extension API cannot\n\

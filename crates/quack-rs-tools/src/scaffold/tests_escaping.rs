@@ -324,6 +324,15 @@ fn git_ref_must_be_a_hash_or_tag() {
         "v1;rm",
         "a\nb",
         "ref#1",
+        ".hidden",
+        "a/.b",
+        "a..b",
+        "a//b",
+        "release/",
+        "/bad",
+        "a.lock",
+        "a.lock/b",
+        "bad.",
     ] {
         let cfg = ScaffoldConfig {
             git_ref: git_ref.to_string(),
@@ -335,6 +344,7 @@ fn git_ref_must_be_a_hash_or_tag() {
         "0123456789abcdef0123456789abcdef01234567",
         "v1.2.3",
         "release/1.0_rc-1",
+        "release/v2",
         "a-b",
         REF_PLACEHOLDER,
     ] {
