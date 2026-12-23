@@ -15,9 +15,9 @@
 //! `DuckDB` code that throws a C++ exception through the C API (a process
 //! abort from Rust), reads out of bounds (`Value::time_ns(i64::MAX)` crashed
 //! `StringAsTime` with `SIGSEGV`) or prints garbage (`Value::time(-1)` rendered
-//! `00:00:00.00000/`). These constructors accept exactly the range `DuckDB`'s
-//! own SQL produces (see `checks::temporal_in_range`) and return an error for
-//! anything else.
+//! `00:00:00.00000/`). These constructors enforce the SDK's host-specific
+//! range (see `checks::temporal_in_range`). Even on hosts where SQL renders
+//! it, the timestamp payload below negative infinity is excluded.
 //!
 //! `DATE` and `INTERVAL` stay infallible: `DuckDB` renders and converts every
 //! `i32` day count and every interval without throwing.
@@ -59,8 +59,8 @@ fn check(type_id: TypeId, v: i64, method: &str, range: &str) -> Result<i64, Exte
 
 /// The range text for the microsecond-based `TIMESTAMP` types: the finite
 /// span `DuckDB` can render and convert, and the two infinities.
-const TIMESTAMP_RANGE: &str = "TIMESTAMP 290309-12-22 (BC) 00:00:00 to \
-                               294247-01-10 04:00:54.775806, or ±infinity (±i64::MAX)";
+const TIMESTAMP_RANGE: &str =
+    "a TIMESTAMP representable in microseconds on this DuckDB version, or ±infinity (±i64::MAX)";
 
 impl Value {
     /// Creates a `DATE` value from days since 1970-01-01.
@@ -149,9 +149,8 @@ impl Value {
     ///
     /// # Errors
     ///
-    /// `micros` is below `-9_223_372_022_400_000_000`
-    /// (`290309-12-22 (BC) 00:00:00`) and is not `-i64::MAX` (`-infinity`).
-    /// Every larger value is valid; `i64::MAX` is `infinity`.
+    /// The value is `i64::MIN` or lies in the partial first day before
+    /// `DuckDB` 2.0.1. Both infinity sentinels (`±i64::MAX`) are accepted.
     pub fn timestamp(micros: i64) -> Result<Self, ExtensionError> {
         let micros = check(TypeId::Timestamp, micros, "timestamp", TIMESTAMP_RANGE)?;
         Ok(Self {
@@ -178,9 +177,8 @@ impl Value {
     ///
     /// # Errors
     ///
-    /// `seconds` is outside `-9_223_372_022_400..=9_223_372_036_854` and is
-    /// not `±i64::MAX` (`±infinity`): `DuckDB` converts a `TIMESTAMP_S` to
-    /// microseconds to render or cast it, and throws when that overflows.
+    /// Finite seconds must scale to a supported microsecond timestamp.
+    /// The two infinity sentinels are accepted unchanged.
     pub fn timestamp_s(seconds: i64) -> Result<Self, ExtensionError> {
         let seconds = check(TypeId::TimestampS, seconds, "timestamp_s", TIMESTAMP_RANGE)?;
         // SAFETY: a plain by-value struct, range-checked above.
@@ -192,10 +190,8 @@ impl Value {
     ///
     /// # Errors
     ///
-    /// `millis` is outside
-    /// `-9_223_372_022_400_000..=9_223_372_036_854_775` and is not
-    /// `±i64::MAX` (`±infinity`), for the reason given on
-    /// [`timestamp_s`][Self::timestamp_s].
+    /// Finite milliseconds must scale to a supported microsecond timestamp.
+    /// The two infinity sentinels are accepted unchanged.
     pub fn timestamp_ms(millis: i64) -> Result<Self, ExtensionError> {
         let millis = check(TypeId::TimestampMs, millis, "timestamp_ms", TIMESTAMP_RANGE)?;
         // SAFETY: a plain by-value struct, range-checked above.
@@ -207,15 +203,14 @@ impl Value {
     ///
     /// # Errors
     ///
-    /// `nanos` is below `-9_223_286_400_000_000_000` (`1677-09-22 00:00:00`)
-    /// and is not `-i64::MAX` (`-infinity`). Every larger value is valid;
-    /// `i64::MAX` is `infinity`.
+    /// The value is `i64::MIN` or lies in the partial first day before
+    /// `DuckDB` 2.0. Both infinity sentinels (`±i64::MAX`) are accepted.
     pub fn timestamp_ns(nanos: i64) -> Result<Self, ExtensionError> {
         let nanos = check(
             TypeId::TimestampNs,
             nanos,
             "timestamp_ns",
-            "TIMESTAMP_NS 1677-09-22 00:00:00 to 2262-04-11 23:47:16.854775806, or ±infinity (±i64::MAX)",
+            "a TIMESTAMP_NS representable on this DuckDB version, or ±infinity (±i64::MAX)",
         )?;
         // SAFETY: a plain by-value struct, range-checked above.
         let raw = unsafe { duckdb_create_timestamp_ns(duckdb_timestamp_ns { nanos }) };

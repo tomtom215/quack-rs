@@ -357,16 +357,15 @@ impl PreparedStatement<'_> {
     /// # Errors
     ///
     /// See [`bind_i64`][Self::bind_i64]; also refuses, before calling `DuckDB`,
-    /// a value below `290309-12-22 (BC)` other than `-infinity` — the range of
-    /// [`Value::timestamp`][crate::value::Value::timestamp]. `DuckDB` stores
-    /// such a value unchecked and then fails every read of it.
+    /// any payload outside the host range of
+    /// [`Value::timestamp`][crate::value::Value::timestamp].
     pub fn bind_timestamp(&self, index: usize, micros: i64) -> Result<(), ExtensionError> {
         check_temporal(
             TypeId::Timestamp,
             micros,
             "bind_timestamp",
             index,
-            "290309-12-22 (BC) 00:00:00 up to the maximum, or ±infinity",
+            "a timestamp representable on this DuckDB version, or ±infinity",
         )?;
         // SAFETY: `self.statement` is valid for this value's lifetime.
         self.check(
@@ -394,7 +393,7 @@ impl PreparedStatement<'_> {
             micros,
             "bind_timestamp_tz",
             index,
-            "290309-12-22 (BC) 00:00:00 up to the maximum, or ±infinity",
+            "a timestamp representable on this DuckDB version, or ±infinity",
         )?;
         // SAFETY: `self.statement` is valid for this value's lifetime.
         self.check(

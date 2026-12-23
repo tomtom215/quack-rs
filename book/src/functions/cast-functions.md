@@ -26,6 +26,7 @@ quack_rs::cast_callback!(varchar_to_int, |info, count, input, output| {
     let reader = unsafe { VectorReader::from_vector(input, count as usize) };
     let mut writer = unsafe { VectorWriter::new(output) };
 
+    let mut all_ok = true;
     for row in 0..count as usize {
         if !unsafe { reader.is_valid(row) } {
             unsafe { writer.set_null(row) };
@@ -37,6 +38,7 @@ quack_rs::cast_callback!(varchar_to_int, |info, count, input, output| {
             Err(e) => {
                 let msg = format!("cannot cast {:?} to INTEGER: {e}", s);
                 if cast_info.cast_mode() == CastMode::Try {
+                    all_ok = false;
                     // TRY_CAST: record a per-row error, which also sets the row to NULL
                     unsafe { cast_info.set_row_error(&msg, row as idx_t, output) };
                 } else {
@@ -47,7 +49,7 @@ quack_rs::cast_callback!(varchar_to_int, |info, count, input, output| {
             }
         }
     }
-    true
+    all_ok
 });
 
 fn register(con: libduckdb_sys::duckdb_connection)
@@ -132,13 +134,13 @@ the two modes:
 (`FlatVector::SetNull` inside the C API); `row` must be less than the callback's
 `count` — DuckDB does not check it in release builds.
 
-> **The return value does nothing in `TRY_CAST` mode.** DuckDB discards it
-> (`execute_cast.cpp` calls the cast and ignores the result), so returning `false`
-> does **not** turn the chunk into `NULL`s: every row you did not null keeps whatever
-> the output vector held — possibly a previous chunk's value. Null each failed row
-> yourself. The one exception is a panic inside a `cast_callback!` body: the macro
-> then sets every row of the chunk to `NULL`, since nothing the body wrote can be
-> trusted.
+**Return `false` if any conversion failed, even in `CastMode::Try`.**
+DuckDB also uses this mode to convert individual values such as table
+function arguments. Returning `true` can pass a failed argument to the
+bind callback as a successful `NULL`. A SQL `TRY_CAST` projection ignores
+the overall result and uses the output rows, so mark every failed row with
+`set_row_error` and continue. Propagate input `NULL`s without counting them
+as failures. On panic, `cast_callback!` nulls the entire chunk.
 
 In `Normal` mode, set a message before returning `false`. A `cast_callback!` body
 that sets none fails the query with "cast function failed without reporting an

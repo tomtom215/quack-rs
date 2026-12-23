@@ -20,9 +20,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Prepared statements reject out-of-range bind indices before they invalidate statement metadata.
 - `Value::display_string` returns `None` for an incomplete quoted SQL literal cut short by a NUL, including nested strings.
 - SQL macros accept dollar signs in identifiers and UTF-8 dollar tags. Both constructors reject duplicate parameter names ignoring ASCII case.
+- `write_bit` rejects missing data or zeroed padding without changing the row. Encode three set bits as `[5, 0xff]`.
+- Calendar helpers now support the first partial microsecond day on DuckDB 2.0.1. Nanosecond time extraction supports the first partial day from 2.0.0.
+- Cast examples report failed rows to internal callers while preserving successful rows and input NULLs under `TRY_CAST`.
 
 ### Added
 
+- `IntervalComparison` selects DuckDB 1.x or 2.0 normalization for `sql_normalize_with`, `sql_eq_with` and `sql_cmp_with`. Existing const methods keep 1.x behavior.
 - `SecretEntry::try_with_scopes` rejects mixed global and explicit scopes. Existing `with_scopes` callers retain empty-string filtering.
 
 ## [0.21.0] - 2026-12-08

@@ -175,8 +175,8 @@ other scalar constructors are infallible, with two exceptions that return
   2.0.0+; an older engine returns an error). DuckDB stores any payload
   unchecked, and rendering or casting an out-of-range one aborts, crashes or
   prints garbage, so quack-rs accepts exactly the range DuckDB's SQL produces
-  (`TIME` `00:00:00`–`24:00:00`, the `TIMESTAMP` span
-  `290309-12-22 (BC)`–`294247-01-10` plus `±infinity`, and so on) and returns
+  (`TIME` `00:00:00`–`24:00:00`, the [host timestamp range](dates-and-times.md)
+  plus `±infinity`, and so on) and returns
   an error otherwise.
 - `Value::decimal(width, scale, unscaled)`, which checks that `width` is
   `1..=38`, `scale <= width` and `unscaled` has at most `width` digits.

@@ -67,7 +67,7 @@ bytes, which DuckDB would silently truncate.
 
 `append_time` and `append_timestamp` refuse, before calling DuckDB, a payload
 outside the range DuckDB's SQL produces (`TIME` `00:00:00`–`24:00:00`; a
-`TIMESTAMP` from `290309-12-22 (BC)`, plus `-infinity`). DuckDB stores such a
+`TIMESTAMP` in the [host range](dates-and-times.md), including both infinities). DuckDB stores such a
 value unchecked, and reading the row back later fails or crashes.
 
 ## A chunk at a time

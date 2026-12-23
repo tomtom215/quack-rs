@@ -175,3 +175,26 @@ SELECT value FROM gen_series_v2(3);
 SELECT * FROM gen_series_v2(3, step := 4611686018427387904);
 ----
 ERROR: Invalid Input Error: gen_series_v2: value 2 * step 4611686018427387904 is out of range for BIGINT
+
+== T31
+SELECT TRY_CAST(s AS INTEGER), TRY_CAST(d AS BIGINT) FROM (VALUES ('42', 2.5::DOUBLE), ('abc', 1e19), (NULL, NULL), ('-7', -2.5)) t(s,d);
+----
+42,3
+NULL,NULL
+NULL,NULL
+-7,-3
+
+== T32
+SELECT CAST(1e19::DOUBLE AS BIGINT);
+----
+ERROR: Conversion Error: cannot cast
+
+== T33
+SELECT * FROM gen_series_v2(1e19::DOUBLE);
+----
+ERROR: Invalid Input Error: Failed to cast value: cannot cast
+
+== T34
+SELECT * FROM gen_series_v2('abc');
+----
+ERROR: Invalid Input Error: Failed to cast value: Could not convert string 'abc'

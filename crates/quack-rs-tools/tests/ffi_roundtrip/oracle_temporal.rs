@@ -270,8 +270,9 @@ fn timestamp_decomposition_agrees_with_duckdb_for_random_microseconds() {
     // 1.x answers NULL. Those values are not put to the engine on 2.0.0 and are
     // expected to be refused: the 1.x runs hold the engine to that answer.
     // `-i64::MAX` is the negative-infinity sentinel and answers NULL on both.
+    let version = fx.engine_version_tuple();
     let engine_throws =
-        |m: i64| fx.engine_major() >= 2 && m < -9_223_372_022_400_000_000 && m != -i64::MAX;
+        |m: i64| version == (2, 0, 0) && m < -9_223_372_022_400_000_000 && m != -i64::MAX;
     let values: Vec<String> = micros
         .iter()
         .enumerate()
@@ -298,6 +299,14 @@ fn timestamp_decomposition_agrees_with_duckdb_for_random_microseconds() {
         };
         // SAFETY: the fixture initialised the dispatch table.
         let decoded = unsafe { datetime::timestamp_from_micros(m) };
+        // SQL can render a raw payload below the negative infinity marker.
+        // The SDK consistently excludes that payload from calendar operations.
+        if m == i64::MIN && version >= (2, 0, 1) {
+            assert_eq!(row[1].as_deref(), Some("290309-12-21 (BC) 19:59:05.224192"));
+            assert!(decoded.is_none());
+            none += 1;
+            continue;
+        }
         match (&decoded, row[1].as_deref()) {
             (Some(ts), Some(expected)) => {
                 assert_eq!(render_timestamp(*ts), expected, "{m} microseconds");
@@ -432,4 +441,50 @@ fn interval_to_micros_matches_epoch_us_whenever_duckdb_has_an_answer() {
         "{agreed} agreed, {both_refused} both refused"
     );
     eprintln!("interval oracle: {agreed} agreed, {wrapper_only} wrapper-only (documented), {both_refused} both refused");
+}
+
+#[test]
+fn interval_comparisons_match_every_ordered_pair() {
+    use quack_rs::interval::{IntervalComparison, MICROS_PER_DAY as DAY};
+    let fx = Fixture::open();
+    let mode = match fx.engine_major() {
+        1 => IntervalComparison::DuckDb1,
+        2 => IntervalComparison::DuckDb2,
+        host => panic!("characterize interval ordering for host {host}"),
+    };
+    let mut intervals = Vec::new();
+    let mut values = Vec::new();
+    for months in -2..=2 {
+        for days in [-31, -30, -29, -1, 0, 1, 29, 30, 31] {
+            for micros in [-DAY - 1, -DAY, -1, 0, 1, DAY, DAY + 1] {
+                values.push(format!("({}, {months}, {days}, {micros})", intervals.len()));
+                intervals.push(DuckInterval {
+                    months,
+                    days,
+                    micros,
+                });
+            }
+        }
+    }
+    assert_eq!(intervals.len(), 315);
+    let sql = format!("WITH t AS (SELECT i, to_months(m)+to_days(d)+to_microseconds(u) AS v FROM (VALUES {}) p(i,m,d,u))
+        SELECT (a.v=b.v)::VARCHAR, (a.v<b.v)::VARCHAR, (a.v>b.v)::VARCHAR FROM t a CROSS JOIN t b ORDER BY a.i,b.i", values.join(","));
+    let rows = text_rows(&fx, &sql);
+    assert_eq!(rows.len(), 99_225);
+    for (index, row) in rows.iter().enumerate() {
+        let a = intervals[index / intervals.len()];
+        let b = intervals[index % intervals.len()];
+        let cmp = a.sql_cmp_with(b, mode);
+        assert_eq!(cmp, b.sql_cmp_with(a, mode).reverse());
+        for (value, expected) in row
+            .iter()
+            .zip([a.sql_eq_with(b, mode), cmp.is_lt(), cmp.is_gt()])
+        {
+            assert_eq!(
+                value.as_deref(),
+                Some(if expected { "true" } else { "false" }),
+                "{a:?} vs {b:?}"
+            );
+        }
+    }
 }

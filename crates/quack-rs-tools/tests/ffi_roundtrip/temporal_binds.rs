@@ -166,3 +166,83 @@ fn values_over_four_gib_are_refused_by_the_value_constructors() {
     let fits = &huge[..usize::try_from(u32::MAX).expect("fits")];
     assert!(Value::try_blob(fits).is_ok());
 }
+
+#[test]
+fn timestamp_limits_match_calendar_values_and_binds() {
+    use quack_rs::{datetime, value::Value};
+    let fx = Fixture::open();
+    let version = fx.engine_version_tuple();
+    let edges = |floor: i64| {
+        [
+            i64::MIN,
+            i64::MIN + 1,
+            i64::MIN + 2,
+            floor - 1,
+            floor,
+            floor + 1,
+            i64::MAX - 1,
+            i64::MAX,
+        ]
+    };
+    let first = -106_751_991 * datetime::MICROS_PER_DAY;
+    for v in edges(first) {
+        let infinity = v == i64::MAX || v == -i64::MAX;
+        let accepted = infinity || (v > i64::MIN && (version >= (2, 0, 1) || v >= first));
+        let value = Value::timestamp(v);
+        assert_eq!(value.is_ok(), accepted, "{v}");
+        let bound = rendered(&fx, |s| s.bind_timestamp(1, v));
+        assert_eq!(bound.is_ok(), accepted, "{v}: {bound:?}");
+        if let Ok(value) = value {
+            assert_eq!(value.as_timestamp(), Some(v));
+            assert_eq!(value.as_str().unwrap(), bound.unwrap());
+        }
+        // SAFETY: the fixture initialized the dispatch table.
+        let ts = unsafe { datetime::timestamp_from_micros(v) };
+        assert_eq!(ts.is_some(), accepted && !infinity, "{v}");
+        if let Some(ts) = ts {
+            assert_eq!(unsafe { datetime::timestamp_to_micros(ts) }, Some(v));
+        }
+    }
+    if version >= (2, 0, 0) {
+        let time = fx.scalar(
+            "SELECT make_timestamp_ns(-9223372036854775806)::TIME_NS::VARCHAR",
+            |r, i| unsafe { r.read_str(i).to_owned() },
+        );
+        assert_eq!(time.as_deref(), Some("00:12:43.145224194"));
+    }
+    let ns_floor = -106_751 * 86_400_000_000_000_i64;
+    for v in edges(ns_floor) {
+        let infinity = v == i64::MAX || v == -i64::MAX;
+        let accepted = infinity || (v > i64::MIN && (version >= (2, 0, 0) || v >= ns_floor));
+        let value = Value::timestamp_ns(v);
+        assert_eq!(value.is_ok(), accepted, "{v}");
+        if let Ok(value) = value {
+            assert_eq!(value.as_timestamp_ns(), Some(v));
+            #[cfg(feature = "duckdb-1-5")]
+            if !infinity {
+                assert_eq!(
+                    value.as_time_ns(),
+                    Some(v.rem_euclid(86_400_000_000_000)),
+                    "{v}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn timestamptz_date_getter_and_utc_sql() {
+    use quack_rs::value::Value;
+    let fx = Fixture::open();
+    fx.query("SET TimeZone='UTC'");
+    for micros in [-1_i64, 0, 86_400_000_001] {
+        let raw = Value::timestamp_tz(micros).unwrap();
+        let sql = format!("SELECT (make_timestamptz({micros})::DATE - DATE '1970-01-01')::INTEGER");
+        let date = fx.scalar(&sql, |r, i| unsafe { r.read_i32(i) });
+        assert_eq!(
+            date,
+            Some(i32::try_from(micros.div_euclid(86_400_000_000)).unwrap())
+        );
+        assert_eq!(raw.as_date(), None, "{micros}");
+    }
+}

@@ -68,13 +68,28 @@ let micros = unsafe { datetime::timestamp_to_micros(ts) };   // Option<i64>
 Several of DuckDB's conversions **throw a C++ exception** on bad input, and the
 C API does not catch it — so calling them directly with, say, month 13 aborts
 the whole process ("Rust cannot catch foreign exceptions"). The wrappers apply
-DuckDB's own conditions first and return `None` instead:
+DuckDB's own conditions first and return `None` for invalid input.
+
+For microsecond timestamps, the SDK’s first finite instant is
+`-106_751_991 * MICROS_PER_DAY` before DuckDB 2.0.1 and `i64::MIN + 2`
+starting with 2.0.1. For nanoseconds the lower bound changes from
+`-106_751 * 86_400_000_000_000` to `i64::MIN + 2` in 2.0.0. Both units
+end at `i64::MAX - 1`. Values and binds can also represent the infinity
+sentinels `±i64::MAX`. Calendar helpers require finite instants.
+The SDK rejects `i64::MIN`, which lies below the negative infinity marker,
+even though DuckDB 2.0.1 can render that raw value via `make_timestamp` or
+`make_timestamp_ns`.
+
+To obtain a local date from `TIMESTAMPTZ`, use SQL `ts::DATE` on a
+connection with the desired time zone. For UTC, set `SET TimeZone='UTC'`.
+`Value::as_date` uses a connection-free C API cast that can return `None`
+even when the SQL cast succeeds.
 
 | Function | Returns `None` when |
 |----------|---------------------|
 | `date_to_days` | month not 1–12, day not in that month (leap years included), or the date is outside 5877642-06-25 BC – 5881580-07-10; `datetime::is_valid_date` is the same check |
-| `timestamp_from_micros` | the value is `±infinity`, or below `-106_751_991 * MICROS_PER_DAY` (which includes `i64::MIN`) |
-| `timestamp_to_micros` | the date is invalid, the result overflows `i64`, or it lands on `±infinity` |
+| `timestamp_from_micros` | the value is infinite or outside the host’s finite range |
+| `timestamp_to_micros` | the date is invalid or the result falls outside the host’s finite range |
 | `time_from_micros` | the value is outside `0..=MICROS_PER_DAY` (`00:00:00`–`24:00:00`) |
 | `time_tz_bits` | the time is outside `0..=MICROS_PER_DAY`, or the offset beyond ±15:59:59 (`TIME_TZ_MAX_OFFSET_SECONDS`) |
 | `time_tz_from_bits` | the bits decode to a time or offset that `time_tz_bits` would refuse |

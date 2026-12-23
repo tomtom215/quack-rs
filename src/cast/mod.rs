@@ -85,6 +85,7 @@
 //!     let reader = unsafe { VectorReader::from_vector(input, count as usize) };
 //!     let mut writer = unsafe { VectorWriter::new(output) };
 //!
+//!     let mut all_ok = true;
 //!     for row in 0..count as usize {
 //!         if !unsafe { reader.is_valid(row) } {
 //!             unsafe { writer.set_null(row) };
@@ -95,6 +96,7 @@
 //!             Ok(v) => unsafe { writer.write_i32(row, v) },
 //!             Err(e) => {
 //!                 if cast_info.cast_mode() == CastMode::Try {
+//!                     all_ok = false;
 //!                     let msg = format!("cannot cast {:?} to INTEGER: {e}", s);
 //!                     unsafe { cast_info.set_row_error(&msg, row as idx_t, output) };
 //!                     unsafe { writer.set_null(row) };
@@ -106,7 +108,7 @@
 //!             }
 //!         }
 //!     }
-//!     true
+//!     all_ok
 //! }
 //!
 //! // fn register(con: duckdb_connection) -> Result<(), quack_rs::error::ExtensionError> {
