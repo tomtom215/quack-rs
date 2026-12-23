@@ -27,6 +27,11 @@
 //! | `aggregate_finalize_callback!` | aggregate finalize | `duckdb_aggregate_function_set_error` |
 //! | `aggregate_destroy_callback!` | aggregate state destructor | *(no error channel — panic is swallowed)* |
 //! | `cast_callback!` | cast function | `duckdb_cast_function_set_error`, returns `false` |
+//! | `cast_callback_result!` | fallible cast | `duckdb_cast_function_set_error`, returns `false` |
+//! | `copy_bind_callback!` | COPY bind (1.5+) | `duckdb_copy_function_bind_set_error` |
+//! | `copy_global_init_callback!` | COPY global init (1.5+) | `duckdb_copy_function_global_init_set_error` |
+//! | `copy_sink_callback!` | COPY sink (1.5+) | `duckdb_copy_function_sink_set_error` |
+//! | `copy_finalize_callback!` | COPY finalize (1.5+) | `duckdb_copy_function_finalize_set_error` |
 //! | `replacement_scan_callback!` | replacement scan | `duckdb_replacement_scan_set_error` |
 //!
 //! # `panic = "abort"`
@@ -1310,4 +1315,22 @@ mod cast_error_flag_tests {
         let fresh = Guard::enter();
         assert!(!fresh.was_reported());
     }
+}
+
+#[test]
+fn callback_inventory_matches_public_macros() {
+    use std::collections::BTreeSet;
+    let source = include_str!("callback.rs");
+    let macros: BTreeSet<_> = source
+        .lines()
+        .filter_map(|line| line.strip_prefix("macro_rules! "))
+        .filter_map(|line| line.split_whitespace().next())
+        .filter(|name| !name.starts_with("__"))
+        .collect();
+    let documented: BTreeSet<_> = source
+        .lines()
+        .filter_map(|line| line.strip_prefix("//! | `"))
+        .filter_map(|line| line.split_once("!`").map(|(name, _)| name))
+        .collect();
+    assert_eq!(macros, documented);
 }

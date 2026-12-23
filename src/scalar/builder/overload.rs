@@ -254,7 +254,20 @@ impl ScalarOverloadBuilder {
     /// Attaches arbitrary data to this overload.
     ///
     /// The data pointer is available inside the callback via
-    /// `duckdb_function_get_extra_info`. The `destroy` callback is called by
+    /// `duckdb_scalar_function_get_extra_info`. Borrow the pointer during
+    /// execution and leave ownership with the registered function.
+    ///
+    /// ```rust,no_run
+    /// use quack_rs::scalar::ScalarFunctionInfo;
+    /// quack_rs::scalar_callback!(read_payload, |info, _input, _output| {
+    ///     // SAFETY: DuckDB supplied this execution handle. The builder
+    ///     // attached a boxed i64 and retains it throughout the call.
+    ///     let info = unsafe { ScalarFunctionInfo::new(info) };
+    ///     let _value = unsafe { *info.get_extra_info().cast::<i64>() };
+    /// });
+    /// ```
+    ///
+    /// The `destroy` callback is called by
     /// `DuckDB` when the function is dropped to free the data.
     ///
     /// # Safety

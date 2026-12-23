@@ -208,6 +208,21 @@ impl TableFunctionBuilder {
         self.projection_pushdown
     }
 
+    /// Typed callbacks own the payload and cannot supply raw local state.
+    pub(super) fn check_typed_payload(&self) -> Result<(), ExtensionError> {
+        let conflict = if self.extra_info.is_some() {
+            "extra_info"
+        } else if self.local_init.is_some() {
+            "local_init"
+        } else {
+            return Ok(());
+        };
+        Err(ExtensionError::new(format!(
+            "typed table function '{}': remove {conflict} before with_state/with_bind_init or use the raw builder",
+            self.name()
+        )))
+    }
+
     /// Records `what` if the builder is already wired to typed closures.
     const fn note_replacement(&mut self, what: &'static str) {
         if self.typed && self.replaced_after_typed.is_none() {
