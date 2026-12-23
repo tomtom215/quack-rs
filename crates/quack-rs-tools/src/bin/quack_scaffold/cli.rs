@@ -52,7 +52,8 @@ Options (each value can also be given as --option=VALUE):
   --description <TEXT>            What the extension does  [required]
   --maintainer <NAME>             Primary maintainer, one line  [required]
   --github-repo <OWNER/REPO>      The extension's repository  [required]
-  --version <SEMVER>              Package and extension version  [default: 0.1.0]
+  --version <SEMVER>              Cargo package version, max 31 bytes before the footer's
+                                  v prefix  [default: 0.1.0]
   --license <SPDX>                SPDX identifier or expression, e.g. 'MIT OR Apache-2.0'.
                                   The text is written for MIT, Apache-2.0, BSD-2-Clause,
                                   BSD-3-Clause, ISC, 0BSD, MIT-0 and Unlicense; for
@@ -69,8 +70,9 @@ Options (each value can also be given as --option=VALUE):
                                   (e.g. v1.5.5)  [default: {api}]
   --unstable-c-api                Stamp the binary C_STRUCT_UNSTABLE: it loads into
                                   exactly --target-duckdb-version and no other release
-  --git-ref <REV>                 repo.ref in description.yml: the commit hash the
-                                  community build builds  [default: {placeholder}]
+  --git-ref <REV>                 repo.ref in description.yml. Use a full commit hash
+                                  or tag. Replace the starter value before submission.
+                                  [default: {placeholder}]
   --dir <PATH>                    Where to write the project  [default: ./<name>]
   --force                         Overwrite files the scaffold generates that already
                                   exist in --dir (without it, an existing one is an error
@@ -168,14 +170,9 @@ pub fn parse(raw: &[OsString]) -> Result<Command, String> {
                 continue;
             }
         };
-        // A following flag is not a value; `--flag=-value` is taken as given.
         let value = match inline {
             Some(value) => value,
-            None => match iter.next().map(|v| utf8(v)).transpose()? {
-                Some(v) if !v.starts_with('-') => v,
-                Some(v) => return Err(format!("{flag} requires a value, got the flag {v:?}")),
-                None => return Err(format!("{flag} requires a value")),
-            },
+            None => following_value(flag, iter.next())?,
         };
         if slot.replace(value.to_string()).is_some() {
             return Err(format!("{flag} given more than once"));
@@ -225,4 +222,16 @@ fn utf8(arg: &OsStr) -> Result<&str, String> {
             arg.to_string_lossy()
         )
     })
+}
+
+// A following flag is not a value. Inline --flag=-value is taken as given.
+fn following_value<'a>(flag: &str, next: Option<&'a OsString>) -> Result<&'a str, String> {
+    match next.map(|v| utf8(v)).transpose()? {
+        Some(v) if !v.starts_with('-') => Ok(v),
+        Some(v) => Err(format!("{flag} requires a value, got the flag {v:?}")),
+        None if flag == "--version" => {
+            Err("--version requires a value for the generated Cargo package (e.g. 0.1.0)".into())
+        }
+        None => Err(format!("{flag} requires a value")),
+    }
 }

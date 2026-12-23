@@ -208,3 +208,42 @@ fn a_non_utf8_argument_is_an_error_not_a_panic() {
         text(&out.stderr)
     );
 }
+
+#[test]
+fn invalid_names_refs_and_footer_widths_leave_no_project() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dest = tmp.path().join("generated");
+    for name in ["std", "quack_rs", "libduckdb_sys", "duckdb"] {
+        let out = Command::new(env!("CARGO_BIN_EXE_quack_scaffold"))
+            .arg(name)
+            .args(REQUIRED)
+            .arg("--dir")
+            .arg(&dest)
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "{name}");
+        assert!(text(&out.stderr).contains(name), "{out:?}");
+        assert!(!dest.exists());
+    }
+    for tag in ["a/.hidden", "a..b", "a//b", "a.lock", "a/", "a."] {
+        assert!(!run(&dest, &["--git-ref", tag]).status.success());
+        assert!(!dest.exists());
+    }
+    for len in [32, 33, 40] {
+        let version = format!("1.0.0-{}", "a".repeat(len - 6));
+        let out = run(&dest, &["--version", &version]);
+        assert!(!out.status.success());
+        assert!(text(&out.stderr).contains("32"), "{out:?}");
+        assert!(!dest.exists());
+    }
+}
+
+#[test]
+fn version_takes_the_generated_package_version() {
+    let out = Command::new(env!("CARGO_BIN_EXE_quack_scaffold"))
+        .arg("--version")
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(text(&out.stderr).contains("generated Cargo package"));
+}

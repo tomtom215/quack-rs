@@ -93,6 +93,17 @@ fn harness_combine_bug_demo_missing_config() {
     assert_eq!(result.counts[0], 100, "data is preserved");
 }
 
+// Cargo replaces the manifest and includes Cargo.toml.orig in the archive.
+// Never interpret an unpacking directory's ancestors as the SDK checkout.
+fn checkout_root() -> Option<&'static std::path::Path> {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    if dir.join("Cargo.toml.orig").is_file() {
+        return None;
+    }
+    let root = dir.parent()?.parent()?;
+    root.join("crates/quack-rs-tools").eq(dir).then_some(root)
+}
+
 #[test]
 fn scaffold_generated_code_compiles() {
     use quack_rs_tools::scaffold::{generate_scaffold, ScaffoldConfig};
@@ -121,19 +132,13 @@ fn scaffold_generated_code_compiles() {
     let tmp = tmp.path().to_path_buf();
     fs::create_dir_all(tmp.join("src")).unwrap();
 
-    let crate_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-    let workspace_root = crate_dir
-        .parent()
-        .and_then(|p| p.parent())
-        .expect("workspace root");
-    let path_dep = format!(
-        "quack-rs = {{ path = \"{}\" }}",
-        workspace_root.display().to_string().replace('\\', "/")
-    );
-    let tools_path_dep = format!(
-        "quack-rs-tools = {{ path = \"{}\" }}",
-        crate_dir.display().to_string().replace('\\', "/")
-    );
+    // In an archive, test exactly the registry dependency the user gets.
+    let sdk = checkout_root().map(|root| {
+        format!(
+            "quack-rs = {{ path = {:?} }}",
+            root.display().to_string().replace('\\', "/")
+        )
+    });
 
     for f in &files {
         let dest = tmp.join(&f.path);
@@ -141,15 +146,13 @@ fn scaffold_generated_code_compiles() {
             fs::create_dir_all(parent).unwrap();
         }
 
-        if f.path == "Cargo.toml" {
+        if let ("Cargo.toml", Some(path_dep)) = (f.path.as_str(), sdk.as_ref()) {
             let patched: String = f
                 .content
                 .lines()
                 .map(|line| {
                     if line.trim_start().starts_with("quack-rs = {") {
                         path_dep.as_str()
-                    } else if line.trim_start().starts_with("quack-rs-tools = {") {
-                        tools_path_dep.as_str()
                     } else {
                         line
                     }
@@ -157,7 +160,7 @@ fn scaffold_generated_code_compiles() {
                 .collect::<Vec<_>>()
                 .join("\n");
             assert!(
-                patched.contains(&path_dep),
+                patched.contains(path_dep.as_str()),
                 "the quack-rs dependency line was not rewritten to a path dep"
             );
             fs::write(&dest, patched).unwrap();
@@ -578,16 +581,14 @@ fn release_profile_value(manifest: &str, key: &str) -> Option<String> {
 fn the_example_obeys_the_crates_own_release_profile_rules() {
     use quack_rs_tools::validate::validate_release_profile;
 
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .and_then(|p| p.parent())
-        .expect("workspace root");
-    if !root.join("examples").is_dir() {
-        eprintln!(
-            "SKIPPED the_example_obeys_the_crates_own_release_profile_rules: examples/ not present"
-        );
+    let license = include_bytes!("../LICENSE");
+    assert!(license.starts_with(b"MIT License"));
+    let Some(root) = checkout_root() else {
+        // hello-ext is a checkout fixture. The generated release profile
+        // is independently validated in this suite, including in archives.
         return;
-    }
+    };
+    assert_eq!(std::fs::read(root.join("LICENSE")).unwrap(), license);
     let path = root.join("examples/hello-ext/Cargo.toml");
     let manifest =
         std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
@@ -617,14 +618,16 @@ fn every_manifest_states_the_same_bindings_requirement() {
         rest.split('"').next().expect("closing quote").to_owned()
     }
 
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .and_then(|p| p.parent())
-        .expect("workspace root");
-    let read = |rel: &str| {
-        std::fs::read_to_string(root.join(rel)).unwrap_or_else(|e| panic!("{rel}: {e}"))
+    let packaged = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml.orig");
+    let manifest = if packaged.is_file() {
+        packaged
+    } else {
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml")
     };
-    let expected = requirement(&read("Cargo.toml"), "Cargo.toml");
+    let expected = requirement(
+        &std::fs::read_to_string(manifest).unwrap(),
+        "tools manifest",
+    );
 
     let config = quack_rs_tools::scaffold::ScaffoldConfig {
         name: "my_ext".to_string(),
@@ -643,11 +646,12 @@ fn every_manifest_states_the_same_bindings_requirement() {
         expected
     );
 
-    if !root.join("examples").is_dir() {
-        return;
-    }
+    let Some(root) = checkout_root() else { return };
+    let read = |rel: &str| {
+        std::fs::read_to_string(root.join(rel)).unwrap_or_else(|e| panic!("{rel}: {e}"))
+    };
     for rel in [
-        "crates/quack-rs-tools/Cargo.toml",
+        "Cargo.toml",
         "examples/hello-ext/Cargo.toml",
         "fuzz/Cargo.toml",
         "benches/engine/Cargo.toml",

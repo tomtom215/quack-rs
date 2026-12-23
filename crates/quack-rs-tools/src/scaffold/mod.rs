@@ -88,7 +88,8 @@ pub struct ScaffoldConfig {
     /// Extension name (must pass
     /// [`validate_community_extension_name`][crate::validate::validate_community_extension_name]:
     /// well formed, and not a `DuckDB` alias such as `s3` or a core extension
-    /// name such as `json`).
+    /// name such as `json`). Avoid `std`, `quack_rs`, `libduckdb_sys` and
+    /// `duckdb`, which collide with Rust crates or the host library.
     pub name: String,
     /// Short description of the extension.
     ///
@@ -103,6 +104,7 @@ pub struct ScaffoldConfig {
     /// (and `cargo` refuses anything else) as well as the version in
     /// `description.yml`. Must pass [`validate_semver`][crate::validate::validate_semver],
     /// with every numeric part at most `u64::MAX` (what Cargo can read).
+    /// The version must fit in 31 bytes so the Makefile can prepend `v`.
     pub version: String,
     /// The license: an SPDX identifier or expression such as `MIT OR
     /// Apache-2.0`. One that [`validate_spdx_license`][crate::validate::validate_spdx_license]
@@ -175,24 +177,19 @@ pub struct ScaffoldConfig {
     pub use_unstable_c_api: bool,
     /// Value written as `repo.ref` in the generated `description.yml`.
     ///
-    /// **Must be a commit hash**, not a branch. `DuckDB`'s community-extension
-    /// documentation is explicit — "Provide the hash of the latest commit on
-    /// the branch targeting stable as `ref`" — because the repository builds
-    /// exactly this revision and signs the result, so a moving reference would
-    /// make the build unreproducible. Of the 395 `description.yml` files in
-    /// `duckdb/community-extensions` at commit `845779e`, 384 pin a full
-    /// 40-character hash and 11 a tag; none uses a branch. Letters, digits,
-    /// `-`, `_`, `.` and `/` only.
+    /// Prefer a full commit hash. A tag such as `release/v2` is accepted.
+    /// Only ASCII letters, digits, `-`, `_`, `.` and `/` are allowed. The
+    /// generator checks syntax offline and cannot distinguish a branch
+    /// from a tag. Avoid moving branches for reproducible builds.
     ///
-    /// Defaults to [`REF_PLACEHOLDER`], which is deliberately not a valid
-    /// revision so it cannot be submitted by accident.
+    /// The starter default [`REF_PLACEHOLDER`] must be replaced before submission.
     pub git_ref: String,
 }
 
 /// Placeholder written as `repo.ref` when [`ScaffoldConfig::git_ref`] is left
 /// at its default.
 ///
-/// Deliberately not a valid git revision: `ref` must be pinned before the
+/// A recognizable starter value. Pin `ref` before the
 /// `description.yml` is submitted, and a scaffold that emitted `main` would
 /// look correct while producing an unreproducible build.
 pub const REF_PLACEHOLDER: &str = "REPLACE_WITH_COMMIT_HASH";

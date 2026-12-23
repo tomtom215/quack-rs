@@ -94,7 +94,7 @@ this machine's):
   append_metadata {library} build/release/{name}.duckdb_extension --abi-type {abi} --extension-version v{version} --duckdb-version {target}
 
 Before submitting to duckdb/community-extensions, commit and set repo.ref in
-description.yml to the commit's hash.",
+description.yml to a full commit hash or tag.",
         count = files.len(),
         dir = dir.display(),
         cd = shell_word(&dir.to_string_lossy()),

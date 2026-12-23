@@ -124,7 +124,7 @@ fn the_extension_version_fits_the_footer_field() {
     let block = fragment(
         &makefile(),
         "ifeq ($(EXTENSION_VERSION),)",
-        "EXTENSION_VERSION := v$(shell",
+        "$(error EXTENSION_VERSION",
     );
     let block = format!("{block}endif\n");
     let tmp = tempfile::tempdir().unwrap();
@@ -140,6 +140,17 @@ fn the_extension_version_fits_the_footer_field() {
     git(dir, &["init", "-q"]);
     assert_eq!(extension_version(dir, &block, &[]), "v0.4.2");
 
+    for size in [31, 32, 33, 40] {
+        let version = format!("1.0.0-{}", "a".repeat(size - 6));
+        std::fs::write(dir.join("Cargo.toml"), format!("version = \"{version}\"\n")).unwrap();
+        if size == 31 {
+            assert_eq!(extension_version(dir, &block, &[]), format!("v{version}"));
+        } else {
+            let out = run(dir, "make", &["-s", "-f", "version.mk", "show"], &[]);
+            assert!(!out.status.success());
+            assert!(String::from_utf8_lossy(&out.stderr).contains("32 bytes"));
+        }
+    }
     git(dir, &["commit", "-q", "--allow-empty", "-m", "one"]);
     let hash = String::from_utf8(run(dir, "git", &["rev-parse", "--short", "HEAD"], &[]).stdout)
         .unwrap()
@@ -147,11 +158,20 @@ fn the_extension_version_fits_the_footer_field() {
         .to_string();
     assert_eq!(extension_version(dir, &block, &[]), hash);
 
-    // A tag that does not fit, or holds a character the shell would see.
-    for tag in ["v1.0.0-a-very-long-pre-release-name", "it's", "a;b", "$x"] {
+    // A tag with shell syntax falls back to the commit hash.
+    for tag in ["it's", "a;b", "$x"] {
         git(dir, &["tag", tag]);
         assert_eq!(extension_version(dir, &block, &[]), hash, "{tag}");
         git(dir, &["tag", "-d", tag]);
+    }
+
+    for size in [32, 33, 40] {
+        let tag = "v".repeat(size + 1);
+        git(dir, &["tag", &tag]);
+        let out = run(dir, "make", &["-s", "-f", "version.mk", "show"], &[]);
+        assert!(!out.status.success());
+        assert!(String::from_utf8_lossy(&out.stderr).contains("32 bytes"));
+        git(dir, &["tag", "-d", &tag]);
     }
 
     // Exactly 32 bytes fits; of two tags, the first git lists.

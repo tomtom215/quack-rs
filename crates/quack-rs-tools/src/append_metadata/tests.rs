@@ -565,15 +565,17 @@ fn a_signed_version_component_is_rejected() {
     parse_err("in out --abi-type C_STRUCT_UNSTABLE --duckdb-version v1.+5.5");
 }
 
-/// A commit hash is 7 to 40 lowercase hex digits.
+/// A commit hash is 7 to 32 lowercase hex digits.
 #[test]
-fn a_commit_hash_is_seven_to_forty_lowercase_hex_digits() {
+fn a_commit_hash_is_seven_to_thirty_two_lowercase_hex_digits() {
     parse_ok("in out --abi-type CPP --duckdb-version 1f0067f");
     parse_ok(&format!(
         "in out --abi-type CPP --duckdb-version {}",
-        "a".repeat(40)
+        "a".repeat(32)
     ));
     for bad in [
+        "a".repeat(33),
+        "a".repeat(40),
         "1f0067".to_owned(),
         "a".repeat(41),
         "zzzzzzz".to_owned(),
@@ -641,6 +643,24 @@ fn the_entry_point_names_are_read_from_the_string_table() {
 }
 
 #[test]
+fn both_scanners_keep_all_distinct_names_in_first_seen_order() {
+    let expected = ["z", "a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k"];
+    let mut data = Vec::new();
+    for name in expected.into_iter().chain(["a", "k"]) {
+        data.extend_from_slice(format!("{name}_init_c_api\0{name}_init_c_api_v2\0").as_bytes());
+    }
+    data.extend_from_slice(b"last_init_c_api");
+    assert_eq!(entry::entry_point_names(&data), expected);
+    assert_eq!(entry::entry_point_names_v2(&data), expected);
+    data.push(0);
+    assert_eq!(
+        entry::entry_point_names(&data),
+        [&expected[..], &["last"]].concat()
+    );
+    assert_eq!(entry::entry_point_names_v2(&data), expected);
+}
+
+#[test]
 fn the_extension_name_is_the_output_file_name_without_its_suffix() {
     use std::path::Path;
     let name = |p: &str| entry::extension_name(Path::new(p));
@@ -662,12 +682,9 @@ fn the_extension_name_is_the_output_file_name_without_its_suffix() {
 fn a_mismatched_entry_point_is_explained_and_a_matching_one_is_silent() {
     use std::path::Path;
     let out = Path::new("my_ext.duckdb_extension");
-    assert_eq!(
-        entry::entry_point_note(&symbols(&["my_ext_init_c_api"]), out),
-        None
-    );
-
-    let note = entry::entry_point_note(&symbols(&["other_init_c_api"]), out).expect("a note");
+    let check = |names: &[String]| entry::export_note(names, "my_ext", "_init_c_api", out);
+    assert_eq!(check(&["my_ext".into()]), None);
+    let note = check(&["other".into()]).expect("a note");
     assert!(note.contains("`other_init_c_api`"), "{note}");
     assert!(note.contains("`my_ext_init_c_api`"), "{note}");
     assert!(
@@ -675,7 +692,7 @@ fn a_mismatched_entry_point_is_explained_and_a_matching_one_is_silent() {
         "names the file to use: {note}"
     );
 
-    let note = entry::entry_point_note(&symbols(&[]), out).expect("a note");
+    let note = check(&[]).expect("a note");
     assert!(note.contains("exports no"), "{note}");
     assert!(note.contains("cdylib"), "{note}");
 }
@@ -724,44 +741,23 @@ fn the_name_is_duckdbs_lowercased_base_name_and_a_mach_o_underscore_is_not_part_
         Some("my_ext")
     );
     let out = Path::new("my_ext.duckdb_extension");
-    // A thin 64-bit Mach-O: the symbol is `_my_ext_init_c_api`.
-    let mut macho = vec![0xcf, 0xfa, 0xed, 0xfe];
-    macho.extend_from_slice(b"\0\x01_my_ext_init_c_api\0");
-    assert_eq!(entry::entry_point_note(&macho, out), None);
-    // An ELF symbol with a leading underscore is another name.
-    assert!(entry::entry_point_note(&symbols(&["_my_ext_init_c_api"]), out).is_some());
-    // DuckDB lowercases the file name, not the symbol.
-    let upper = Path::new("My_Ext.duckdb_extension");
-    assert_eq!(
-        entry::entry_point_note(&symbols(&["my_ext_init_c_api"]), upper),
-        None
-    );
-    assert!(entry::entry_point_note(&symbols(&["My_Ext_init_c_api"]), upper).is_some());
-    assert_eq!(
-        entry::entry_point_note(
-            &symbols(&["my_ext_init_c_api"]),
-            Path::new("my_ext.v1.duckdb_extension")
-        ),
-        None
-    );
-
-    // Universal Mach-O binaries (FAT_CIGAM, FAT_MAGIC_64, FAT_CIGAM_64) also strip `_`.
+    // Neither magic bytes nor a matching string prove a dynamic export.
     for magic in [
+        [0xcf, 0xfa, 0xed, 0xfe],
         [0xbe, 0xba, 0xfe, 0xca],
         [0xca, 0xfe, 0xba, 0xbf],
         [0xbf, 0xba, 0xfe, 0xca],
     ] {
-        let mut fat = magic.to_vec();
-        fat.extend_from_slice(b"\0\x01_my_ext_init_c_api\0");
-        assert_eq!(entry::entry_point_note(&fat, out), None, "{magic:x?}");
+        let mut image = magic.to_vec();
+        image.extend_from_slice(b"\0\x01_my_ext_init_c_api\0");
+        assert!(entry::entry_point_note(&image, out)
+            .unwrap()
+            .contains("cannot verify"));
     }
-
-    // C API v2 entry point checking looks for `<name>_init_c_api_v2`.
-    assert_eq!(
-        entry::entry_point_note_for_version(&symbols(&["my_ext_init_c_api_v2"]), out, true),
-        None
-    );
-    let note = entry::entry_point_note_for_version(&symbols(&["my_ext_init_c_api"]), out, true)
-        .expect("v1 symbol does not satisfy v2");
-    assert!(note.contains("my_ext_init_c_api_v2"), "{note}");
+    for other in ["_my_ext", "My_Ext"] {
+        assert!(entry::export_note(&[other.into()], "my_ext", "_init_c_api", out).is_some());
+    }
+    let note = entry::entry_point_note_for_version(&symbols(&["my_ext_init_c_api_v2"]), out, true)
+        .unwrap();
+    assert!(note.contains("cannot verify") && note.contains("my_ext_init_c_api_v2"));
 }

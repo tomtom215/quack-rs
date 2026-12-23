@@ -135,7 +135,7 @@ clean_all: clean_configure clean
 /// yet git's error message. Several tags, a tag over 32 bytes or that message
 /// overflow the field, and `DuckDB` 2.0 refuses the file (`INTERNAL Error:
 /// Unknown ABI type for extension`). So this sets `EXTENSION_VERSION`, which
-/// `base.Makefile` then writes instead: the first tag on HEAD if it fits and
+/// `base.Makefile` then writes instead: the first tag on HEAD if it
 /// holds only `A-Za-z0-9._+-` (it reaches a shell `echo` in `base.Makefile`),
 /// else the short hash, else the package version. No `#` anywhere: make before
 /// 4.3 (macOS ships 3.81) reads one inside `$(shell …)` as a comment. And no
@@ -152,10 +152,15 @@ const VERSION_BLOCK: &str = r#"
 # configure/extension_version.txt: run `make clean_all configure` after
 # committing or tagging.
 ifeq ($(EXTENSION_VERSION),)
-EXTENSION_VERSION := $(shell t=$$(git tag --points-at HEAD 2>/dev/null | head -n 1); case "$$t" in (*[!A-Za-z0-9._+-]*) t= ;; esac; if [ -n "$$t" ] && [ "$$(printf '%s' "$$t" | wc -c | tr -d ' ')" -le 32 ]; then printf '%s' "$$t"; else git rev-parse --short HEAD 2>/dev/null; fi)
+EXTENSION_VERSION := $(shell t=$$(git tag --points-at HEAD 2>/dev/null | head -n 1); case "$$t" in (*[!A-Za-z0-9._+-]*) t= ;; esac; if [ -n "$$t" ]; then printf '%s' "$$t"; else git rev-parse --short HEAD 2>/dev/null; fi)
 endif
 ifeq ($(EXTENSION_VERSION),)
 EXTENSION_VERSION := v$(shell sed -n 's/^version *= *"\([^"]*\)".*/\1/p' Cargo.toml | head -n 1)
+endif
+# Validate the actual value before including the stamping rules. Quote single
+# quotes in an override so the length check only processes data.
+ifneq ($(shell printf '%s' '$(subst ','"'"',$(EXTENSION_VERSION))' | wc -c | awk '$$1 >= 1 && $$1 <= 32 {print "ok"}'),ok)
+$(error EXTENSION_VERSION must occupy 1 to 32 bytes including any v prefix)
 endif
 "#;
 

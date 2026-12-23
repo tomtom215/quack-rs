@@ -16,6 +16,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The v2 descriptor rejects unsupported static registration. Loading a different DuckDB image now reports an error through the calling host and preserves the original dispatch table.
 - `cast_callback_result!` catches panics from formatting and dropping errors under unwinding. Log callbacks also guard panic payload cleanup.
 - The aggregate example compiles with state pointer arrays. Documented missing destructors after failed initialization and how to defer database work from log callbacks.
+- Scaffolding refuses names that collide with generated dependencies, invalid Git tag syntax and package versions over 31 bytes. The generated Makefile checks the final 32-byte version field before stamping.
+- The tools package includes the MIT license and can run its integration suite outside the checkout.
+- `append_metadata` checks native exports in ELF, thin Mach-O and PE files, distinguishes unsupported inputs and rejects empty payloads. Use at most 32 ASCII bytes per field.
 - Query appenders discard failed row batches before destruction can replay them on DuckDB 1.5.x. Earlier successful flushes and sequence advances are unaffected.
 - Prepared statements reject out-of-range bind indices before they invalidate statement metadata.
 - `Value::display_string` returns `None` for an incomplete quoted SQL literal cut short by a NUL, including nested strings.
