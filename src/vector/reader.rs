@@ -57,7 +57,8 @@ impl VectorReader {
     /// # Safety
     ///
     /// - `chunk` must be a valid `duckdb_data_chunk` for the duration of this reader's lifetime.
-    /// - `col_idx` must be a valid column index in the chunk.
+    /// - `col_idx` must be a valid column index in the chunk. Its vector must
+    ///   remain flat for the reader's lifetime. A dictionary data accessor can throw.
     pub unsafe fn new(chunk: duckdb_data_chunk, col_idx: usize) -> Self {
         // SAFETY: Caller guarantees chunk is valid.
         let row_count = usize::try_from(unsafe { duckdb_data_chunk_get_size(chunk) }).unwrap_or(0);
@@ -83,7 +84,7 @@ impl VectorReader {
     ///
     /// # Safety
     ///
-    /// - `vector` must be a valid `duckdb_vector` for the duration of this reader's lifetime.
+    /// - `vector` must be a valid, flat `duckdb_vector` for the duration of this reader's lifetime.
     /// - `row_count` must equal the number of valid rows in the vector.
     pub unsafe fn from_vector(vector: duckdb_vector, row_count: usize) -> Self {
         // SAFETY: vector is valid per caller's contract.
