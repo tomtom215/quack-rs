@@ -142,7 +142,11 @@ pub(super) const fn cast_guard_for_version(
         (TypeId::TimestampS, TypeId::TimestampNs | TypeId::TimestampTzNs) => {
             Some(CastGuard::InfiniteOrScales(NS_PER_S))
         }
-        (TypeId::TimestampNs, TypeId::TimeNs) => Some(CastGuard::FiniteAndNanoDayFits),
+        (TypeId::TimestampNs, TypeId::TimeNs) => Some(if engine_2_0 {
+            CastGuard::Finite
+        } else {
+            CastGuard::FiniteAndNanoDayFits
+        }),
         _ => None,
     }
 }
@@ -151,7 +155,10 @@ pub(super) const fn cast_guard_for_version(
 /// binds that pair through an error-reporting `TryCast` loop (or not at all)
 /// and needs no guard.
 pub(super) fn cast_guard(source: TypeId, target: TypeId) -> Option<CastGuard> {
-    if matches!((source, target), (TypeId::TimestampMs, TypeId::Date)) {
+    if matches!(
+        (source, target),
+        (TypeId::TimestampMs, TypeId::Date) | (TypeId::TimestampNs, TypeId::TimeNs)
+    ) {
         cast_guard_for_version(source, target, engine_is_2_0_or_later())
     } else {
         cast_guard_for_version(source, target, false)
@@ -161,12 +168,12 @@ pub(super) fn cast_guard(source: TypeId, target: TypeId) -> Option<CastGuard> {
 /// `Interval::MICROS_PER_DAY`.
 const MICROS_PER_DAY: i64 = 86_400_000_000;
 
-/// The earliest finite `TIMESTAMP`, `290309-12-22 (BC) 00:00:00`: the smallest
+/// Before 2.0.1 the earliest renderable finite `TIMESTAMP`, `290309-12-22 (BC) 00:00:00`: the smallest
 /// value whose floor-divided day, times `MICROS_PER_DAY`, still fits an
 /// `int64`. `Timestamp::Convert` (every rendering) throws below it.
 pub(super) const TIMESTAMP_MIN_MICROS: i64 = -106_751_991 * MICROS_PER_DAY;
 
-/// The earliest finite `TIMESTAMP_NS`, `1677-09-22 00:00:00`, by the same rule
+/// Before 2.0 the earliest renderable finite `TIMESTAMP_NS`, `1677-09-22 00:00:00`, by the same rule
 /// at nanosecond precision (`Timestamp::Convert(timestamp_ns_t, …)`).
 pub(super) const TIMESTAMP_NS_MIN_NANOS: i64 = -106_751 * NANOS_PER_DAY;
 
@@ -218,7 +225,8 @@ pub const fn temporal_in_range_for_version(
 }
 
 /// Whether `v` is a value of the 64-bit temporal type `type_id` that the
-/// running `DuckDB` can render and convert: the range its own SQL produces.
+/// SDK supports for this host. The SDK excludes `i64::MIN` even on hosts
+/// where SQL can render this payload below the negative infinity marker.
 ///
 /// On `DuckDB` 2.0.0+, accepts finite `TIMESTAMP_NS` down to `-i64::MAX + 1`;
 /// on `DuckDB` 2.0.1+, also accepts finite `TIMESTAMP`/`TIMESTAMPTZ`/
@@ -459,6 +467,10 @@ mod tests {
         assert_eq!(
             cast_guard(TypeId::TimestampNs, TypeId::TimeNs),
             Some(CastGuard::FiniteAndNanoDayFits)
+        );
+        assert_eq!(
+            cast_guard_for_version(TypeId::TimestampNs, TypeId::TimeNs, true),
+            Some(CastGuard::Finite)
         );
         assert_eq!(cast_guard(TypeId::TimeNs, TypeId::Time), None);
     }

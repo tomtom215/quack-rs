@@ -377,12 +377,9 @@ pub unsafe fn time_tz_from_bits(bits: u64) -> Option<TimeTz> {
 
 /// Decomposes a `TIMESTAMP` (microseconds since the epoch) into date and time.
 ///
-/// Returns `None` for the `infinity` / `-infinity` sentinels (see
-/// [`is_finite_timestamp`]) and for the finite values below
-/// day `-106_751_991` (that many times [`MICROS_PER_DAY`]; the first ~4 hours of the `i64` range,
-/// including `i64::MIN`), whose day overflows when `DuckDB` multiplies it back
-/// into microseconds. `DuckDB` throws on all of them, which would abort the
-/// process, so they are checked here first.
+/// Returns `None` for either infinity sentinel or `i64::MIN`. Before
+/// `DuckDB` 2.0.1, the partial first day is also rejected because converting
+/// midnight back to microseconds overflows on those hosts.
 ///
 /// # Safety
 ///
@@ -420,7 +417,12 @@ pub unsafe fn timestamp_to_micros(timestamp: Timestamp) -> Option<i64> {
     }
     // SAFETY: forwarded from this function's own contract.
     let days = unsafe { date_to_days(timestamp.date) }?;
-    checks::timestamp_from_parts(days, checks::time_micros(timestamp.time))?;
+    let micros = checks::timestamp_from_parts(days, checks::time_micros(timestamp.time))?;
+    // The C constructor may multiply before adding the time. On the first
+    // partial day only the widened sum fits, even when rendering works.
+    if i64::from(days).checked_mul(MICROS_PER_DAY).is_none() {
+        return Some(micros);
+    }
     let raw = duckdb_timestamp_struct {
         date: timestamp.date.into(),
         time: timestamp.time.into(),

@@ -109,40 +109,19 @@ pub(super) const fn time_decomposes(micros: i64) -> bool {
     micros >= 0 && micros <= MICROS_PER_DAY
 }
 
-/// The day `Timestamp::GetDate` assigns a finite timestamp to (floor division).
-const fn timestamp_days(micros: i64) -> i64 {
-    let negative = (micros < 0) as i64;
-    (micros + negative) / MICROS_PER_DAY - negative
-}
-
-/// Returns `true` if `Timestamp::Convert` decomposes `micros` without throwing.
-///
-/// It throws for the two infinity sentinels (whose day, `±i32::MAX`, times
-/// [`MICROS_PER_DAY`] overflows) and for every finite value below
-/// `-106_751_991 * MICROS_PER_DAY` — the first ~4 hours of the `i64` range,
-/// down to `i64::MIN` — whose floor-divided day likewise overflows when
-/// multiplied back.
-pub(super) const fn timestamp_decomposes(micros: i64) -> bool {
+/// A calendar timestamp must be finite and renderable on this host.
+pub(super) fn timestamp_decomposes(micros: i64) -> bool {
     micros != TIMESTAMP_INFINITY_MICROS
         && micros != TIMESTAMP_NEGATIVE_INFINITY_MICROS
-        && timestamp_days(micros).checked_mul(MICROS_PER_DAY).is_some()
+        && crate::value::temporal_checks::temporal_in_range(crate::types::TypeId::Timestamp, micros)
 }
 
-/// `Timestamp::TryFromDatetime`: `days * MICROS_PER_DAY + time_micros`,
-/// or `None` where `DuckDB`'s `FromDatetime` would throw — on overflow, or when
-/// the result is one of the infinity sentinels.
-pub(super) const fn timestamp_from_parts(days: i32, time_micros: i64) -> Option<i64> {
-    let Some(day_micros) = (days as i64).checked_mul(MICROS_PER_DAY) else {
-        return None;
-    };
-    let Some(micros) = day_micros.checked_add(time_micros) else {
-        return None;
-    };
-    // `timestamp_decomposes` also rejects `i64::MIN` and both infinity sentinels.
-    if !timestamp_decomposes(micros) {
-        return None;
-    }
-    Some(micros)
+/// The earliest partial day overflows i64 at midnight, before adding the
+/// time. Widen first, then apply the same host policy as decomposition.
+pub(super) fn timestamp_from_parts(days: i32, time_micros: i64) -> Option<i64> {
+    let total = i128::from(days) * i128::from(MICROS_PER_DAY) + i128::from(time_micros);
+    let micros = i64::try_from(total).ok()?;
+    timestamp_decomposes(micros).then_some(micros)
 }
 
 /// Returns `true` if `dtime_tz_t` can encode this time and offset.
@@ -217,14 +196,22 @@ mod tests {
     }
 
     #[test]
-    fn timestamp_days_floors_toward_negative_infinity() {
-        assert_eq!(timestamp_days(0), 0);
-        assert_eq!(timestamp_days(1), 0);
-        assert_eq!(timestamp_days(MICROS_PER_DAY - 1), 0);
-        assert_eq!(timestamp_days(MICROS_PER_DAY), 1);
-        assert_eq!(timestamp_days(-1), -1);
-        assert_eq!(timestamp_days(-MICROS_PER_DAY), -1);
-        assert_eq!(timestamp_days(-MICROS_PER_DAY - 1), -2);
+    fn timestamp_parts_round_trip_across_midnight() {
+        for value in [
+            0,
+            1,
+            MICROS_PER_DAY - 1,
+            MICROS_PER_DAY,
+            -1,
+            -MICROS_PER_DAY,
+            -MICROS_PER_DAY - 1,
+        ] {
+            let days = i32::try_from(value.div_euclid(MICROS_PER_DAY)).unwrap();
+            assert_eq!(
+                timestamp_from_parts(days, value.rem_euclid(MICROS_PER_DAY)),
+                Some(value)
+            );
+        }
     }
 
     #[test]

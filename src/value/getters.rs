@@ -419,10 +419,14 @@ impl Value {
     // refuses in SQL: the time of an infinite timestamp, a TIMESTAMP after
     // 2262 as TIMESTAMP_NS, or a result outside the target type's range (the
     // TIMESTAMP maximum rounds to a TIMESTAMP_S that DuckDB cannot convert
-    // back). Each agrees with `CAST(x AS target)` in SQL.
+    // back). Session-dependent SQL casts can differ from the C API.
 
     /// Reads a `DATE` as days since 1970-01-01. Decode it with
     /// [`datetime::date_from_days`][crate::datetime::date_from_days].
+    ///
+    /// This getter uses the built-in C API cast without a connection.
+    /// For `TIMESTAMPTZ`, SQL can use ICU and the session time zone. Use
+    /// SQL on that connection for a session-local calendar date.
     ///
     /// `None` on a null handle, SQL `NULL`, non-scalar type or failed cast;
     /// see [`as_i32`][Self::as_i32].
@@ -530,8 +534,7 @@ impl Value {
 
     /// Reads a `TIMESTAMP_NS` as nanoseconds since the epoch. `None` on a
     /// null handle, SQL `NULL`, non-scalar type or failed cast — including a
-    /// timestamp outside `TIMESTAMP_NS`'s range (before 1677-09-22 or after
-    /// 2262-04-11), which `DuckDB` refuses (it used to abort the process here).
+    /// timestamp outside the host's `TIMESTAMP_NS` range, which `DuckDB` refuses (it used to abort the process here).
     #[must_use]
     pub fn as_timestamp_ns(&self) -> Option<i64> {
         // SAFETY: `read_cast` passes a live, non-NULL scalar handle.
@@ -549,8 +552,7 @@ impl Value {
 
     /// Reads a `TIMESTAMPTZ_NS` as nanoseconds since the epoch (`DuckDB`
     /// 2.0.0+). `None` on a null handle, SQL `NULL`, non-scalar type or failed
-    /// cast — including a timestamp outside the type's range (before
-    /// 1677-09-22 or after 2262-04-11). Always `None` on an engine before
+    /// cast — including a timestamp outside the type's range. Always `None` on an engine before
     /// 2.0.0, which has no such type to cast to.
     ///
     /// Pairs with [`timestamp_tz_ns`][Value::timestamp_tz_ns] and the

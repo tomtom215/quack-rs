@@ -310,10 +310,8 @@ impl Appender {
     /// # Errors
     ///
     /// Returns an [`AppendError`] if the append fails, or — before `DuckDB` is
-    /// called — if `micros` is below `290309-12-22 (BC)` and not `-infinity`,
-    /// the range of [`Value::timestamp`][crate::value::Value::timestamp].
-    /// `DuckDB` stores such a value unchecked, and every later read of the row
-    /// fails with "Date out of range".
+    /// called — if the payload is outside the host range of
+    /// [`Value::timestamp`][crate::value::Value::timestamp].
     pub fn append_timestamp(&self, micros: i64) -> Result<(), AppendError> {
         self.check_temporal(crate::types::TypeId::Timestamp, micros, "append_timestamp")?;
         // SAFETY: self.handle is valid.
