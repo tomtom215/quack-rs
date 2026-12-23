@@ -13,6 +13,7 @@ readme = "../../README.md"
 keywords = ["duckdb", "extension", "testing", "scaffold", "cli"]
 categories = ["database", "development-tools::testing", "command-line-utilities"]
 include = [
+    "/LICENSE",
     "/src/**",
     "/tests/**",
     "/examples/**",
