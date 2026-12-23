@@ -182,9 +182,7 @@ impl LogicalType {
     /// Returns an error instead of panicking when `type_id` is composite (see
     /// [`LogicalType::new`]), is [`TypeId::IntegerLiteral`] or
     /// [`TypeId::StringLiteral`], when `type_id` is `TypeId::Variant` (with
-    /// `duckdb-1-5-3`; a type made from the id alone has no `STRUCT` layout,
-    /// and the first query that uses it crashes `DuckDB` or invalidates the
-    /// database), when the `DuckDB` C API returns a null
+    /// `duckdb-1-5-3`, since bare-id support depends on the host and use site), when the `DuckDB` C API returns a null
     /// pointer, or when the running `DuckDB` does not support the type
     /// (`TIME_NS` before 1.5.0, whose C API returns an `INVALID` type for it;
     /// `TIMESTAMPTZ_NS` before 2.0.0, refused without sending the id: a
@@ -265,13 +263,10 @@ impl LogicalType {
             return Err(LogicalTypeError::with_detail(
                 "duckdb_create_logical_type",
                 format!(
-                    "{type_id} cannot be made from its id: DuckDB stores a VARIANT as a \
-                     STRUCT, and the type `duckdb_create_logical_type` returns for the id \
-                     alone has no such layout. A function that declares it registers, and \
-                     the first query that gives it a VARIANT argument or result crashes \
-                     DuckDB (a segmentation fault on 2.0.0) or fails with an internal \
-                     error that invalidates the database (1.5.x). Declare the parameter as \
-                     ANY, which accepts a VARIANT"
+                    "{type_id} cannot be made from its id: quack-rs refuses bare VARIANT. \
+                     A C scalar input worked on DuckDB 2.0.1 but failed with an internal \
+                     error on 1.5.6, and a result crashed 2.0.0. For an input accepting \
+                     arbitrary types use ANY, which accepts a VARIANT"
                 ),
             ));
         }

@@ -370,7 +370,12 @@ impl<S: Send + 'static> TypedTableFunctionBuilder<S> {
     /// the projection, so with pushdown on `SELECT b` would receive column
     /// `a`'s values. Switching it off silently would change configuration the
     /// caller asked for, so it is an error instead.
+    ///
+    /// Preconfigured `extra_info` or `local_init` also fails here, before
+    /// installing typed callbacks. Use a raw builder for per-thread state
+    /// or capture shared data in the closures.
     pub fn build(self) -> Result<TableFunctionBuilder, ExtensionError> {
+        self.inner.check_typed_payload()?;
         if self.inner.projection_pushdown_enabled() {
             return Err(ExtensionError::new(format!(
                 "typed table function '{}': projection_pushdown was enabled on the builder \
@@ -489,6 +494,57 @@ mod tests {
             assert!(err.as_str().contains(what), "{what}: {err}");
         }
         built().validate_offline().expect("untouched");
+    }
+
+    #[test]
+    fn raw_payload_and_local_init_cannot_mix_with_typed_callbacks() {
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+        unsafe extern "C" fn destroy(ptr: *mut std::ffi::c_void) {
+            // SAFETY: one owned box from attach, consumed once.
+            let count = unsafe { Box::from_raw(ptr.cast::<Arc<AtomicUsize>>()) };
+            count.fetch_add(1, Ordering::SeqCst);
+        }
+        static CALLS: AtomicUsize = AtomicUsize::new(0);
+        unsafe extern "C" fn unexpected_init(_: libduckdb_sys::duckdb_init_info) {
+            CALLS.fetch_add(1, Ordering::SeqCst);
+        }
+        for factory in [false, true] {
+            for (payload, local) in [(true, false), (false, true), (true, true)] {
+                let drops = Arc::new(AtomicUsize::new(0));
+                let attach = |mut b: TableFunctionBuilder| {
+                    if payload {
+                        let ptr = Box::into_raw(Box::new(drops.clone()));
+                        // SAFETY: destroy owns this box. No callback may read it.
+                        b = unsafe { b.extra_info(ptr.cast(), destroy) };
+                    }
+                    if local {
+                        b = b.local_init(unexpected_init);
+                    }
+                    b
+                };
+                let build = |raw: TableFunctionBuilder| {
+                    let typed = if factory {
+                        raw.with_bind_init(|_| Ok(()), |(): &()| Ok(0_u8))
+                    } else {
+                        raw.with_state(|_| Ok(0_u8))
+                    };
+                    typed.scan(|_, _| Ok(())).build()
+                };
+                let new = || TableFunctionBuilder::new("mixed");
+                let err = build(attach(new())).unwrap_err();
+                let field = if payload { "extra_info" } else { "local_init" };
+                assert!(err.as_str().contains(field), "{err}");
+                assert_eq!(drops.load(Ordering::SeqCst), usize::from(payload));
+                let after = attach(build(new()).unwrap());
+                assert!(after.validate_offline().is_err());
+                drop(after);
+                assert_eq!(drops.load(Ordering::SeqCst), 2 * usize::from(payload));
+                assert_eq!(CALLS.load(Ordering::SeqCst), 0);
+            }
+        }
     }
 
     #[test]

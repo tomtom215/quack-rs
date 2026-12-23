@@ -208,6 +208,21 @@ impl TableFunctionBuilder {
         self.projection_pushdown
     }
 
+    /// Typed callbacks own the payload and cannot supply raw local state.
+    pub(super) fn check_typed_payload(&self) -> Result<(), ExtensionError> {
+        let conflict = if self.extra_info.is_some() {
+            "extra_info"
+        } else if self.local_init.is_some() {
+            "local_init"
+        } else {
+            return Ok(());
+        };
+        Err(ExtensionError::new(format!(
+            "typed table function '{}': remove {conflict} before with_state/with_bind_init or use the raw builder",
+            self.name()
+        )))
+    }
+
     /// Records `what` if the builder is already wired to typed closures.
     const fn note_replacement(&mut self, what: &'static str) {
         if self.typed && self.replaced_after_typed.is_none() {
@@ -242,6 +257,7 @@ impl TableFunctionBuilder {
 
     /// Adds a named parameter (e.g., `my_fn(path := 'data.csv')`).
     ///
+    /// Names must be unique ignoring ASCII case across both named setters.
     /// Named parameters are accessed in the bind callback via
     /// `duckdb_bind_get_named_parameter`.
     ///
@@ -519,6 +535,17 @@ impl TableFunctionBuilder {
     /// replaced. `MockRegistrar` (in `quack-rs-tools`) runs them too, so a
     /// builder it accepts is not refused at `LOAD`.
     pub(crate) fn check_parts(&self) -> Result<(), ExtensionError> {
+        let mut names = std::collections::HashSet::new();
+        for param in &self.named_params {
+            let (NamedParam::Simple { name, .. } | NamedParam::Logical { name, .. }) = param;
+            if !names.insert(name.as_bytes().to_ascii_lowercase()) {
+                return Err(ExtensionError::new(format!(
+                    "duplicate named parameter '{}' in table function '{}'",
+                    name.to_string_lossy(),
+                    self.name()
+                )));
+            }
+        }
         let missing = [
             ("bind", self.bind.is_none()),
             ("init", self.init.is_none()),
@@ -902,6 +929,9 @@ mod tests {
             .scan(my_scan);
         assert_eq!(valid.params(), &[TypeId::BigInt, TypeId::Varchar]);
         assert!(valid.validate_offline().is_ok());
+        let duplicate = valid.named_param("LIMIT", TypeId::Varchar);
+        let err = duplicate.validate_offline().unwrap_err();
+        assert!(err.as_str().contains("duplicate named parameter"), "{err}");
 
         let bad_param = TableFunctionBuilder::new("f")
             .param(TypeId::List)

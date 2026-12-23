@@ -182,8 +182,17 @@ fn test_register_all() {
 refuses before it calls DuckDB: a missing return type or callback, an empty
 function set, a copy function with neither direction, a config option without a
 type or default, a composite or literal `TypeId` in any slot, an `ANY` return
-type. Checks that need DuckDB (a name or signature already taken, a type the
-running DuckDB lacks, a config default that does not convert) are not run.
+type. The mock checks overlapping scalar signatures within and across sets.
+It models DuckDB 1.5+ where distinct overloads may extend an existing scalar.
+Aggregate names cannot be extended by another registration. A table function
+may share a scalar name. Named table parameters must be unique ignoring ASCII
+case, including across simple and logical setters. The mock starts without
+built-ins. Test catalog conflicts, runtime type availability and config default
+conversion against a live engine.
+
+Enable `quack-rs-tools/duckdb-1-5` to record COPY and config registrations.
+If only the SDK feature is enabled, these methods return an unsupported error.
+Run `scripts/check-registrar-client.sh` to exercise all four combinations.
 
 > **Limitation**: `MockRegistrar` cannot be used with builders that hold
 > `LogicalType` values (created via `.returns_logical()` or `.param_logical()`),

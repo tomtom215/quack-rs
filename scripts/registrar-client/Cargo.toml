@@ -1,0 +1,17 @@
+# SPDX-License-Identifier: MIT
+[workspace]
+
+[package]
+name = "registrar-client"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+quack-rs = { path = "../.." }
+quack-rs-tools = { path = "../../crates/quack-rs-tools" }
+libduckdb-sys = { version = ">=1.4.4, <1.20100", default-features = false, features = ["loadable-extension"] }
+
+[features]
+sdk = ["quack-rs/duckdb-1-5"]
+tools = ["quack-rs-tools/duckdb-1-5"]

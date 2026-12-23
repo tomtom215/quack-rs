@@ -172,13 +172,17 @@ fn a_string_result_over_duckdbs_limit_is_an_error_not_a_truncation() {
 
 /// A `Registrar` that edits the signature of every scalar it is handed — the
 /// one route by which a typed closure's builder can still be altered.
-struct TamperingRegistrar(duckdb_connection);
+struct TamperingRegistrar(duckdb_connection, bool);
 
 impl quack_rs::connection::Registrar for TamperingRegistrar {
     unsafe fn register_scalar(
         &self,
         builder: ScalarFunctionBuilder,
     ) -> Result<(), quack_rs::error::ExtensionError> {
+        if self.1 {
+            // SAFETY: this connection is open. The trampoline checks arity.
+            return unsafe { builder.varargs(TypeId::BigInt).register(self.0) };
+        }
         // An i64 closure redeclared as returning a 4-byte INTEGER.
         unsafe { builder.returns(TypeId::Integer).register(self.0) }
     }
@@ -246,7 +250,7 @@ fn an_edited_typed_signature_is_a_sql_error_not_memory_corruption() {
     use quack_rs::connection::Registrar;
 
     let fx = Fixture::open();
-    let reg = TamperingRegistrar(fx.con());
+    let reg = TamperingRegistrar(fx.con(), false);
     // SAFETY: `con` is open.
     unsafe {
         reg.register_typed_scalar(
@@ -320,8 +324,10 @@ fn a_scalar_set_with_duplicate_overloads_is_rejected_at_registration() {
                 .function(first_arg_as_i64),
         )
         .overload(bigint_overload());
+    let offline = set.validate_offline().expect_err("offline duplicate");
     // SAFETY: `con` is open.
     let err = unsafe { set.register(fx.con()) }.expect_err("duplicate overloads");
+    assert_eq!(err.as_str(), offline.as_str());
     let msg = err.as_str();
     assert!(
         msg.contains("overload 0 (BIGINT) and overload 2 (BIGINT)"),
@@ -349,8 +355,10 @@ fn a_type_id_and_an_equal_logical_type_are_duplicates() {
                 .returns(TypeId::BigInt)
                 .function(first_arg_as_i64),
         );
+    let offline = set.validate_offline().expect_err("offline duplicate");
     // SAFETY: `con` is open.
     let err = unsafe { set.register(fx.con()) }.expect_err("duplicate overloads");
+    assert_eq!(err.as_str(), offline.as_str());
     assert!(
         err.as_str()
             .contains("overload 0 (BIGINT) and overload 1 (BIGINT)"),
@@ -414,8 +422,10 @@ fn varargs_by_type_id_and_by_equal_logical_type_are_duplicates() {
                 .varargs_logical(LogicalType::new(TypeId::BigInt))
                 .function(first_arg_as_i64),
         );
+    let offline = set.validate_offline().expect_err("offline duplicate");
     // SAFETY: `con` is open.
     let err = unsafe { set.register(fx.con()) }.expect_err("duplicate overloads");
+    assert_eq!(err.as_str(), offline.as_str());
     assert!(
         err.as_str()
             .contains("overload 0 (BIGINT...) and overload 1 (BIGINT...)"),
@@ -579,8 +589,10 @@ fn an_aggregate_set_with_duplicate_overloads_is_rejected_at_registration() {
         .returns(TypeId::BigInt)
         .overloads(2..=3, arity)
         .overloads(3..=4, arity);
+    let offline = set.validate_offline().expect_err("offline duplicate");
     // SAFETY: `con` is open.
     let err = unsafe { set.register(fx.con()) }.expect_err("duplicate overloads");
+    assert_eq!(err.as_str(), offline.as_str());
     let msg = err.as_str();
     assert!(
         msg.contains(
@@ -588,4 +600,90 @@ fn an_aggregate_set_with_duplicate_overloads_is_rejected_at_registration() {
         ),
         "{msg}"
     );
+}
+
+#[test]
+fn typed_arity_is_checked_on_every_call() {
+    use quack_rs::connection::Registrar;
+    for order in [[true, false, true], [false, true, false]] {
+        let fx = Fixture::open();
+        let reg = TamperingRegistrar(fx.con(), true);
+        // SAFETY: the fixture owns the open connection.
+        unsafe {
+            reg.register_typed_scalar(
+                ScalarFunctionBuilder::map1("one_arg", |x: i64| x + 1).unwrap(),
+            )
+        }
+        .unwrap();
+        for valid in order {
+            if valid {
+                assert_eq!(
+                    fx.scalar("SELECT one_arg(41)", |r, i| unsafe { r.read_i64(i) }),
+                    Some(42)
+                );
+            } else {
+                // SAFETY: the fixture owns the open connection.
+                let err = unsafe { query(fx.con(), "SELECT one_arg(41, 5)") }
+                    .expect_err("extra argument");
+                assert!(err.as_str().contains("called with 2"), "{err}");
+            }
+        }
+    }
+}
+
+#[test]
+fn scalar_payload_is_borrowed_and_destroyed_once() {
+    use quack_rs::scalar::ScalarFunctionInfo;
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+    type Payload = (i64, Arc<AtomicUsize>);
+    unsafe extern "C" fn destroy(ptr: *mut std::ffi::c_void) {
+        // SAFETY: each registration hands over one boxed Payload.
+        let data = unsafe { Box::from_raw(ptr.cast::<Payload>()) };
+        data.1.fetch_add(1, Ordering::SeqCst);
+    }
+    quack_rs::scalar_callback!(read_payload, |info, input, output| {
+        // SAFETY: both registrations own a Payload and return BIGINT.
+        let info = unsafe { ScalarFunctionInfo::new(info) };
+        let data = unsafe { &*info.get_extra_info().cast::<Payload>() };
+        let chunk = unsafe { quack_rs::data_chunk::DataChunk::from_raw(input) };
+        let mut writer = unsafe { quack_rs::vector::VectorWriter::from_vector(output) };
+        for row in 0..chunk.size() {
+            unsafe { writer.write_i64(row, data.0) };
+        }
+    });
+    for set in [true, false] {
+        let drops = Arc::new(AtomicUsize::new(0));
+        let fx = Fixture::open();
+        let ptr = Box::into_raw(Box::new((42_i64, drops.clone()))).cast();
+        // SAFETY: exactly one builder takes ownership and the connection is open.
+        unsafe {
+            if set {
+                ScalarFunctionSetBuilder::new("payload_fn")
+                    .overload(
+                        bigint_overload()
+                            .function(read_payload)
+                            .extra_info(ptr, Some(destroy)),
+                    )
+                    .register(fx.con())
+            } else {
+                ScalarFunctionBuilder::new("payload_fn")
+                    .param(TypeId::BigInt)
+                    .returns(TypeId::BigInt)
+                    .function(read_payload)
+                    .extra_info(ptr, Some(destroy))
+                    .register(fx.con())
+            }
+        }
+        .unwrap();
+        assert_eq!(
+            fx.scalar("SELECT payload_fn(1)", |r, i| unsafe { r.read_i64(i) }),
+            Some(42)
+        );
+        assert_eq!(drops.load(Ordering::SeqCst), 0);
+        drop(fx);
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+    }
 }

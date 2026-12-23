@@ -1915,3 +1915,46 @@ mod cast_mode_in_value_casts {
         );
     }
 }
+
+#[test]
+fn typed_table_releases_captures_on_registration_failure_and_teardown() {
+    use std::sync::Arc;
+    let fx = Fixture::open();
+    let owner = Arc::new(42_i64);
+    let build = || {
+        let payload = owner.clone();
+        TableFunctionBuilder::new("capture_once")
+            .with_state(move |bind| {
+                bind.add_result_column("v", TypeId::BigInt);
+                Ok(Some(*payload))
+            })
+            .scan(|state, chunk| {
+                // SAFETY: one BIGINT column, at most one row.
+                unsafe {
+                    if let Some(value) = state.take() {
+                        chunk.writer(0).write_i64(0, value);
+                        chunk.set_size(1);
+                    } else {
+                        chunk.set_size(0);
+                    }
+                }
+                Ok(())
+            })
+            .build()
+            .unwrap()
+    };
+    // SAFETY: the fixture is open for both registration attempts.
+    unsafe {
+        build().register(fx.con()).unwrap();
+        build().register(fx.con()).expect_err("duplicate table");
+    }
+    assert_eq!(Arc::strong_count(&owner), 2);
+    assert_eq!(
+        fx.scalar("SELECT v FROM capture_once()", |r, i| unsafe {
+            r.read_i64(i)
+        }),
+        Some(42)
+    );
+    drop(fx);
+    assert_eq!(Arc::strong_count(&owner), 1);
+}

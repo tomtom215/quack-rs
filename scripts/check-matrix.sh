@@ -57,6 +57,7 @@ check_targets() {
 
 echo '── formatting, lints and native targets ─────────────────────────────────'
 run cargo fmt --all -- --check
+run bash scripts/check-registrar-client.sh
 check_targets --workspace
 for feature in duckdb-1-5 duckdb-1-5-3 duckdb-1-5-4 duckdb-2-0 capi-v2-unstable; do
     check_targets -p quack-rs --features "$feature"

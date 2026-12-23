@@ -17,11 +17,8 @@
 //! per row into. [`TypedScalarFunctionBuilder`] therefore exposes only
 //! operations that cannot desynchronise the two.
 //!
-//! As a second line of defence, the trampoline checks the first chunk's column
-//! count and physical types against the closure's signature before touching a
-//! single row (cached per binding via an atomic flag so subsequent chunks incur
-//! zero type-inspection or allocation overhead), and reports a mismatch as a
-//! SQL error.
+//! A custom registrar can add varargs. Check the column count every time,
+//! even after verifying the fixed parameter and result types once.
 
 use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -47,7 +44,7 @@ pub(super) type ChunkExec =
 struct TypedScalar {
     params: Vec<TypeId>,
     ret: TypeId,
-    /// Set once the first chunk's column count and physical types have been
+    /// Set once the fixed parameter and result types have been
     /// verified against `params` and `ret` (`P1`).
     verified: AtomicBool,
     exec: ChunkExec,
@@ -93,6 +90,9 @@ impl TypedScalar {
                 chunk.column_count()
             )));
         }
+        if self.verified.load(Ordering::Acquire) {
+            return Ok(());
+        }
         for (i, expected) in self.params.iter().enumerate() {
             // SAFETY: `i` is below the column count checked above.
             let vector = unsafe { chunk.vector(i) };
@@ -100,7 +100,9 @@ impl TypedScalar {
             unsafe { check_vector(vector, *expected, Some(i))? };
         }
         // SAFETY: `output` is valid per this function's contract.
-        unsafe { check_vector(output, self.ret, None) }
+        unsafe { check_vector(output, self.ret, None)? };
+        self.verified.store(true, Ordering::Release);
+        Ok(())
     }
 }
 
@@ -158,11 +160,8 @@ unsafe extern "C" fn typed_trampoline(
         let typed = unsafe { &*raw.cast::<TypedScalar>() };
         // SAFETY: `input` and `output` are valid for this call.
         let chunk = unsafe { DataChunk::from_raw(input) };
-        if !typed.verified.load(Ordering::Acquire) {
-            // SAFETY: `output` is this invocation's result vector.
-            unsafe { typed.check_signature(&chunk, output)? };
-            typed.verified.store(true, Ordering::Release);
-        }
+        // SAFETY: `output` is this invocation's result vector.
+        unsafe { typed.check_signature(&chunk, output)? };
         // SAFETY: as above.
         let mut writer = unsafe { VectorWriter::from_vector(output) };
         (typed.exec)(&chunk, &mut writer)

@@ -144,7 +144,10 @@ use crate::error_data::ErrorData;
 /// | `duckdb-1-5` off | [`ExtensionError`][crate::error::ExtensionError] — message only | `duckdb_appender_error` (stable slot 285) |
 ///
 /// Enabling `duckdb-1-5` therefore upgrades the error type in place; it does
-/// not change any method's shape.
+/// not change any method's shape. Unlike the default error, this native
+/// handle is not `Send`. Before crossing threads, use
+/// `let owned: quack_rs::error::ExtensionError = error.into();` under either
+/// feature configuration. This preserves the message and loses the category.
 #[cfg(feature = "duckdb-1-5")]
 pub type AppendError = ErrorData;
 
@@ -153,6 +156,8 @@ pub type AppendError = ErrorData;
 /// See the `duckdb-1-5` variant of this alias for the full explanation: without
 /// that feature the appender reports errors through the stable
 /// `duckdb_appender_error`, which carries a message but no category.
+/// This alias is `Send` only without `duckdb-1-5`. Convert with `.into()`
+/// to [`crate::error::ExtensionError`] before sending across threads.
 #[cfg(not(feature = "duckdb-1-5"))]
 pub type AppendError = crate::error::ExtensionError;
 

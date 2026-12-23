@@ -15,7 +15,7 @@
 //! function set with no overloads, a copy function that implements neither
 //! direction, a config option without a type or default, a composite or
 //! literal [`TypeId`] in any slot, an `ANY` return type. Checks that need
-//! `DuckDB` are not run: a name or signature collision, a type the running
+//! a live catalog are skipped, including built-in collisions, a type the running
 //! `DuckDB` lacks (`TIME_NS` before 1.5.0), a default that does not convert
 //! to its config option's type.
 //!
@@ -117,8 +117,10 @@ pub struct CastRecord {
 /// An in-memory mock implementation of [`Registrar`] for unit testing.
 ///
 /// Validates builders offline via `validate_offline()`, rejects case-insensitive
-/// duplicate function/copy/config-option name collisions, and records both names
-/// and signatures without calling any `DuckDB` C API.
+/// duplicate copy/config names and tracks scalar signatures as on `DuckDB`
+/// 1.5+. Earlier engines reject extending any existing scalar name. Aggregates
+/// reserve their whole name among scalars and aggregates. Tables have a
+/// separate namespace. SQL macros are recorded without resolving their scope.
 ///
 /// # Thread safety
 ///
@@ -126,6 +128,7 @@ pub struct CastRecord {
 /// Call it from a single thread within your tests.
 #[derive(Debug, Default)]
 pub struct MockRegistrar {
+    scalar_registry: RefCell<quack_rs::scalar::builder::OfflineScalarRegistry>,
     scalar_names: RefCell<Vec<String>>,
     scalar_set_names: RefCell<Vec<String>>,
     scalar_signatures: RefCell<Vec<ScalarSignature>>,
@@ -291,16 +294,11 @@ impl MockRegistrar {
         self.table_signatures.borrow().clone()
     }
 
-    /// Rejects case-insensitive name collisions across catalog functions
-    /// (scalar, scalar set, aggregate, aggregate set, table).
-    fn check_function_collision(&self, kind: &str, name: &str) -> Result<(), ExtensionError> {
-        let lists: &[(&str, &RefCell<Vec<String>>)] = &[
-            ("scalar function", &self.scalar_names),
-            ("scalar function set", &self.scalar_set_names),
-            ("aggregate function", &self.aggregate_names),
-            ("aggregate function set", &self.aggregate_set_names),
-            ("table function", &self.table_names),
-        ];
+    fn check_names(
+        kind: &str,
+        name: &str,
+        lists: &[(&str, &RefCell<Vec<String>>)],
+    ) -> Result<(), ExtensionError> {
         for (existing_kind, list) in lists {
             if list.borrow().iter().any(|n| n.eq_ignore_ascii_case(name)) {
                 return Err(ExtensionError::new(format!(
@@ -309,6 +307,29 @@ impl MockRegistrar {
             }
         }
         Ok(())
+    }
+
+    fn check_aggregate_names(&self, kind: &str, name: &str) -> Result<(), ExtensionError> {
+        Self::check_names(
+            kind,
+            name,
+            &[
+                ("aggregate function", &self.aggregate_names),
+                ("aggregate function set", &self.aggregate_set_names),
+            ],
+        )
+    }
+
+    fn check_aggregate_registration(&self, kind: &str, name: &str) -> Result<(), ExtensionError> {
+        self.check_aggregate_names(kind, name)?;
+        Self::check_names(
+            kind,
+            name,
+            &[
+                ("scalar function", &self.scalar_names),
+                ("scalar function set", &self.scalar_set_names),
+            ],
+        )
     }
 
     /// Returns `true` if a SQL macro with the given name was registered.
@@ -326,8 +347,8 @@ impl Registrar for MockRegistrar {
     /// This implementation is safe to call in any context — no `DuckDB`
     /// connection is required.
     unsafe fn register_scalar(&self, builder: ScalarFunctionBuilder) -> Result<(), ExtensionError> {
-        builder.validate_offline()?;
-        self.check_function_collision("scalar function", builder.name())?;
+        self.check_aggregate_names("scalar function", builder.name())?;
+        self.scalar_registry.borrow_mut().register(&builder)?;
         self.scalar_signatures.borrow_mut().push(ScalarSignature {
             name: builder.name().to_owned(),
             overloads: vec![(builder.params().to_vec(), builder.is_varargs())],
@@ -348,8 +369,8 @@ impl Registrar for MockRegistrar {
         &self,
         builder: ScalarFunctionSetBuilder,
     ) -> Result<(), ExtensionError> {
-        builder.validate_offline()?;
-        self.check_function_collision("scalar function set", builder.name())?;
+        self.check_aggregate_names("scalar function set", builder.name())?;
+        self.scalar_registry.borrow_mut().register_set(&builder)?;
         self.scalar_signatures.borrow_mut().push(ScalarSignature {
             name: builder.name().to_owned(),
             overloads: builder.overload_param_types(),
@@ -371,7 +392,7 @@ impl Registrar for MockRegistrar {
         builder: AggregateFunctionBuilder,
     ) -> Result<(), ExtensionError> {
         builder.validate_offline()?;
-        self.check_function_collision("aggregate function", builder.name())?;
+        self.check_aggregate_registration("aggregate function", builder.name())?;
         self.aggregate_signatures
             .borrow_mut()
             .push(AggregateSignature {
@@ -395,7 +416,7 @@ impl Registrar for MockRegistrar {
         builder: AggregateFunctionSetBuilder,
     ) -> Result<(), ExtensionError> {
         builder.validate_offline()?;
-        self.check_function_collision("aggregate function set", builder.name())?;
+        self.check_aggregate_registration("aggregate function set", builder.name())?;
         self.aggregate_signatures
             .borrow_mut()
             .push(AggregateSignature {
@@ -416,7 +437,11 @@ impl Registrar for MockRegistrar {
     /// This implementation is safe to call in any context.
     unsafe fn register_table(&self, builder: TableFunctionBuilder) -> Result<(), ExtensionError> {
         builder.validate_offline()?;
-        self.check_function_collision("table function", builder.name())?;
+        Self::check_names(
+            "table function",
+            builder.name(),
+            &[("table function", &self.table_names)],
+        )?;
         self.table_signatures.borrow_mut().push(TableSignature {
             name: builder.name().to_owned(),
             params: builder.params().to_vec(),
@@ -1007,8 +1032,52 @@ mod tests {
         // Case-insensitive collision across function kinds is rejected.
         let err = unsafe { mock.register_aggregate(aggregate("DUP_FN")) }.unwrap_err();
         assert!(err.as_str().contains("collides"), "{err}");
-        let err = unsafe { mock.register_table(table("dup_fn")) }.unwrap_err();
-        assert!(err.as_str().contains("collides"), "{err}");
-        assert_eq!(mock.total_registrations(), 1);
+        // SAFETY: the mock has no connection.
+        unsafe {
+            mock.register_table(table("dup_fn")).unwrap();
+            assert!(mock.register_table(table("DUP_FN")).is_err());
+            assert!(mock.register_scalar(scalar("DUP_FN")).is_err());
+            mock.register_scalar(scalar("dup_fn").param(TypeId::Integer))
+                .unwrap();
+        }
+        assert_eq!(mock.total_registrations(), 3);
+    }
+
+    #[test]
+    fn scalar_sets_validate_before_recording_any_overload() {
+        use quack_rs::scalar::ScalarOverloadBuilder;
+        let mock = MockRegistrar::new();
+        let overload = |id| {
+            ScalarOverloadBuilder::new()
+                .param(id)
+                .returns(TypeId::BigInt)
+                .function(scalar_fn)
+        };
+        let set = |a, b| {
+            ScalarFunctionSetBuilder::new("mixed")
+                .overload(overload(a))
+                .overload(overload(b))
+        };
+        let duplicate = set(TypeId::Integer, TypeId::Integer);
+        assert!(duplicate.validate_offline().is_err());
+        // SAFETY: the mock has no connection.
+        unsafe {
+            assert!(mock.register_scalar_set(duplicate).is_err());
+            mock.register_scalar(scalar("mixed")).unwrap();
+            assert!(mock
+                .register_scalar_set(set(TypeId::Integer, TypeId::BigInt))
+                .is_err());
+            mock.register_scalar_set(set(TypeId::Integer, TypeId::Varchar))
+                .unwrap();
+            assert!(mock.register_scalar(scalar("mixed")).is_err());
+            assert!(mock
+                .register_table(
+                    table("dup")
+                        .named_param("x", TypeId::Integer)
+                        .named_param("X", TypeId::Varchar)
+                )
+                .is_err());
+        }
+        assert_eq!(mock.total_registrations(), 2);
     }
 }

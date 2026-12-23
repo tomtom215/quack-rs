@@ -214,9 +214,13 @@ impl ScalarFunctionBuilder {
     /// Sets the return type for this function.
     ///
     /// For complex return types like `LIST(BIGINT)`, use
-    /// [`returns_logical`][Self::returns_logical] instead.
+    /// [`returns_logical`][Self::returns_logical] instead. An existing logical
+    /// return type retains precedence over this setter.
     pub const fn returns(mut self, type_id: TypeId) -> Self {
-        self.return_type = Some(type_id);
+        // Keep the documented logical precedence in either setter order.
+        if self.return_logical.is_none() {
+            self.return_type = Some(type_id);
+        }
         self
     }
 
@@ -228,6 +232,7 @@ impl ScalarFunctionBuilder {
     /// If both `returns` and `returns_logical` are called, the logical type takes
     /// precedence.
     pub fn returns_logical(mut self, logical_type: LogicalType) -> Self {
+        self.return_type = None;
         self.return_logical = Some(logical_type);
         self
     }
@@ -337,7 +342,20 @@ impl ScalarFunctionBuilder {
     /// Attaches arbitrary data to this scalar function.
     ///
     /// The data pointer is available inside the callback via
-    /// `duckdb_function_get_extra_info`. The `destroy` callback is called by
+    /// `duckdb_scalar_function_get_extra_info`. Borrow the pointer during
+    /// execution and leave ownership with the registered function.
+    ///
+    /// ```rust,no_run
+    /// use quack_rs::scalar::ScalarFunctionInfo;
+    /// quack_rs::scalar_callback!(read_payload, |info, _input, _output| {
+    ///     // SAFETY: DuckDB supplied this execution handle. The builder
+    ///     // attached a boxed i64 and retains it throughout the call.
+    ///     let info = unsafe { ScalarFunctionInfo::new(info) };
+    ///     let _value = unsafe { *info.get_extra_info().cast::<i64>() };
+    /// });
+    /// ```
+    ///
+    /// The `destroy` callback is called by
     /// `DuckDB` when the function is dropped to free the data.
     ///
     /// # Safety
@@ -372,12 +390,6 @@ impl ScalarFunctionBuilder {
         self
     }
 
-    /// Checks everything that needs no `DuckDB` call, returning the callback.
-    ///
-    /// Composite `TypeId`s are rejected before any `DuckDB` handle exists, so
-    /// the diagnostic names the offending slot instead of surfacing as an
-    /// opaque `duckdb_register_scalar_function failed`. See
-    /// `TypeId::is_composite`.
     /// Returns the simple [`TypeId`] parameters added via [`param`][Self::param].
     ///
     /// Useful for offline signature inspection (e.g., `MockRegistrar`).
@@ -450,14 +462,13 @@ impl ScalarFunctionBuilder {
 
     /// This function's signature, rendered as `duckdb_functions()` prints it
     /// (`None` if a type is not rendered), labelled for error messages.
-    fn rendered_signature(&self) -> Vec<(String, Option<super::collision::Rendered>)> {
+    pub(super) fn rendered_signature(&self) -> Vec<(String, Option<super::collision::Rendered>)> {
         let mut signature = super::signature::merged_params(&self.params, &self.logical_params);
         if let Some(ref varargs) = self.varargs {
             signature.push(varargs.param_ref());
         }
         // SAFETY: every logical parameter is a live handle owned by this
-        // builder, and rendering one needs only the C API, which the
-        // `register` caller's contract initialises.
+        // builder. Simple ids require no C API access.
         let rendered = unsafe { super::collision::render_signature(&signature) };
         vec![(String::from("scalar function"), rendered)]
     }

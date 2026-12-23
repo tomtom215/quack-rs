@@ -147,9 +147,13 @@ impl ScalarOverloadBuilder {
     /// Sets the return type for this overload.
     ///
     /// For complex return types like `LIST(BIGINT)`, use
-    /// [`returns_logical`][Self::returns_logical] instead.
+    /// [`returns_logical`][Self::returns_logical] instead. An existing logical
+    /// return type retains precedence over this setter.
     pub const fn returns(mut self, type_id: TypeId) -> Self {
-        self.return_type = Some(type_id);
+        // Keep the documented logical precedence in either setter order.
+        if self.return_logical.is_none() {
+            self.return_type = Some(type_id);
+        }
         self
     }
 
@@ -162,6 +166,7 @@ impl ScalarOverloadBuilder {
     /// precedence.
     #[cfg_attr(test, mutants::skip)] // tested via E2E
     pub fn returns_logical(mut self, logical_type: LogicalType) -> Self {
+        self.return_type = None;
         self.return_logical = Some(logical_type);
         self
     }
@@ -254,7 +259,20 @@ impl ScalarOverloadBuilder {
     /// Attaches arbitrary data to this overload.
     ///
     /// The data pointer is available inside the callback via
-    /// `duckdb_function_get_extra_info`. The `destroy` callback is called by
+    /// `duckdb_scalar_function_get_extra_info`. Borrow the pointer during
+    /// execution and leave ownership with the registered function.
+    ///
+    /// ```rust,no_run
+    /// use quack_rs::scalar::ScalarFunctionInfo;
+    /// quack_rs::scalar_callback!(read_payload, |info, _input, _output| {
+    ///     // SAFETY: DuckDB supplied this execution handle. The builder
+    ///     // attached a boxed i64 and retains it throughout the call.
+    ///     let info = unsafe { ScalarFunctionInfo::new(info) };
+    ///     let _value = unsafe { *info.get_extra_info().cast::<i64>() };
+    /// });
+    /// ```
+    ///
+    /// The `destroy` callback is called by
     /// `DuckDB` when the function is dropped to free the data.
     ///
     /// # Safety

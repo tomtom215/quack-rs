@@ -329,7 +329,19 @@ impl AggregateFunctionSetBuilder {
     /// a live `DuckDB` connection.
     pub fn validate_offline(&self) -> Result<(), ExtensionError> {
         self.check_parts()?;
-        self.check_types(LogicalType::check_slot_offline)
+        self.check_types(LogicalType::check_slot_offline)?;
+        self.check_signatures()
+    }
+
+    fn check_signatures(&self) -> Result<(), ExtensionError> {
+        let signatures: Vec<_> = self
+            .overloads
+            .iter()
+            .map(|o| merged_params(&o.params, &o.logical_params))
+            .collect();
+        // SAFETY: every logical parameter is a live `LogicalType` owned by this
+        // builder. Simple ids need no C API access.
+        unsafe { reject_duplicate_overloads(&self.name.to_string_lossy(), &signatures) }
     }
 
     /// The completeness checks that need no `DuckDB` call: at least one
@@ -432,14 +444,7 @@ impl AggregateFunctionSetBuilder {
         // reported by index without touching the engine.
         self.check_parts()?;
         self.check_types(LogicalType::check_slot)?;
-        let signatures: Vec<_> = self
-            .overloads
-            .iter()
-            .map(|o| merged_params(&o.params, &o.logical_params))
-            .collect();
-        // SAFETY: every logical parameter is a live `LogicalType` owned by this
-        // builder, and the caller's contract means the C API is initialised.
-        unsafe { reject_duplicate_overloads(&self.name.to_string_lossy(), &signatures)? };
+        self.check_signatures()?;
 
         // Resolve the set-level *default* return type once, if one was given.
         // Overloads that carry their own return type never consult it.
@@ -724,6 +729,9 @@ mod tests {
             vec![vec![TypeId::BigInt], vec![TypeId::BigInt, TypeId::Double],]
         );
         assert!(valid.validate_offline().is_ok());
+        let duplicate = valid.overload(complete_overload(&[TypeId::BigInt]));
+        let err = duplicate.validate_offline().unwrap_err();
+        assert!(err.as_str().contains("accept the same arguments"), "{err}");
 
         let bad_type = AggregateFunctionSetBuilder::new("my_agg")
             .returns(TypeId::BigInt)

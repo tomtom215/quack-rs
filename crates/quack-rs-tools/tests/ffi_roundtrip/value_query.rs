@@ -428,6 +428,10 @@ fn error_data_keeps_the_text_after_an_interior_nul() {
     let _fx = Fixture::open();
     let err = ErrorData::new(DuckDbErrorType::InvalidInput, "bad\0input\0here");
     assert_eq!(err.message().as_deref(), Some("bad?input?here"));
+    let owned: quack_rs::error::ExtensionError = err.into();
+    std::thread::spawn(move || assert_eq!(owned.as_str(), "bad?input?here"))
+        .join()
+        .expect("owned diagnostic");
     let err = ErrorData::new(DuckDbErrorType::InvalidInput, "\0leading");
     assert_eq!(err.message().as_deref(), Some("?leading"));
 }
