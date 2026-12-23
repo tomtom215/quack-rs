@@ -164,3 +164,59 @@ fn a_bignum_round_trips_canonically_and_casts_like_sql() {
         .as_bignum()
     );
 }
+
+#[test]
+fn bit_writer_preserves_rows_and_matches_sql_storage() {
+    use quack_rs::scalar::ScalarFunctionBuilder;
+    use quack_rs::vector::VectorWriter;
+    quack_rs::scalar_callback!(bits, |_info, input, output| {
+        // SAFETY: one BIGINT parameter and a BIT output of the same capacity.
+        let chunk = unsafe { quack_rs::data_chunk::DataChunk::from_raw(input) };
+        let reader = unsafe { chunk.reader(0) };
+        let mut writer = unsafe { VectorWriter::from_vector(output) };
+        for i in 0..chunk.size() {
+            if !unsafe { reader.is_valid(i) } {
+                unsafe { writer.set_null(i) };
+                continue;
+            }
+            let payload: &[u8] = match unsafe { reader.read_i64(i) } {
+                8 => &[0, 0x81],
+                9 => &[7, 0xff, 1],
+                _ => &[5, 0xff],
+            };
+            unsafe { writer.try_write_bit(i, payload) }.unwrap();
+            for bad in [&[][..], &[0], &[7], &[8, 0xff], &[5, 7], &[5, 0xf7]] {
+                assert!(unsafe { writer.try_write_bit(i, bad) }.is_err(), "{bad:?}");
+            }
+        }
+    });
+    let fx = Fixture::open();
+    // SAFETY: the connection is open, bits implements BIGINT -> BIT.
+    unsafe {
+        ScalarFunctionBuilder::new("test_bits")
+            .param(TypeId::BigInt)
+            .returns(TypeId::Bit)
+            .null_handling(quack_rs::types::NullHandling::SpecialNullHandling)
+            .function(bits)
+            .register(fx.con())
+            .unwrap();
+    }
+    fx.query("CREATE TEMP TABLE bits_out AS SELECT test_bits(i) b FROM (VALUES (1),(2),(3),(8),(9),(NULL)) t(i)");
+    let count = |sql| fx.scalar(sql, |r, i| unsafe { r.read_i64(i) });
+    assert_eq!(
+        count("SELECT count(*) FROM bits_out WHERE b='111'::BIT AND bit_count(b)=3"),
+        Some(3)
+    );
+    assert_eq!(
+        count("SELECT count(*) FROM bits_out JOIN (VALUES ('111'::BIT)) t(b) USING (b)"),
+        Some(3)
+    );
+    assert_eq!(
+        count("SELECT count(*) FROM bits_out WHERE b IN ('10000001'::BIT,'100000001'::BIT)"),
+        Some(2)
+    );
+    assert_eq!(
+        count("SELECT count(*) FROM bits_out WHERE b IS NULL"),
+        Some(1)
+    );
+}

@@ -610,12 +610,15 @@ impl VectorWriter {
     }
 
     /// Writes a raw `BIT` payload (leading padding byte `0..=7` followed by bit
-    /// bytes) at row `idx`.
+    /// bytes) at row `idx`. The first data byte must have all its high
+    /// padding bits set, as in `[5, 0xff]` for SQL `'111'::BIT`. `DuckDB` uses
+    /// those bits for equality, joins and bit counts. An error leaves the
+    /// destination unchanged.
     ///
     /// # Errors
     ///
     /// Returns an error if `bytes` has invalid `BIT` layout (empty, padding
-    /// byte `>= 8`, or single-byte padding) or exceeds
+    /// byte `>= 8`, missing data or noncanonical padding) or exceeds
     /// [`MAX_STRING_LEN`][crate::vector::string::MAX_STRING_LEN].
     ///
     /// # Safety
@@ -623,9 +626,9 @@ impl VectorWriter {
     /// - `idx` must be within the vector's capacity.
     /// - The vector must have `BIT` type.
     pub unsafe fn try_write_bit(&mut self, idx: usize, bytes: &[u8]) -> Result<(), ExtensionError> {
-        if bytes.is_empty() || bytes[0] >= 8 || (bytes.len() == 1 && bytes[0] != 0) {
+        if !canonical_bit(bytes) {
             return Err(ExtensionError::new(
-                "write_bit: invalid BIT payload layout (need padding byte 0..=7 and valid length)",
+                "write_bit: invalid BIT payload layout (need padding 0..=7 and data with high padding bits set)",
             ));
         }
         // SAFETY: BIT stores its padding byte + bit payload in `duckdb_string_t`.
@@ -1171,11 +1174,31 @@ impl VectorWriter {
     }
 }
 
+/// `DuckDB`'s `Bit::Finalize` sets the unused leading bits to one.
+fn canonical_bit(bytes: &[u8]) -> bool {
+    matches!(bytes, [padding, first, ..] if *padding <= 7 && first.leading_ones() >= u32::from(*padding))
+}
+
 #[cfg(test)]
 mod tests {
     // Functional tests for VectorWriter require a live DuckDB instance and are
     // located in tests/integration_test.rs. Unit tests here verify the struct
     // layout and any pure-Rust logic.
+
+    #[test]
+    fn canonical_bit_requires_data_and_one_filled_padding() {
+        for bad in [&[][..], &[0], &[7], &[8, 255], &[255, 255], &[5, 7]] {
+            assert!(!super::canonical_bit(bad));
+        }
+        for padding in 0..=7 {
+            let mask = !(u8::MAX >> padding);
+            assert!(super::canonical_bit(&[padding, mask, 0]));
+            assert!(super::canonical_bit(&[padding, 0xff]));
+            if padding != 0 {
+                assert!(!super::canonical_bit(&[padding, mask & 0x7f]));
+            }
+        }
+    }
 
     #[test]
     fn size_of_vector_writer() {
