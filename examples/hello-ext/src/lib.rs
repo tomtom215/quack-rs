@@ -442,6 +442,7 @@ unsafe extern "C" fn varchar_to_int(
     let reader = unsafe { VectorReader::from_vector(input, count as usize) };
     let mut writer = unsafe { VectorWriter::new(output) };
 
+    let mut all_ok = true;
     for row in 0..count as usize {
         if !unsafe { reader.is_valid(row) } {
             unsafe { writer.set_null(row) };
@@ -453,6 +454,7 @@ unsafe extern "C" fn varchar_to_int(
             None => {
                 let msg = format!("cannot cast {:?} to INTEGER", s);
                 if cast_info.cast_mode() == CastMode::Try {
+                    all_ok = false;
                     unsafe { writer.set_null(row) };
                     unsafe { cast_info.set_row_error(&msg, row as idx_t, output) };
                 } else {
@@ -462,7 +464,7 @@ unsafe extern "C" fn varchar_to_int(
             }
         }
     }
-    true
+    all_ok
 }
 
 // ============================================================================
@@ -514,6 +516,7 @@ unsafe extern "C" fn double_to_bigint(
         unsafe { *(extra.cast::<bool>()) }
     };
 
+    let mut all_ok = true;
     for row in 0..count as usize {
         if !unsafe { reader.is_valid(row) } {
             unsafe { writer.set_null(row) };
@@ -525,6 +528,7 @@ unsafe extern "C" fn double_to_bigint(
             None => {
                 let msg = format!("cannot cast {v} to BIGINT: out of range");
                 if cast_info.cast_mode() == CastMode::Try {
+                    all_ok = false;
                     unsafe { writer.set_null(row) };
                     unsafe { cast_info.set_row_error(&msg, row as idx_t, output) };
                 } else {
@@ -534,7 +538,7 @@ unsafe extern "C" fn double_to_bigint(
             }
         }
     }
-    true
+    all_ok
 }
 
 unsafe extern "C" fn destroy_rounding_mode(ptr: *mut c_void) {

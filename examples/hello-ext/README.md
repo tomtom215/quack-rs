@@ -49,10 +49,10 @@ are not in it; their chapters in the book have examples.
 All functions use `entry_point_v2!` with `Connection`/`Registrar` for type-safe
 registration.
 
-All **30 numbered SQL checks** (32 statements, listed under "Load in DuckDB CLI" below)
+All **34 numbered SQL checks** (36 statements, listed under "Load in DuckDB CLI" below)
 must return their expected results. CI's `extension-load` job runs every one of them with
 `scripts/check-hello-ext.py` on **DuckDB 1.4.4, 1.5.0, 1.5.5, 1.5.6, 2.0.0 and the latest
-release** (2.0.0 at the time of writing).
+release**.
 
 ```sql
 -- Aggregate: count words across rows
@@ -188,7 +188,7 @@ duckdb -unsigned
 ```sql
 LOAD 'hello_ext.duckdb_extension';
 
--- 30 numbered checks (32 statements); CI runs them on DuckDB 1.4.4, 1.5.0, 1.5.5, 1.5.6, 2.0.0 and latest:
+-- 34 numbered checks (36 statements); CI runs them on DuckDB 1.4.4, 1.5.0, 1.5.5, 1.5.6, 2.0.0 and latest:
 
 -- T01: word_count aggregate
 SELECT word_count(sentence) AS wc FROM (
@@ -271,6 +271,18 @@ SELECT value FROM gen_series_v2(3);                                  -- 0, 1, 2
 
 -- T30: gen_series_v2 refuses a value past BIGINT (2 * 2^62) instead of wrapping
 SELECT * FROM gen_series_v2(3, step := 4611686018427387904);         -- error
+
+-- T31: Mixed TRY_CAST keeps valid rows on either side of failures and NULLs
+SELECT TRY_CAST(s AS INTEGER), TRY_CAST(d AS BIGINT) FROM (VALUES ('42', 2.5::DOUBLE), ('abc', 1e19), (NULL, NULL), ('-7', -2.5)) t(s,d);
+
+-- T32: Strict DOUBLE overflow raises a conversion error
+SELECT CAST(1e19::DOUBLE AS BIGINT);
+
+-- T33: An implicit DOUBLE argument must fail before bind
+SELECT * FROM gen_series_v2(1e19::DOUBLE);
+
+-- T34: DuckDB 1.x rejects the argument at binding, 2.0 fails conversion
+SELECT * FROM gen_series_v2('abc');
 ```
 
 ## Starting your own extension

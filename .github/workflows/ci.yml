@@ -1236,7 +1236,7 @@ jobs:
           }
           echo "Extension loaded and produced correct results"
       - name: Every documented hello-ext check
-        # examples/hello-ext/README.md documents 32 statements and their
+        # examples/hello-ext/README.md documents 36 statements and their
         # results; this used to run two of them. The script runs all of
         # examples/hello-ext/sql_checks.txt and also fails if the README's
         # statements drift from that fixture.
