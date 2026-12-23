@@ -1161,24 +1161,24 @@ SELECT count(*) FROM duckdb_settings() WHERE name = 'my_setting';
 exist. Do not use it as an existence probe.
 
 
-## P13: A `VARIANT` in a function signature crashes DuckDB
+## P13: A `VARIANT` in a function signature can crash DuckDB
 
-**Status**: Guarded. `LogicalType::try_new` refuses `TypeId::Variant` with an
-error that names the workaround. This is a DuckDB defect, not a quack-rs one.
+The SDK rejects a bare `TypeId::Variant` in `LogicalType::try_new` and
+function signatures. For an input that accepts any SQL type, use
+`TypeId::Any`. Check the actual input type before reading a value.
 
-**Symptom**: the function registers without error. The first query that gives it
-a `VARIANT` argument or result either segfaults (DuckDB 2.0.0, reproduced with
-the guard bypassed) or fails with an internal error that invalidates the
-database (1.5.x).
+| Probe | DuckDB 1.5.6 | DuckDB 2.0.1 |
+|---|---|---|
+| C scalar with a bare VARIANT argument | Internal error | 42 for a struct cast to VARIANT, NULL for typed NULL |
+| C scalar with an ANY argument | 42 and NULL | 42 and NULL |
+| SDK scalar argument, scalar result or named table parameter using the bare id | Rejected | Rejected |
 
-**Root cause**: DuckDB stores a `VARIANT` as a `STRUCT`, and the type that
-`duckdb_create_logical_type` returns for the id alone has no such layout.
-
-**Workaround**: declare the parameter as `ANY` (`TypeId::Any`), which accepts a
-`VARIANT`.
-
-**Rule**: a type that DuckDB builds from more than its id cannot be made from
-the id alone.
+The standalone `scripts/variant-input.c` probe binds and executes a query,
+checks both results and closes the database. The callback ignores the input
+payload and returns an INTEGER. This leaves decoding, VARIANT output and
+other callback types unverified. A previous bare VARIANT result probe on
+DuckDB 2.0.0 segfaulted during vector initialization. Run each native case
+in a separate process with a timeout.
 
 
 ## P14: An aggregate with no parameter counts no rows on DuckDB 2.0

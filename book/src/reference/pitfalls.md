@@ -1100,21 +1100,25 @@ SELECT count(*) FROM duckdb_settings() WHERE name = 'my_setting';
 
 ---
 
-## P13: A `VARIANT` in a function signature crashes `DuckDB` {#p13}
+## P13: A `VARIANT` in a function signature can crash `DuckDB` {#p13}
 
-**Status**: Guarded. `LogicalType::try_new` refuses `TypeId::Variant` with an
-error that names the workaround. This is a `DuckDB` defect, not a quack-rs one.
+The SDK rejects a bare `TypeId::Variant` in `LogicalType::try_new` and
+function signatures. For an input that accepts any SQL type, use
+`TypeId::Any`. Check the actual input type before reading a value.
 
-**Symptom**: the function registers without error. The first query that gives it
-a `VARIANT` argument or result either segfaults (`DuckDB` 2.0.0, reproduced with
-the guard bypassed) or fails with an internal error that invalidates the
-database (1.5.x).
+| Probe | DuckDB 1.5.6 | DuckDB 2.0.1 |
+|---|---|---|
+| C scalar with a bare VARIANT argument | Internal error | 42 for a struct cast to VARIANT, NULL for typed NULL |
+| C scalar with an ANY argument | 42 and NULL | 42 and NULL |
+| SDK scalar argument, scalar result or named table parameter using the bare id | Rejected | Rejected |
 
-**Root cause**: `DuckDB` stores a `VARIANT` as a `STRUCT`, and the type that
-`duckdb_create_logical_type` returns for the id alone has no such layout.
+The standalone `scripts/variant-input.c` probe binds and executes a query,
+checks both results and closes the database. The callback ignores the input
+payload and returns an INTEGER. This leaves decoding, VARIANT output and
+other callback types unverified. A previous bare VARIANT result probe on
+DuckDB 2.0.0 segfaulted during vector initialization. Run each native case
+in a separate process with a timeout.
 
-**Your action**: declare the parameter as `ANY` (`TypeId::Any`), which accepts a
-`VARIANT`.
 
 ---
 
@@ -1245,7 +1249,7 @@ inherits are the ones it asks DuckDB to apply.
 | P10: unstable ABI tail shifts | Prevented | Use `init_extension`; set `QUACK_RS_TARGET_DUCKDB_VERSION` when building |
 | P11: freeing a borrowed `const char *` | Fixed | Read the C++ impl before `duckdb_free`; prefer quack-rs wrappers |
 | P12: config-option probe aborts (debug) | Documented | Ask `duckdb_settings()` in SQL instead |
-| P13: `VARIANT` in a signature crashes | Guarded | Declare the parameter as `ANY` |
+| P13: `VARIANT` in a signature can crash | Guarded | Declare the parameter as `ANY` |
 | P14: zero-parameter aggregate counts no rows (2.0) | Guarded | One parameter, plus a `CREATE MACRO` for the zero-argument spelling |
 | P15: NULL list/map row has a stale entry | Prevented | Use `get_entry_checked` |
 | P16: `duckdb_get_bit` / `duckdb_get_bignum` abort on NULL | DuckDB defect; guarded in `Value::as_bit` / `as_bignum` | Use those, or check `type_id()` and `is_sql_null()` first |
