@@ -8,6 +8,23 @@ use quack_rs_tools::append_metadata::{cli, entry, footer};
 
 use libfuzzer_sys::fuzz_target;
 
+// Read complete NUL-terminated fields independently of the scanner's
+// substring search. Only the final ASCII identifier before the suffix counts.
+fn expected_names<'a>(data: &'a [u8], suffix: &[u8]) -> Vec<&'a str> {
+    let mut seen = std::collections::HashSet::new();
+    data.split_inclusive(|&byte| byte == 0)
+        .filter_map(|field| field.strip_suffix(suffix))
+        .map(|prefix| {
+            let name = prefix
+                .rsplit(|byte| !byte.is_ascii_alphanumeric() && *byte != b'_')
+                .next()
+                .unwrap();
+            std::str::from_utf8(name).expect("ASCII identifier")
+        })
+        .filter(|name| !name.is_empty() && seen.insert(*name))
+        .collect()
+}
+
 fuzz_target!(|data: &[u8]| {
     // 1. Any bytes: the detector and the scan must return, and agree with themselves.
     if let Some(n) = footer::existing_stamp_len(data) {
@@ -18,13 +35,9 @@ fuzz_target!(|data: &[u8]| {
         assert!(n <= data.len());
     }
     let names = entry::entry_point_names(data);
-    assert!(names.len() <= 8);
-    for n in &names {
-        assert!(
-            !n.is_empty() && n.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'),
-            "{n:?}"
-        );
-    }
+    let names_v2 = entry::entry_point_names_v2(data);
+    assert_eq!(names, expected_names(data, b"_init_c_api\0"));
+    assert_eq!(names_v2, expected_names(data, b"_init_c_api_v2\0"));
     let _ = entry::entry_point_note(data, std::path::Path::new("x.duckdb_extension"));
 
     // 2. Stamp round trip: a stamped file is recognised, with the length stamped.
@@ -41,8 +54,14 @@ fuzz_target!(|data: &[u8]| {
         }
         other => panic!("a stamped file is not recognised as stamped: {other:?}"),
     }
-    // The names found before stamping are still found after (the footer adds none).
-    assert!(entry::entry_point_names(&stamped).len() >= names.len().min(8));
+    // The footer starts with NUL, which may complete a trailing symbol.
+    // Every previously complete name must survive in first-seen order.
+    let after = entry::entry_point_names(&stamped);
+    let after_v2 = entry::entry_point_names_v2(&stamped);
+    assert!(after.starts_with(&names));
+    assert!(after_v2.starts_with(&names_v2));
+    assert_eq!(after, expected_names(&stamped, b"_init_c_api\0"));
+    assert_eq!(after_v2, expected_names(&stamped, b"_init_c_api_v2\0"));
 
     // 3. Arguments: NUL-separated strings from the input.
     let args: Vec<String> = String::from_utf8_lossy(data)

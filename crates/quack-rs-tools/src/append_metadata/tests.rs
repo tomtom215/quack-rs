@@ -643,6 +643,24 @@ fn the_entry_point_names_are_read_from_the_string_table() {
 }
 
 #[test]
+fn both_scanners_keep_all_distinct_names_in_first_seen_order() {
+    let expected = ["z", "a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k"];
+    let mut data = Vec::new();
+    for name in expected.into_iter().chain(["a", "k"]) {
+        data.extend_from_slice(format!("{name}_init_c_api\0{name}_init_c_api_v2\0").as_bytes());
+    }
+    data.extend_from_slice(b"last_init_c_api");
+    assert_eq!(entry::entry_point_names(&data), expected);
+    assert_eq!(entry::entry_point_names_v2(&data), expected);
+    data.push(0);
+    assert_eq!(
+        entry::entry_point_names(&data),
+        [&expected[..], &["last"]].concat()
+    );
+    assert_eq!(entry::entry_point_names_v2(&data), expected);
+}
+
+#[test]
 fn the_extension_name_is_the_output_file_name_without_its_suffix() {
     use std::path::Path;
     let name = |p: &str| entry::extension_name(Path::new(p));
