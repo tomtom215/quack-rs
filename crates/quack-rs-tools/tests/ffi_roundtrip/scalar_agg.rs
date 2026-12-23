@@ -324,8 +324,10 @@ fn a_scalar_set_with_duplicate_overloads_is_rejected_at_registration() {
                 .function(first_arg_as_i64),
         )
         .overload(bigint_overload());
+    let offline = set.validate_offline().expect_err("offline duplicate");
     // SAFETY: `con` is open.
     let err = unsafe { set.register(fx.con()) }.expect_err("duplicate overloads");
+    assert_eq!(err.as_str(), offline.as_str());
     let msg = err.as_str();
     assert!(
         msg.contains("overload 0 (BIGINT) and overload 2 (BIGINT)"),
@@ -353,8 +355,10 @@ fn a_type_id_and_an_equal_logical_type_are_duplicates() {
                 .returns(TypeId::BigInt)
                 .function(first_arg_as_i64),
         );
+    let offline = set.validate_offline().expect_err("offline duplicate");
     // SAFETY: `con` is open.
     let err = unsafe { set.register(fx.con()) }.expect_err("duplicate overloads");
+    assert_eq!(err.as_str(), offline.as_str());
     assert!(
         err.as_str()
             .contains("overload 0 (BIGINT) and overload 1 (BIGINT)"),
@@ -418,8 +422,10 @@ fn varargs_by_type_id_and_by_equal_logical_type_are_duplicates() {
                 .varargs_logical(LogicalType::new(TypeId::BigInt))
                 .function(first_arg_as_i64),
         );
+    let offline = set.validate_offline().expect_err("offline duplicate");
     // SAFETY: `con` is open.
     let err = unsafe { set.register(fx.con()) }.expect_err("duplicate overloads");
+    assert_eq!(err.as_str(), offline.as_str());
     assert!(
         err.as_str()
             .contains("overload 0 (BIGINT...) and overload 1 (BIGINT...)"),
@@ -583,8 +589,10 @@ fn an_aggregate_set_with_duplicate_overloads_is_rejected_at_registration() {
         .returns(TypeId::BigInt)
         .overloads(2..=3, arity)
         .overloads(3..=4, arity);
+    let offline = set.validate_offline().expect_err("offline duplicate");
     // SAFETY: `con` is open.
     let err = unsafe { set.register(fx.con()) }.expect_err("duplicate overloads");
+    assert_eq!(err.as_str(), offline.as_str());
     let msg = err.as_str();
     assert!(
         msg.contains(

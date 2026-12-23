@@ -236,7 +236,43 @@ impl ScalarFunctionSetBuilder {
     /// a live `DuckDB` connection.
     pub fn validate_offline(&self) -> Result<(), ExtensionError> {
         self.check_parts()?;
-        self.check_types(LogicalType::check_slot_offline)
+        self.check_types(LogicalType::check_slot_offline)?;
+        self.checked_signatures().map(drop)
+    }
+
+    pub(super) fn checked_signatures(
+        &self,
+    ) -> Result<Vec<Vec<super::signature::ParamRef<'_>>>, ExtensionError> {
+        let signatures: Vec<_> = self
+            .overloads
+            .iter()
+            .map(|o| {
+                let mut params = merged_params(&o.params, &o.logical_params);
+                if let Some(ref varargs) = o.varargs {
+                    params.push(varargs.param_ref());
+                }
+                params
+            })
+            .collect();
+        // SAFETY: every logical parameter is a live `LogicalType` owned by this
+        // builder. Simple ids need no C API access.
+        unsafe { reject_duplicate_overloads(&self.name.to_string_lossy(), &signatures)? };
+        Ok(signatures)
+    }
+
+    pub(super) fn rendered_signatures(
+        signatures: &[Vec<super::signature::ParamRef<'_>>],
+    ) -> Vec<(String, Option<super::collision::Rendered>)> {
+        signatures
+            .iter()
+            .enumerate()
+            .map(|(i, signature)| {
+                // SAFETY: the logical parameters are live, as above.
+                (format!("overload {i}"), unsafe {
+                    super::collision::render_signature(signature)
+                })
+            })
+            .collect()
     }
 
     /// The completeness checks that need no `DuckDB` call: at least one
@@ -307,31 +343,9 @@ impl ScalarFunctionSetBuilder {
         // reported by index without touching the engine.
         self.check_parts()?;
         self.check_types(LogicalType::check_slot)?;
-        let signatures: Vec<_> = self
-            .overloads
-            .iter()
-            .map(|o| {
-                let mut params = merged_params(&o.params, &o.logical_params);
-                if let Some(ref varargs) = o.varargs {
-                    params.push(varargs.param_ref());
-                }
-                params
-            })
-            .collect();
-        // SAFETY: every logical parameter is a live `LogicalType` owned by this
-        // builder, and the caller's contract means the C API is initialised.
-        unsafe { reject_duplicate_overloads(&self.name.to_string_lossy(), &signatures)? };
+        let signatures = self.checked_signatures()?;
         let name = self.name.to_string_lossy().into_owned();
-        let rendered: Vec<_> = signatures
-            .iter()
-            .enumerate()
-            .map(|(i, signature)| {
-                // SAFETY: the logical parameters are live, as above.
-                (format!("overload {i}"), unsafe {
-                    super::collision::render_signature(signature)
-                })
-            })
-            .collect();
+        let rendered = Self::rendered_signatures(&signatures);
         // SAFETY: `con` is valid per this function's contract.
         unsafe { super::collision::refuse_taken_signatures(con, snapshot, &name, &rendered)? };
 

@@ -119,8 +119,11 @@ impl CopyFunctionBuilder {
     ///
     /// # Errors
     ///
-    /// Returns `ExtensionError` if the name contains a null byte.
+    /// Returns `ExtensionError` if the name is empty or contains a null byte.
     pub fn try_new(name: &str) -> Result<Self, ExtensionError> {
+        if name.is_empty() {
+            return Err(ExtensionError::new("copy function name cannot be empty"));
+        }
         let c_name = CString::new(name)
             .map_err(|_| ExtensionError::new("copy function name contains null byte"))?;
         Ok(Self {
@@ -700,6 +703,7 @@ mod tests {
 
     #[test]
     fn try_new_stores_name() {
+        assert!(CopyFunctionBuilder::try_new("").is_err());
         let b = CopyFunctionBuilder::try_new("my_copy").unwrap();
         assert_eq!(b.name(), "my_copy");
     }

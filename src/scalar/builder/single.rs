@@ -214,9 +214,13 @@ impl ScalarFunctionBuilder {
     /// Sets the return type for this function.
     ///
     /// For complex return types like `LIST(BIGINT)`, use
-    /// [`returns_logical`][Self::returns_logical] instead.
+    /// [`returns_logical`][Self::returns_logical] instead. An existing logical
+    /// return type retains precedence over this setter.
     pub const fn returns(mut self, type_id: TypeId) -> Self {
-        self.return_type = Some(type_id);
+        // Keep the documented logical precedence in either setter order.
+        if self.return_logical.is_none() {
+            self.return_type = Some(type_id);
+        }
         self
     }
 
@@ -228,6 +232,7 @@ impl ScalarFunctionBuilder {
     /// If both `returns` and `returns_logical` are called, the logical type takes
     /// precedence.
     pub fn returns_logical(mut self, logical_type: LogicalType) -> Self {
+        self.return_type = None;
         self.return_logical = Some(logical_type);
         self
     }
@@ -457,14 +462,13 @@ impl ScalarFunctionBuilder {
 
     /// This function's signature, rendered as `duckdb_functions()` prints it
     /// (`None` if a type is not rendered), labelled for error messages.
-    fn rendered_signature(&self) -> Vec<(String, Option<super::collision::Rendered>)> {
+    pub(super) fn rendered_signature(&self) -> Vec<(String, Option<super::collision::Rendered>)> {
         let mut signature = super::signature::merged_params(&self.params, &self.logical_params);
         if let Some(ref varargs) = self.varargs {
             signature.push(varargs.param_ref());
         }
         // SAFETY: every logical parameter is a live handle owned by this
-        // builder, and rendering one needs only the C API, which the
-        // `register` caller's contract initialises.
+        // builder. Simple ids require no C API access.
         let rendered = unsafe { super::collision::render_signature(&signature) };
         vec![(String::from("scalar function"), rendered)]
     }

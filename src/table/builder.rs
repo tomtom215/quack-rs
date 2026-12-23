@@ -257,6 +257,7 @@ impl TableFunctionBuilder {
 
     /// Adds a named parameter (e.g., `my_fn(path := 'data.csv')`).
     ///
+    /// Names must be unique ignoring ASCII case across both named setters.
     /// Named parameters are accessed in the bind callback via
     /// `duckdb_bind_get_named_parameter`.
     ///
@@ -534,6 +535,17 @@ impl TableFunctionBuilder {
     /// replaced. `MockRegistrar` (in `quack-rs-tools`) runs them too, so a
     /// builder it accepts is not refused at `LOAD`.
     pub(crate) fn check_parts(&self) -> Result<(), ExtensionError> {
+        let mut names = std::collections::HashSet::new();
+        for param in &self.named_params {
+            let (NamedParam::Simple { name, .. } | NamedParam::Logical { name, .. }) = param;
+            if !names.insert(name.as_bytes().to_ascii_lowercase()) {
+                return Err(ExtensionError::new(format!(
+                    "duplicate named parameter '{}' in table function '{}'",
+                    name.to_string_lossy(),
+                    self.name()
+                )));
+            }
+        }
         let missing = [
             ("bind", self.bind.is_none()),
             ("init", self.init.is_none()),

@@ -472,3 +472,91 @@ fn the_table_and_setting_name_checks_ignore_user_macros() {
         unsafe { option("threads").register(fx.con()) }.expect_err("threads is taken");
     }
 }
+
+#[test]
+fn tables_and_scalars_can_share_a_name() {
+    let fx = Fixture::open();
+    // SAFETY: both builders have matching callbacks and the fixture is open.
+    unsafe {
+        ScalarFunctionBuilder::map1("shared_name", |x: i64| x + 1)
+            .unwrap()
+            .register(fx.con())
+            .unwrap();
+        table("shared_name").register(fx.con()).unwrap();
+    }
+    assert_eq!(
+        fx.scalar(
+            "SELECT shared_name(41) + count(*) FROM shared_name()",
+            |r, i| unsafe { r.read_i64(i) }
+        ),
+        Some(42)
+    );
+}
+
+#[test]
+fn named_parameters_are_unique_across_both_setters() {
+    let fx = Fixture::open();
+    for builder in [
+        table("duplicate_x")
+            .named_param("x", TypeId::Integer)
+            .named_param("x", TypeId::Varchar),
+        table("duplicate_x")
+            .named_param_logical("x", LogicalType::new(TypeId::Integer))
+            .named_param("X", TypeId::Varchar),
+    ] {
+        let err = builder.validate_offline().unwrap_err();
+        assert!(err.as_str().contains("duplicate named parameter"));
+        // SAFETY: the fixture is open.
+        assert_eq!(
+            unsafe { builder.register(fx.con()) }.unwrap_err().as_str(),
+            err.as_str()
+        );
+    }
+}
+
+#[test]
+fn logical_scalar_returns_win_in_both_setter_orders() {
+    for logical_last in [false, true] {
+        let fx = Fixture::open();
+        let single = ScalarFunctionBuilder::new("ret_single")
+            .param(TypeId::BigInt)
+            .function(zero);
+        let member = ScalarOverloadBuilder::new()
+            .param(TypeId::BigInt)
+            .function(zero);
+        let (single, member) = if logical_last {
+            (
+                single
+                    .returns(TypeId::List)
+                    .returns_logical(LogicalType::new(TypeId::BigInt)),
+                member
+                    .returns(TypeId::List)
+                    .returns_logical(LogicalType::new(TypeId::BigInt)),
+            )
+        } else {
+            (
+                single
+                    .returns_logical(LogicalType::new(TypeId::BigInt))
+                    .returns(TypeId::List),
+                member
+                    .returns_logical(LogicalType::new(TypeId::BigInt))
+                    .returns(TypeId::List),
+            )
+        };
+        assert_eq!(single.return_type(), None);
+        let set = ScalarFunctionSetBuilder::new("ret_set").overload(member);
+        single.validate_offline().unwrap();
+        set.validate_offline().unwrap();
+        // SAFETY: zero writes the selected BIGINT result.
+        unsafe {
+            single.register(fx.con()).unwrap();
+            set.register(fx.con()).unwrap();
+        }
+        assert_eq!(
+            fx.scalar("SELECT ret_single(1) + ret_set(1)", |r, i| unsafe {
+                r.read_i64(i)
+            }),
+            Some(0)
+        );
+    }
+}
