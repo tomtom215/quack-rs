@@ -61,6 +61,20 @@ The derived `PartialEq`, `Eq` and `Hash` compare the three fields, so
 `{ months: 1, .. }` and `{ days: 30, .. }` are different values here, while in
 SQL `INTERVAL '1 month' = INTERVAL '30 days'` is true.
 
+### Choosing SQL comparison rules
+
+Existing const calls to `sql_normalize`, `sql_eq` and `sql_cmp` keep DuckDB 1.x
+semantics. Choose the host explicitly with `sql_normalize_with`, `sql_eq_with`
+or `sql_cmp_with`. A Cargo feature cannot identify the engine loading an extension.
+
+```rust
+use quack_rs::interval::{DuckInterval, IntervalComparison};
+let a = DuckInterval { months: 1, days: -1, micros: 0 };
+let b = DuckInterval { months: 0, days: 29, micros: 0 };
+assert!(a.sql_cmp_with(b, IntervalComparison::DuckDb1).is_gt());
+assert!(a.sql_eq_with(b, IntervalComparison::DuckDb2));
+```
+
 ### Zero interval
 
 ```rust
@@ -80,8 +94,8 @@ convert to microseconds with the approximation DuckDB uses when it compares
 intervals and in `epoch_us(interval)`: **1 month = 30 days**.
 
 This is not date arithmetic: DuckDB adds an interval to a date by calendar
-months (`DATE '2024-01-31' + INTERVAL 1 MONTH` is `2024-02-29`). It also matches
-SQL comparison only when the three fields share a sign: `INTERVAL '1 month' -
+months (`DATE '2024-01-31' + INTERVAL 1 MONTH` is `2024-02-29`). On DuckDB 1.x it reliably matches
+SQL comparison when the three fields share a sign: `INTERVAL '1 month' -
 INTERVAL '1 day'` converts to the same total as `INTERVAL '29 days'`, but DuckDB 1.4.4
 and 1.5.6 compare it as greater (measured), while DuckDB 2.0.0 compares the two as equal.
 

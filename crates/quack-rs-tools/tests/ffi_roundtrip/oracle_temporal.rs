@@ -433,3 +433,49 @@ fn interval_to_micros_matches_epoch_us_whenever_duckdb_has_an_answer() {
     );
     eprintln!("interval oracle: {agreed} agreed, {wrapper_only} wrapper-only (documented), {both_refused} both refused");
 }
+
+#[test]
+fn interval_comparisons_match_every_ordered_pair() {
+    use quack_rs::interval::{IntervalComparison, MICROS_PER_DAY as DAY};
+    let fx = Fixture::open();
+    let mode = match fx.engine_major() {
+        1 => IntervalComparison::DuckDb1,
+        2 => IntervalComparison::DuckDb2,
+        host => panic!("characterize interval ordering for host {host}"),
+    };
+    let mut intervals = Vec::new();
+    let mut values = Vec::new();
+    for months in -2..=2 {
+        for days in [-31, -30, -29, -1, 0, 1, 29, 30, 31] {
+            for micros in [-DAY - 1, -DAY, -1, 0, 1, DAY, DAY + 1] {
+                values.push(format!("({}, {months}, {days}, {micros})", intervals.len()));
+                intervals.push(DuckInterval {
+                    months,
+                    days,
+                    micros,
+                });
+            }
+        }
+    }
+    assert_eq!(intervals.len(), 315);
+    let sql = format!("WITH t AS (SELECT i, to_months(m)+to_days(d)+to_microseconds(u) AS v FROM (VALUES {}) p(i,m,d,u))
+        SELECT (a.v=b.v)::VARCHAR, (a.v<b.v)::VARCHAR, (a.v>b.v)::VARCHAR FROM t a CROSS JOIN t b ORDER BY a.i,b.i", values.join(","));
+    let rows = text_rows(&fx, &sql);
+    assert_eq!(rows.len(), 99_225);
+    for (index, row) in rows.iter().enumerate() {
+        let a = intervals[index / intervals.len()];
+        let b = intervals[index % intervals.len()];
+        let cmp = a.sql_cmp_with(b, mode);
+        assert_eq!(cmp, b.sql_cmp_with(a, mode).reverse());
+        for (value, expected) in row
+            .iter()
+            .zip([a.sql_eq_with(b, mode), cmp.is_lt(), cmp.is_gt()])
+        {
+            assert_eq!(
+                value.as_deref(),
+                Some(if expected { "true" } else { "false" }),
+                "{a:?} vs {b:?}"
+            );
+        }
+    }
+}
