@@ -235,7 +235,7 @@ fn error_type_from_name(name: &str) -> DuckDbErrorType {
 ///
 /// Returns `None` for anything else (not an object, a non-string value, a
 /// missing key, trailing text), so the caller can fall back to the raw text.
-fn parse_exception_json(raw: &str) -> Option<(String, String)> {
+pub(crate) fn parse_exception_json(raw: &str) -> Option<(String, String)> {
     let mut chars = raw.trim().chars().peekable();
     let mut exception_type = None;
     let mut exception_message = None;

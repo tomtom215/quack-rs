@@ -417,6 +417,10 @@ impl ErrorData {
         DuckDbErrorType::from_raw(raw)
     }
 
+    /// Returns the original message, including any exception JSON and its metadata.
+    /// Display and conversion to an extension error decode the exception type
+    /// and message when recognized and otherwise keep this text unchanged.
+    ///
     /// Returns the error message, or `None` if the handle is null or `DuckDB`
     /// returned a null message pointer.
     ///
@@ -454,7 +458,7 @@ impl ErrorData {
         let msg = self
             .message()
             .unwrap_or_else(|| "unknown DuckDB error".to_owned());
-        ExtensionError::new(msg)
+        ExtensionError::new(readable_message(msg))
     }
 
     /// Consumes the `ErrorData` and returns the raw handle.
@@ -487,10 +491,19 @@ impl fmt::Debug for ErrorData {
     }
 }
 
+// Arrow conversion can return an exception envelope in a native error.
+// Keep the handle untouched so callers can still inspect all metadata.
+fn readable_message(raw: String) -> String {
+    match crate::expression::parse_exception_json(&raw) {
+        Some((kind, message)) => format!("{kind}: {message}"),
+        None => raw,
+    }
+}
+
 impl fmt::Display for ErrorData {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self.message() {
-            Some(msg) => write!(f, "{}: {msg}", self.error_type()),
+            Some(msg) => write!(f, "{}: {}", self.error_type(), readable_message(msg)),
             None => f.write_str(self.error_type().as_str()),
         }
     }
@@ -716,5 +729,14 @@ mod tests {
         fn takes_error(_e: &dyn std::error::Error) {}
         let err = unsafe { ErrorData::from_raw(std::ptr::null_mut()) };
         takes_error(&err);
+    }
+}
+
+#[test]
+fn native_exception_rendering_preserves_unrecognized_text() {
+    let raw = r#"{"exception_message":"bad \"length\"","extra_info":"detail","exception_type":"Conversion"}"#;
+    assert_eq!(readable_message(raw.into()), r#"Conversion: bad "length""#);
+    for text in ["plain", "{", r#"{"exception_type":"IO"}"#] {
+        assert_eq!(readable_message(text.into()), text);
     }
 }
