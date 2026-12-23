@@ -524,6 +524,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: bash scripts/check-registrar-client.sh
       - run: cargo test -p quack-rs --all-targets --features duckdb-1-5
       - run: cargo clippy -p quack-rs --all-targets --features duckdb-1-5 -- -D warnings
       - run: cargo test -p quack-rs --all-targets --features duckdb-1-5-3
