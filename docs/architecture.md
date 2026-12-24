@@ -270,13 +270,13 @@ unchanged across them through v2.0.0; the unstable region differs between releas
 ### 4. Testable business logic
 
 Aggregate state structs (`T: AggregateState`) have zero FFI dependencies. The
-`testing::harness::AggregateTestHarness<T>` simulates the full DuckDB aggregate
+`quack_rs_tools::testing::harness::AggregateTestHarness<T>` simulates the full DuckDB aggregate
 lifecycle in pure Rust, letting you test complex business logic without a live
 DuckDB instance. Only the FFI glue code (callbacks, registration) requires DuckDB.
 
 ### 5. Check community-extension rules before submission
 
-The `validate` module checks extension names, function names, versions, SPDX
+The `quack_rs_tools::validate` module checks extension names, function names, versions, SPDX
 licenses, platforms, release profiles and whole `description.yml` files. These
 are ordinary functions: they run when your code calls them (in a test, a build
 script or a CI step), not automatically at compile time. The scaffold calls them
@@ -288,8 +288,9 @@ on its `ScaffoldConfig` before it generates anything.
 
 ```
 Extension crate
-    ├── quack_rs (this crate)
-    │       ├── libduckdb-sys = ">=1.4.4, <1.20100" { loadable-extension }
+    ├── quack_rs (SDK)
+    │       └── libduckdb-sys = ">=1.4.4, <1.20100" { loadable-extension }
+    ├── quack_rs_tools (development only)
     │       └── duckdb = ">=1.4.4, <1.20100" (optional: only with `bundled-test` / `bundled-test-prebuilt`)
     └── libduckdb-sys = ">=1.4.4, <1.20100" { loadable-extension }
             └── (DuckDB headers only — no linked library)
@@ -322,8 +323,8 @@ instead of linking against `libduckdb`, the crate emits a shared library that
 receives a function pointer table from DuckDB at load time. See
 [The loadable-extension Feature](#the-loadable-extension-feature).
 
-For SQL-level tests against a live DuckDB, enable quack-rs's `bundled-test` (or
-`bundled-test-prebuilt`) feature and use `quack_rs::testing::InMemoryDb`. Do
+For SQL-level tests against a live DuckDB, enable the `quack-rs-tools` crate's `bundled-test` (or
+`bundled-test-prebuilt`) feature and use `quack_rs_tools::testing::InMemoryDb`. Do
 **not** add `duckdb = { features = ["bundled"] }` as a dev-dependency of an
 extension crate: Cargo unifies it with the extension's `loadable-extension`
 feature, and the first DuckDB call then panics with "DuckDB API not initialized"
@@ -435,7 +436,7 @@ unsafe extern "C" fn combine(
 }
 ```
 
-See `testing/harness.rs` for a test that demonstrates this bug and its fix.
+See `crates/quack-rs-tools/src/testing/harness.rs` for a test that demonstrates this bug and its fix.
 
 ---
 

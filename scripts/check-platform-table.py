@@ -171,7 +171,7 @@ def main() -> int:
         )
         return 1
 
-    print("\nOK: src/validate/platform.rs matches upstream")
+    print("\nOK: crates/quack-rs-tools/src/validate/platform.rs matches upstream")
     return 0
 
 

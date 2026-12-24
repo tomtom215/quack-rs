@@ -84,7 +84,7 @@ def read_with_retry(url: str, timeout: int, attempts: int = 3) -> bytes:
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SITE_URL = "https://quack-rs.com"
-DOCS_RS_LATEST = "https://docs.rs/quack-rs/latest/"
+DOCS_RS_LATEST = tuple(f"https://docs.rs/{crate}/latest/" for crate in ("quack-rs", "quack-rs-tools"))
 
 # The oldest release line published: 0.19, the oldest line SECURITY.md still
 # lists as supported (0.18 is end-of-life there since 0.20.0). Raise this when a
@@ -267,10 +267,11 @@ def postprocess(
         to_site = "../" * depth
         to_copy = "../" * (len(path.relative_to(copy).parts) - 1)
 
-        if build.ref is not None:
-            text = text.replace(DOCS_RS_LATEST, f"https://docs.rs/quack-rs/{build.version}/")
-        elif dev_api:
-            text = text.replace(DOCS_RS_LATEST, f"{to_copy}api/")
+        for prefix in DOCS_RS_LATEST:
+            if build.ref is not None:
+                text = text.replace(prefix, prefix.replace("/latest/", f"/{build.version}/"))
+            elif dev_api:
+                text = text.replace(prefix, f"{to_copy}api/")
 
         head = [INJECT_MARK]
         if not is_root:
@@ -345,7 +346,9 @@ def check(site: Path, builds: list[Build], latest: str) -> list[str]:
             errors.append(f"{rel}: a non-root copy must be noindex")
         if in_root and rel not in {"404.html", "print.html"} and noindex:
             errors.append(f"{rel}: a root page must be indexable")
-        if in_root and DOCS_RS_LATEST in text:
+        if (in_root or top == "dev" and (site / "dev/api").is_dir()) and any(
+            prefix in text for prefix in DOCS_RS_LATEST
+        ):
             errors.append(f"{rel}: unpinned docs.rs link")
     if not any(b.slug == latest for b in builds):
         errors.append(f"latest {latest} is not among the builds")
@@ -420,9 +423,10 @@ def main() -> int:
             dev_api = False
             if b.ref is None and args.dev_api:
                 api = args.dev_api.resolve()
-                if not (api / "quack_rs" / "index.html").is_file():
-                    print(f"error: {api} has no quack_rs/index.html", file=sys.stderr)
-                    return 1
+                for crate in ("quack_rs", "quack_rs_tools"):
+                    if not (api / crate / "index.html").is_file():
+                        print(f"error: {api} has no {crate}/index.html", file=sys.stderr)
+                        return 1
                 shutil.copytree(api, dest / "api")
                 dev_api = True
             n = postprocess(site, dest, b, is_root=False, root_pages=root_pages, dev_api=dev_api)

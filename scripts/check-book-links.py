@@ -8,7 +8,7 @@ the changelog, which quotes history) and `README.md`, outside code fences:
 
 - a relative link: the target file exists, and for a book page, the `#anchor`
   is an `id` in the page mdBook rendered (`book/book/`);
-- a `https://docs.rs/quack-rs/latest/quack_rs/...` link: the page, and its
+- a workspace docs.rs latest link (also in LESSONS.md and architecture.md): the page, and its
   `#anchor`, exist in the rustdoc output of this checkout (`target/doc/`).
 
 Inline links (`[text](url)`) and reference definitions (`[label]: url`) are
@@ -17,7 +17,7 @@ since the last release resolves here but 404s on docs.rs until the next one.
 
 Build both first:
     mdbook build
-    cargo doc --no-deps --features duckdb-1-5-4   # the docs.rs feature set
+    python3 scripts/build-api-docs.py   # the docs.rs feature set
 
 Exit codes:
     0  every link resolves
@@ -28,14 +28,15 @@ Exit codes:
 from __future__ import annotations
 
 import re
+import subprocess
 import sys
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 BOOK_SRC = REPO_ROOT / "book" / "src"
 BOOK_OUT = REPO_ROOT / "book" / "book"
-RUSTDOC = REPO_ROOT / "target" / "doc" / "quack_rs"
-DOCS_RS = "https://docs.rs/quack-rs/latest/quack_rs/"
+RUSTDOC = REPO_ROOT / "target" / "doc"
+DOCS_RS = ("https://docs.rs/quack-rs/latest/", "https://docs.rs/quack-rs-tools/latest/")
 
 INLINE = re.compile(r"\]\(([^)\s]+)\)")
 REFERENCE = re.compile(r"^\s{0,3}\[[^\]]+\]:\s*(\S+)", re.M)
@@ -63,7 +64,11 @@ def links(md: Path) -> list[tuple[int, str]]:
 
 
 def check_docs_rs(url: str) -> str | None:
-    path, _, frag = url[len(DOCS_RS) :].partition("#")
+    prefix = next(base for base in DOCS_RS if url.startswith(base))
+    path, _, frag = url[len(prefix):].partition("#")
+    crate = prefix.split("/")[3].replace("-", "_")
+    if not path.startswith(crate + "/"):
+        return f"expected a {crate} page"
     page = RUSTDOC / (path + "index.html" if not path or path.endswith("/") else path)
     if not page.is_file():
         return f"no rustdoc page {page.relative_to(REPO_ROOT)}"
@@ -98,13 +103,30 @@ def main() -> int:
             return 2
     pages = sorted(p for p in BOOK_SRC.rglob("*.md") if p.name != "changelog.md")
     pages.append(REPO_ROOT / "README.md")
+    pages.extend([REPO_ROOT / "LESSONS.md", REPO_ROOT / "docs/architecture.md"])
     broken = []
+    audit = (REPO_ROOT / "AUDIT.md").read_text()
+    sections = set(re.findall(r"^## (\d+)\.", audit, re.M))
+    refs = subprocess.check_output(
+        ["git", "ls-files", "-z", "*.rs", "*.md", "*.yml", "*.sh"], cwd=REPO_ROOT
+    ).decode().split("\0")
+    for path in filter(None, refs):
+        source = (REPO_ROOT / path).read_text()
+        for number in re.findall(r"AUDIT\.md`?\s+section (\d+)\b", source):
+            if number not in sections:
+                broken.append(f"{path} references missing AUDIT.md section {number}")
+    for path in ("LESSONS.md", "docs/architecture.md"):
+        if re.search(r"quack_rs::(?:scaffold|validate|testing)\b", (REPO_ROOT / path).read_text()):
+            broken.append(f"{path} references tooling through the SDK")
+
     counts = {"docs.rs": 0, "relative": 0}
     for md in pages:
         for line, url in links(md):
             if url.startswith(DOCS_RS):
                 counts["docs.rs"] += 1
                 problem = check_docs_rs(url)
+            elif md.name in {"LESSONS.md", "architecture.md"}:
+                continue  # only rustdoc links in repository guides
             elif re.match(r"[a-z][a-z0-9+.-]*:", url):
                 continue  # other absolute URLs are not checked offline
             else:

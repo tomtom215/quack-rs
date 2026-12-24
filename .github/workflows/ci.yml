@@ -1011,7 +1011,7 @@ jobs:
       # noticing, so the validator was rejecting real platforms and accepting
       # one that no longer exists. This re-derives the list from the file the
       # community-extensions build actually reads.
-      - name: Verify src/validate/platform.rs matches upstream
+      - name: Verify crates/quack-rs-tools/src/validate/platform.rs matches upstream
         # These guards fetch from upstream. Exit 2 is their documented
         # "could not check" code -- the distribution matrix was unreachable -- and must not
         # be read as drift. Only exit 1 means the checked-in data is wrong.
@@ -1029,7 +1029,7 @@ jobs:
       # nobody could satisfy, and SPDX deprecates identifiers over time
       # (GPL-3.0 -> GPL-3.0-only / -or-later), which would have quack-rs
       # recommending a stale name.
-      - name: Verify src/validate/spdx.rs matches the SPDX registry
+      - name: Verify crates/quack-rs-tools/src/validate/spdx.rs matches the SPDX registry
         # These guards fetch from upstream. Exit 2 is their documented
         # "could not check" code -- the SPDX registry was unreachable -- and must not
         # be read as drift. Only exit 1 means the checked-in data is wrong.
@@ -1067,7 +1067,7 @@ jobs:
       # are copied from DuckDB's sources and documentation; this fails when
       # upstream adds one the lists lack. No workflow ran it before November
       # 2026, so the core extension `glue` went unnoticed until then.
-      - name: Verify src/validate/extension_name.rs matches upstream
+      - name: Verify crates/quack-rs-tools/src/validate/extension_name.rs matches upstream
         # Exit 2 is the documented "could not check" code (upstream
         # unreachable) and must not be read as drift.
         run: scripts/upstream-guard.sh scripts/check-extension-names.py
@@ -1110,7 +1110,8 @@ jobs:
       # mdBook checks neither `#anchor`s nor docs.rs links. Rustdoc with the
       # docs.rs feature set (Cargo.toml [package.metadata.docs.rs]) gives the
       # pages the docs.rs links must resolve to once released.
-      - run: cargo doc --workspace --no-deps --features duckdb-2-0,capi-v2-unstable
+      - run: python3 scripts/build-api-docs.py
+      - run: cargo check --locked -p quack-rs-tools --features _duckdb-testing --test documented_imports
       - name: Book and README links resolve
         run: python3 scripts/check-book-links.py
       # What docs.yml deploys: every release line from its tag, main as
@@ -1118,6 +1119,7 @@ jobs:
       # the root and the copies. Fails on a build error or a failed check.
       - name: Versioned site builds
         run: python3 scripts/build-versioned-site.py --out site --dev-api target/doc
+      - run: python3 scripts/check-dev-api.py site
 
   msrv-vs-duckdb-ci:
     name: MSRV vs DuckDB's extension CI

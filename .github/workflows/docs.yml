@@ -62,7 +62,7 @@ jobs:
       # (Cargo.toml [package.metadata.docs.rs]). Released versions link to
       # docs.rs instead.
       - name: Build API documentation (main)
-        run: cargo doc --no-deps --features duckdb-1-5-4
+        run: python3 scripts/build-api-docs.py
         env:
           RUSTDOCFLAGS: "-D warnings"
 
@@ -71,6 +71,7 @@ jobs:
       # in the script, then builds, post-processes and checks the site.
       - name: Build versioned site
         run: python3 scripts/build-versioned-site.py --out site --dev-api target/doc
+      - run: python3 scripts/check-dev-api.py site
 
       - name: Write build summary
         run: |
@@ -115,3 +116,14 @@ jobs:
             echo ""
             echo "Live at: ${{ steps.deployment.outputs.page_url }}"
           } >> "$GITHUB_STEP_SUMMARY"
+
+  verify:
+    name: Verify published development APIs
+    needs: deploy
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: python3 scripts/check-dev-api.py --deployed

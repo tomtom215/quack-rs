@@ -6,7 +6,7 @@
 its built-in aliases (`INSTALL s3` really installs `httpfs`, so a community
 extension called `s3` can never be installed) or a core extension's name (the
 community-extensions FAQ: such an extension "has to be renamed"). Those lists
-live in `src/validate/extension_name.rs` and go stale when DuckDB adds a core
+live in `crates/quack-rs-tools/src/validate/extension_name.rs` and go stale when DuckDB adds a core
 extension or an alias, so this script re-derives them.
 
 Checked:

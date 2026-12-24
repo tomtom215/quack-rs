@@ -1289,8 +1289,8 @@ this approach. A pure-Rust extension needs:
 5. **description.yml**: Extension metadata (`language: Rust` and `build: cargo` for Rust extensions)
 6. **test/sql/*.test**: SQLLogicTest format integration tests
 
-Use `quack_rs::scaffold::generate_scaffold` to auto-generate all of these files from a
-[`ScaffoldConfig`](https://docs.rs/quack-rs/latest/quack_rs/scaffold/struct.ScaffoldConfig.html).
+Use `quack_rs_tools::scaffold::generate_scaffold` to auto-generate all of these files from a
+[`ScaffoldConfig`](https://docs.rs/quack-rs-tools/latest/quack_rs_tools/scaffold/struct.ScaffoldConfig.html).
 
 > **Note**: The C Extension API has a stable and unstable part. The official template enables
 > the unstable API via `USE_UNSTABLE_C_API=1` in the Makefile. As of 2026-10-29 its `main`
@@ -1330,8 +1330,8 @@ build whatever the branch points at on the day. The book's
 [Publishing page](https://quack-rs.com/publishing.html) shows the exact file the
 scaffold generates.
 
-Use `quack_rs::validate` to check name, version, and license before submission,
-or use `quack_rs::scaffold::generate_scaffold` to auto-generate all project files.
+Use `quack_rs_tools::validate` to check name, version, and license before submission,
+or use `quack_rs_tools::scaffold::generate_scaffold` to auto-generate all project files.
 
 ### Naming Rules
 
@@ -1351,7 +1351,7 @@ checks against upstream in CI; it is not repeated here so there is one list to k
 current. (`linux_amd64_gcc4`, which older guides list, has been retired upstream.)
 
 Use `excluded_platforms` in `description.yml` to skip platforms your extension cannot support.
-Validate with `quack_rs::validate::validate_platform` and `validate_excluded_platforms`.
+Validate with `quack_rs_tools::validate::validate_platform` and `validate_excluded_platforms`.
 
 ### Security Disclaimer
 
@@ -1380,9 +1380,9 @@ Key points:
 - **Unstable** extensions may change or remove functionality at any time
 - **Pre-release** extensions follow semver but the API may still have breaking changes in minor versions
 - **Stable** extensions guarantee backwards-compatible APIs; breaking changes require a major version bump
-- `quack_rs::validate::validate_extension_version` accepts these three and anything
+- `quack_rs_tools::validate::validate_extension_version` accepts these three and anything
   else the community build accepts: up to 64 characters from `[A-Za-z0-9._+-]`
-- Use `quack_rs::validate::semver::classify_extension_version` to determine the stability tier
+- Use `quack_rs_tools::validate::semver::classify_extension_version` to determine the stability tier
 
 ### Extension Binary Compatibility
 

@@ -31,8 +31,8 @@ Everyone taking part is expected to follow the
 | Rust 1.88.0 toolchain | `rustup toolchain install 1.88.0` | MSRV check (gate 6) |
 | `rustfmt`, `clippy` | the pinned release (`rust-toolchain.toml` lists both components) | Formatting and linting (gates 3, 4) |
 | Python 3 | 3.11 or later (two scripts use `tomllib`) | `scripts/*.py`, including the live extension check (gates 5b, 7) |
-| DuckDB CLI | 1.4.4 or later; CI also uses 2.0.0 and the latest release | Live extension testing (gate 7, required) |
-| libduckdb shared library | the release printed by `scripts/duckdb-version-from-lock.sh` | End-to-end tests and book doctests (gate 2c) |
+| DuckDB CLI | Use `scripts/duckdb-version-from-lock.sh` for the checkout. The compatibility matrix starts at 1.4.4. | Live extension testing (gate 7, required) |
+| libduckdb shared library | Decode the root and book locks separately with `scripts/duckdb-version-from-lock.sh [path/to/Cargo.lock]` | End-to-end tests and book doctests (gate 2c) |
 | `cargo-deny` | 0.22.1 (the version CI installs; needs Rust 1.95) | License and advisory checks (gate 8) |
 | `cargo-mutants` | 27.1.0 (the version CI installs) | Mutation testing (gate 9) |
 | `mdbook` | the version in `book/mdbook-version` | Building the book (only for book changes) |
@@ -56,13 +56,12 @@ Install DuckDB with `scripts/fetch-duckdb.sh` (no system package manager
 needed; the script fetches the linux-amd64 build). CI's `extension-load` job exercises **v1.4.4, v1.5.0, v1.5.5, v1.5.6,
 v2.0.0, v2.0.1 and `latest`** — the floor, the 1.5 floor, the newest 1.5 releases, the
 2.0 releases, and an early-warning signal for a release not yet pinned
-(`latest` is currently v2.0.1 LTS; `Cargo.lock` pins `libduckdb-sys` `1.20001.0`,
-matching quack-rs's `1.88.0` MSRV), while `test-older-engines` and `extension-load`
+(the lock decoder selects the development release), while `test-older-engines` and `extension-load`
 continue to verify DuckDB 1.4.x and 1.5.x builds as well. Fetch the CLI of the
 release you develop against:
 
 ```bash
-scripts/fetch-duckdb.sh v1.5.6 cli /tmp    # or v2.0.0, or latest
+scripts/fetch-duckdb.sh "$(scripts/duckdb-version-from-lock.sh)" cli /tmp
 /tmp/duckdb --version
 ```
 
@@ -101,7 +100,7 @@ released. Preview the whole site locally (needs the release tags,
 `git fetch --tags`):
 
 ```bash
-cargo doc --workspace --no-deps --features duckdb-2-0
+python3 scripts/build-api-docs.py
 python3 scripts/build-versioned-site.py --out target/site --dev-api target/doc
 python3 -m http.server -d target/site 8000   # http://localhost:8000/dev/
 ```
@@ -175,6 +174,12 @@ cargo test --workspace --doc --features duckdb-2-0
 #       scripts/fetch-duckdb.sh "$(scripts/duckdb-version-from-lock.sh)" lib "$DUCKDB_LIB_DIR"
 export DUCKDB_LIB_DIR=/path/to/libduckdb LD_LIBRARY_PATH=/path/to/libduckdb
 cargo test -p quack-rs-tools --all-targets --features bundled-test-prebuilt,duckdb-2-0
+book_tag=$(scripts/duckdb-version-from-lock.sh book/doctest/Cargo.lock)
+if [ "$book_tag" != "$(scripts/duckdb-version-from-lock.sh)" ]; then
+    export DUCKDB_LIB_DIR="$(mktemp -d)"
+    export LD_LIBRARY_PATH="$DUCKDB_LIB_DIR"
+    scripts/fetch-duckdb.sh "$book_tag" lib "$DUCKDB_LIB_DIR"
+fi
 cargo test --doc --manifest-path book/doctest/Cargo.toml   # every Rust block in book/src and README.md
 
 # 3. Linting — zero warnings (warnings are treated as errors) [clippy, test-duckdb-1-5]
@@ -187,7 +192,7 @@ cargo fmt --all -- --check
 # 5. Documentation — zero broken links or missing docs, with and without
 #    the feature-gated modules [doc]
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
-RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --features duckdb-2-0
+RUSTDOCFLAGS="-D warnings" python3 scripts/build-api-docs.py
 
 # 5b. The book's changelog page is GENERATED from CHANGELOG.md. Edit
 #     CHANGELOG.md, then regenerate. CI runs the `--check` form and fails if
@@ -204,7 +209,7 @@ cargo +1.88.0 check -p quack-rs --all-features --locked
 # 7. Live extension test — build hello-ext, append the metadata footer, then
 #    run every documented SQL check (examples/hello-ext/sql_checks.txt, 32
 #    statements) in the DuckDB CLI. [extension-load: DuckDB 1.4.4, 1.5.0,
-#    1.5.5, 1.5.6, 2.0.0 and the latest release]
+#    1.5.5, 1.5.6, 2.0.0, 2.0.1 and the latest release]
 cargo build --release --manifest-path examples/hello-ext/Cargo.toml
 cargo run -p quack-rs-tools --bin append_metadata -- \
     examples/hello-ext/target/release/libhello_ext.so \
@@ -366,7 +371,7 @@ metadata footer with `append_metadata`, and running every SQL check in
 `examples/hello-ext/sql_checks.txt` (34 numbered checks, 36 statements) with
 `scripts/check-hello-ext.py`. The script also fails if the statements in
 `examples/hello-ext/README.md` drift from that file. CI's `extension-load` job runs it
-against DuckDB 1.4.4, 1.5.0, 1.5.5, 1.5.6, 2.0.0 and the latest release. Gate 7 under
+against DuckDB 1.4.4, 1.5.0, 1.5.5, 1.5.6, 2.0.0, 2.0.1 and the latest release. Gate 7 under
 [Quality Gates](#quality-gates) gives the exact commands.
 
 ### Mutation testing
