@@ -426,6 +426,19 @@ mod tests {
     }
 
     #[test]
+    fn execute_reports_rows_on_the_exposed_connection() {
+        let db = InMemoryDb::open().unwrap();
+        db.execute_batch("CREATE TEMP TABLE t(v INTEGER)").unwrap();
+        assert_eq!(db.execute("INSERT INTO t VALUES (10), (20)").unwrap(), 2);
+        let total: i64 = db
+            .conn()
+            .query_row("SELECT SUM(v) FROM t", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(total, 30);
+        assert!(db.execute("INSERT INTO missing VALUES (1)").is_err());
+    }
+
+    #[test]
     fn in_memory_db_sql_macro() {
         use quack_rs::sql_macro::SqlMacro;
         let db = InMemoryDb::open().unwrap();

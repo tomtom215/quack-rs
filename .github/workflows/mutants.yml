@@ -60,8 +60,16 @@ jobs:
       - name: Check workspace selection and catch seeded mutants
         run: python3 scripts/test-workspace-quality.py mutations
 
+      # cargo-mutants also generates mutations inside feature-gated modules.
+      # Compile the tools database tests against the lockfile's real engine.
+      - name: Fetch matching DuckDB for mutation tests
+        run: scripts/fetch-duckdb.sh "$(scripts/duckdb-version-from-lock.sh)" lib "${{ runner.temp }}/libduckdb"
+
       - name: Run mutation tests
         id: mutants
+        env:
+          DUCKDB_LIB_DIR: ${{ runner.temp }}/libduckdb
+          LD_LIBRARY_PATH: ${{ runner.temp }}/libduckdb
         run: |
           echo "::group::cargo-mutants execution log"
 
@@ -73,6 +81,7 @@ jobs:
           set +e
           cargo mutants \
             --workspace \
+            --features duckdb-2-0,capi-v2-unstable,bundled-test-prebuilt \
             --output . \
             --timeout 120 \
             --jobs 4 2>&1 | tee /tmp/mutants-run.log
@@ -193,9 +202,16 @@ jobs:
         if: matrix.shard == 0
         run: python3 scripts/test-workspace-quality.py mutations
 
+      # cargo-mutants also generates mutations inside feature-gated modules.
+      # Compile the tools database tests against the lockfile's real engine.
+      - name: Fetch matching DuckDB for mutation tests
+        run: scripts/fetch-duckdb.sh "$(scripts/duckdb-version-from-lock.sh)" lib "${{ runner.temp }}/libduckdb"
+
       - name: Run mutation tests on changed files
         id: mutants
         env:
+          DUCKDB_LIB_DIR: ${{ runner.temp }}/libduckdb
+          LD_LIBRARY_PATH: ${{ runner.temp }}/libduckdb
           CHANGED_FILES: ${{ needs.mutants-changes.outputs.files }}
           SHARD: ${{ matrix.shard }}
           SHARDS: ${{ strategy.job-total }}
@@ -260,7 +276,7 @@ jobs:
           set +e
           cargo mutants "${ARGS[@]}" \
             --workspace \
-            --features duckdb-2-0,capi-v2-unstable \
+            --features duckdb-2-0,capi-v2-unstable,bundled-test-prebuilt \
             --cargo-arg=--lib --cargo-arg=--bins \
             --exclude-re 'ErrorData' \
             --output . \
