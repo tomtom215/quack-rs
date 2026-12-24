@@ -123,7 +123,7 @@ SELF_TEST = {
     "      - uses: dtolnay/rust-toolchain@"
     "46511b1c83438f0dd37c02d843619ece5a4abb5b # rust 1.86.0": ["1.86.0"],
     "      - uses: dtolnay/rust-toolchain@46511b1c83438f0dd37c02d843619ece5a4abb5b": ["(no comment)"],
-    "      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master\n"
+    "      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master\n"
     "        with:\n          toolchain: 1.86.0": ["master", "1.86.0"],
     "        with:\n          toolchain: \"1.85\"  # wasm": ["1.85"],
 }
