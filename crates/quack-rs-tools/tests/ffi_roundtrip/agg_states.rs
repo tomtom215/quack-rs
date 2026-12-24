@@ -166,23 +166,13 @@ quack_rs::aggregate_finalize_callback!(window_finalize, |_info, source, result, 
     }
 });
 
-/// A window frame with `EXCLUDE` is evaluated by `DuckDB`'s segment tree in
-/// two parts. Before v2.0.0 the second part's states are initialised for
-/// every chunk but never destroyed (`WindowSegmentTreeLocalState::Evaluate`,
-/// `src/function/window/window_segment_tree.cpp` 409-429 at v1.5.6; upstream
-/// item 35). A small `T` lives in `DuckDB`'s state bytes, so the result is
-/// right and only what `T` owns on the heap leaks; this counts the `T`s never
-/// dropped. v2.0.0 destroys them after the combine (`right_part->Destroy`,
-/// the same file 506-510), so there none is left. Without `EXCLUDE` every
-/// state is dropped on every release.
-#[test]
-fn a_window_frame_with_exclude_leaves_states_undestroyed() {
-    let fx = Fixture::open();
-    // SAFETY: the fixture initialised the dispatch table.
-    let destroys_excluded = unsafe { quack_rs::abi::engine_version() }
-        .as_deref()
-        .and_then(quack_rs::abi::parse_version)
-        .is_some_and(|v| v >= (2, 0, 0));
+// A worker may still own the global segment tree after the result and even
+// the next statement finish. For 5000 rows its fanout of 16 accounts for
+// 313 + 20 + 2 + 1 live states. Close each database and join its workers
+// before counting missing destructors or starting the other frame.
+fn window_states_after_close(frame: &str) -> (u64, i64) {
+    let fx = Fixture::open_without_extensions();
+    let major = fx.engine_version_tuple().0;
     // SAFETY: `con` is open; the callbacks match the builder's signatures.
     unsafe {
         AggregateFunctionBuilder::try_new("window_sum")
@@ -198,28 +188,44 @@ fn a_window_frame_with_exclude_leaves_states_undestroyed() {
     }
     // SAFETY: the fixture's database outlives the connection.
     let con = unsafe { OwnedConnection::open(fx.db()) }.expect("connect");
-    let leaked = |frame: &str| {
-        let sql = format!(
-            "SELECT count(*) FILTER (WHERE a IS DISTINCT FROM b) FROM (\
+    let sql = format!(
+        "SELECT count(*) FILTER (WHERE a IS DISTINCT FROM b) FROM (\
                SELECT window_sum(i) OVER w AS a, coalesce(sum(i) OVER w, 0) AS b \
                FROM range(5000) t(i) \
                WINDOW w AS (ORDER BY i ROWS BETWEEN 2 PRECEDING AND CURRENT ROW {frame}))"
-        );
-        let mut result = con.query(&sql).expect(&sql);
-        let chunk = result.next_chunk().expect("fetch").expect("one row");
-        // SAFETY: one BIGINT column, one row.
-        assert_eq!(unsafe { chunk.reader(0).read_i64(0) }, 0, "{sql}");
-        drop(chunk);
-        drop(result);
-        con.execute("SELECT 1").expect("next statement");
-        let live = WINDOW_LIVE.swap(0, Ordering::SeqCst);
-        println!("window_sum {frame:?}: {live} states never dropped");
-        live
-    };
-    assert_eq!(leaked(""), 0);
-    if destroys_excluded {
-        assert_eq!(leaked("EXCLUDE CURRENT ROW"), 0);
+    );
+    let mut result = con.query(&sql).expect(&sql);
+    let chunk = result.next_chunk().expect("fetch").expect("one row");
+    // SAFETY: one BIGINT column, one row.
+    assert_eq!(unsafe { chunk.reader(0).read_i64(0) }, 0, "{sql}");
+    drop(chunk);
+    drop(result);
+    con.execute("SELECT 1").expect("next statement");
+    drop(con);
+    drop(fx);
+    let live = WINDOW_LIVE.swap(0, Ordering::SeqCst);
+    println!("window_sum {frame:?}: {live} states never dropped");
+    (major, live)
+}
+
+/// A window frame with `EXCLUDE` is evaluated by `DuckDB`'s segment tree in
+/// two parts. Before v2.0.0 the second part's states are initialised for
+/// every chunk but never destroyed (`WindowSegmentTreeLocalState::Evaluate`,
+/// `src/function/window/window_segment_tree.cpp` 409-429 at v1.5.6; upstream
+/// item 35). A small `T` lives in `DuckDB`'s state bytes, so the result is
+/// right and only what `T` owns on the heap leaks; this counts the `T`s never
+/// dropped. v2.0.0 destroys them after the combine (`right_part->Destroy`,
+/// the same file 506-510), so there none is left. Without `EXCLUDE` every
+/// state is dropped on every release.
+#[test]
+fn a_window_frame_with_exclude_leaves_states_undestroyed() {
+    let (major, ordinary) = window_states_after_close("");
+    assert_eq!(ordinary, 0);
+    let (excluded_major, excluded) = window_states_after_close("EXCLUDE CURRENT ROW");
+    assert_eq!(excluded_major, major);
+    if major >= 2 {
+        assert_eq!(excluded, 0);
     } else {
-        assert!(leaked("EXCLUDE CURRENT ROW") > 0);
+        assert!(excluded > 0);
     }
 }
