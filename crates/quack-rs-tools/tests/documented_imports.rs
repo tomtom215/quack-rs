@@ -6,8 +6,15 @@ use quack_rs_tools::validate::{semver::classify_extension_version, validate_plat
 
 #[test]
 fn public_tools_imports() {
-    let _generator = generate_scaffold;
-    let _config = std::any::type_name::<ScaffoldConfig>();
+    let config = ScaffoldConfig {
+        name: "my_analytics".into(),
+        description: "Analytics functions for DuckDB".into(),
+        maintainer: "Jane Doe".into(),
+        github_repo: "janedoe/duckdb-my-analytics".into(),
+        ..ScaffoldConfig::default()
+    };
+    let files = generate_scaffold(&config).unwrap();
+    assert!(files.iter().any(|file| file.path == "Cargo.toml"));
     validate_platform("linux_amd64").unwrap();
     classify_extension_version("1.2.3").unwrap();
 }
@@ -17,5 +24,6 @@ fn public_tools_imports() {
 fn live_database_import() {
     use quack_rs_tools::testing::InMemoryDb;
 
-    let _open = InMemoryDb::open;
+    let db = InMemoryDb::open().unwrap();
+    assert_eq!(db.query_one::<i32>("SELECT 42").unwrap(), 42);
 }
