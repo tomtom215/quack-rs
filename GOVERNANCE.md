@@ -79,10 +79,10 @@ how reports are handled.
      approval of a maintainer who did not write it; with one maintainer, the
      maintainer merges once CI is green.
    - After the PR is merged and CI on `main` passes, the maintainer pushes a
-     tag (`vX.Y.Z`, GPG-signed where possible; RELEASING.md Step 5) for the
+     tag (`vX.Y.Z`, signed and verified; RELEASING.md Step 5) for the
      merged commit. The tag push starts the
      release workflow (`.github/workflows/release.yml`), which validates the
-     tag, re-runs CI, packages the crate and creates the GitHub release.
+     tag, re-runs CI, packages both crates and creates the GitHub release.
    - The workflow's `publish` job runs `cargo publish` only after an
      authorised reviewer approves the `crates-io` deployment environment.
      The runbook has no manual `cargo publish` step.

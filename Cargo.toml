@@ -4,7 +4,7 @@ exclude = ["examples/hello-ext", "fuzz", "book/doctest", "benches/engine"]
 resolver = "3"
 
 [workspace.package]
-version = "0.21.0"
+version = "0.22.0"
 edition = "2021"
 rust-version = "1.88.0"
 authors = ["Tom F. <tomf@tomtomtech.net>"]

@@ -7,18 +7,21 @@
 
 | Version        | Supported                               |
 |----------------|-----------------------------------------|
+| 0.22.x         | Yes                                     |
 | 0.21.x         | Yes                                     |
-| 0.20.x         | Yes                                     |
+| 0.20.x         | No (end-of-life)                        |
 | 0.19.x         | No (end-of-life)                        |
 | 0.18.x         | No (end-of-life)                        |
 | 0.16.x         | No (end-of-life; 0.16.0 is yanked)       |
 | 0.3.x – 0.15.x | No (end-of-life); **do not use** (below) |
 
+This table takes effect when 0.22.0 ships. Until then, 0.21.x and 0.20.x remain supported.
+
 The two newest minor lines are supported. quack-rs is pre-1.0, so Cargo
 treats each minor release as a new major line: a project that depends on
-`quack-rs = "0.20"` never moves to 0.21 by itself. The previous line therefore
+`quack-rs = "0.21"` never moves to 0.22 by itself. The previous line therefore
 keeps receiving security fixes, as patch releases of that line, until the next
-minor release ends its support. 0.19.x reached end-of-life with 0.21.0.
+minor release ends its support. 0.20.x reaches end-of-life with 0.22.0.
 
 **Releases before 0.16.0 must not be used.** They carry the memory-safety
 defects fixed in 0.16.0 (the "Security" part of its entry in `CHANGELOG.md`).
@@ -47,6 +50,18 @@ but not released, and its changes ship in 0.18.0 (see the 0.18.0 entry in
 `CHANGELOG.md`). On crates.io, 0.18.0 follows 0.16.0.
 
 ## Known defects in supported releases
+
+### Query appender replay on 0.21.0
+
+On DuckDB 1.5.x, destroying a query appender after a failed flush or close
+can execute the failed batch again. Treat the outcome as uncertain. Reconcile
+affected writes and sequence advances before retrying. Use an explicit
+transaction where applicable and roll it back on error. Upgrade to 0.22.0
+when available or use the fix from [#166](https://github.com/tomtom215/quack-rs/pull/166)
+in a reviewed build. No 0.21.x backport is claimed here. The fix discards the
+failed batch. It cannot undo earlier successful flushes or sequence advances.
+
+### Earlier releases
 
 The defects below affect 0.20.x and are fixed in **0.21.0**; see `CHANGELOG.md`
 for the full list of security and FFI fixes.

@@ -90,7 +90,7 @@ DOCS_RS_LATEST = tuple(f"https://docs.rs/{crate}/latest/" for crate in ("quack-r
 # lists as supported (0.18 is end-of-life there since 0.20.0). Raise this when a
 # line reaches end of life; scripts/check-release-metadata.py fails while the
 # two disagree.
-MIN_RELEASE = (0, 20, 0)
+MIN_RELEASE = (0, 21, 0)
 
 # Every tag up to and including v0.18.0 was built by docs.yml with this
 # version and has no book/mdbook-version file (mdBook 0.5 rejects their
@@ -132,19 +132,23 @@ def run(cmd: list[str], cwd: Path | None = None) -> str:
 
 
 def release_lines(tags: list[str]) -> list[tuple[tuple[int, int, int], str]]:
-    """The newest tag of each X.Y line at or above MIN_RELEASE, newest line first."""
+    """Supported stable lines, retaining the two newest during release preparation."""
     newest: dict[tuple[int, int], tuple[tuple[int, int, int], str]] = {}
     for tag in tags:
         m = TAG_RE.match(tag)
         if not m:
             continue  # prereleases (v1.0.0-rc.1) and other tags
         ver = (int(m[1]), int(m[2]), int(m[3]))
-        if ver < MIN_RELEASE:
-            continue
         line = ver[:2]
         if line not in newest or ver > newest[line][0]:
             newest[line] = (ver, tag)
-    return sorted(newest.values(), reverse=True)
+    # main deploys before the stable tag exists. Keep serving the previous
+    # supported line until its replacement has a stable tag of its own.
+    lines = sorted(newest.values(), reverse=True)
+    floor = MIN_RELEASE
+    if lines and lines[0][0][:2] == MIN_RELEASE[:2]:
+        floor = (MIN_RELEASE[0], MIN_RELEASE[1] - 1, 0)
+    return [entry for entry in lines if entry[0] >= floor]
 
 
 def mdbook_for(version: str, tools: Path) -> Path:

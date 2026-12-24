@@ -7,8 +7,7 @@ A release bumps one version in about twenty places: Cargo.toml, the committed
 lockfiles (Cargo.lock and those of examples/hello-ext, fuzz, book/doctest and
 benches/engine, which all record quack-rs itself), the
 CHANGELOG heading and its two link definitions, CITATION.cff, SECURITY.md's
-supported-versions table, README.md's "The latest is ..." line, and every
-`quack-rs = "0.X"` snippet in the README, the book and the rustdoc.
+supported-versions table, README.md's "The latest is ..." line, and both crates’ dependency snippets in the README, the book and the rustdoc.
 RELEASING.md Step 3b used to tell the maintainer to `git grep` for the old
 version. A place missed was found after the tag, in the published crate, where
 it cannot be corrected: a stale Cargo.lock fails `cargo package --locked` in
@@ -48,11 +47,11 @@ LOCKFILES = [
 ]
 
 # Where a "quack-rs = ..." dependency snippet is something a reader copies.
-SNIPPET_GLOBS = ["README.md", "Cargo.toml", "src/**/*.rs", "book/src/**/*.md", "examples/**/README.md"]
+SNIPPET_GLOBS = ["README.md", "Cargo.toml", "src/**/*.rs", "crates/quack-rs-tools/src/**/*.rs", "book/src/**/*.md", "examples/**/README.md"]
 # Pages that name an old version on purpose.
 SNIPPET_SKIP = re.compile(r"(?:^|/)(?:changelog\.md|upgrading-[^/]*\.md)$")
 SNIPPET = re.compile(
-    r"""quack-rs\s*=\s*(?:"(?P<plain>\d+\.\d+)(?:\.\d+)?"|\{[^}\n]*?version\s*=\s*"(?P<table>\d+\.\d+)(?:\.\d+)?")"""
+    r"""(?<![\w-])(?P<crate>quack-rs(?:-tools)?)\s*=\s*(?:"(?P<plain>\d+\.\d+)(?:\.\d+)?"|\{[^}\n]*?version\s*=\s*"(?P<table>\d+\.\d+)(?:\.\d+)?")"""
 )
 
 
@@ -77,25 +76,27 @@ def main() -> int:
     prerelease = "-" in version
     problems: list[str] = []
 
-    # Every committed lockfile records quack-rs itself (the root package, or the
-    # path dependency of the example and CI crates). `cargo package --locked`
-    # refuses a stale root Cargo.lock; the others go stale the same way and are
-    # bumped in the same commit (RELEASING.md Step 3).
+    tools = tomllib.loads(read("crates/quack-rs-tools/Cargo.toml"))
+    if tools["package"]["version"] != {"workspace": True}:
+        problems.append("quack-rs-tools must inherit the workspace version")
+    sdk = tools["dependencies"]["quack-rs"]
+    if not isinstance(sdk, dict) or sdk.get("version") != version or sdk.get("path") != "../..":
+        problems.append(f"quack-rs-tools must depend on the workspace SDK at version {version}")
+
     for path, required in LOCKFILES:
         if not required and not (ROOT / path).is_file():
             continue
         lock = tomllib.loads(read(path))
-        locked = [p["version"] for p in lock.get("package", []) if p["name"] == "quack-rs" and "source" not in p]
-        if locked != [version]:
-            directory = str(Path(path).parent)
-            why = (
-                "release.yml packages with --locked" if directory == "."
-                else "the release commit updates every lockfile, RELEASING.md Step 3"
-            )
-            problems.append(
-                f"{path} has quack-rs {locked}, Cargo.toml says {version}: run `cargo update --workspace` "
-                f"in {'the repository root' if directory == '.' else directory} and commit {path} ({why})"
-            )
+        packages = ["quack-rs"]
+        if path != "benches/engine/Cargo.lock":
+            packages.append("quack-rs-tools")
+        for name in packages:
+            locked = [p["version"] for p in lock["package"] if p["name"] == name and "source" not in p]
+            if locked != [version]:
+                problems.append(
+                    f"{path} has {name} {locked}, expected {version}. "
+                    f"Run `cargo update --workspace` in {Path(path).parent} and commit {path}."
+                )
 
     # CHANGELOG: a dated section, and the two link definitions that go with it.
     changelog = read("CHANGELOG.md")
@@ -156,7 +157,7 @@ def main() -> int:
                     for m in SNIPPET.finditer(text):
                         seen = m.group("plain") or m.group("table")
                         if seen != line:
-                            problems.append(f"{rel}:{number}: snippet names quack-rs {seen}, expected {line}")
+                            problems.append(f"{rel}:{number}: snippet names {m['crate']} {seen}, expected {line}")
 
     for problem in problems:
         print(f"error: {problem}")

@@ -26,7 +26,7 @@ rust-version = "1.88"
 resolver = "3"
 
 [dependencies]
-quack-rs = "0.21"
+quack-rs = "0.22"
 
 [dependencies.libduckdb-sys]
 version = ">=1.4.4, <1.20100"

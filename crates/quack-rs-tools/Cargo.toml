@@ -60,7 +60,7 @@ capi-v2-unstable = ["duckdb-2-0", "quack-rs/capi-v2-unstable"]
 
 [dependencies]
 object = { version = "0.41.1", default-features = false, features = ["read_core", "elf", "macho", "pe", "std", "unaligned"] }
-quack-rs = { version = "0.21.0", path = "../.." }
+quack-rs = { version = "0.22.0", path = "../.." }
 # Direct dependency on `libduckdb-sys` (`links = "duckdb"`) is required so Cargo
 # passes `DEP_DUCKDB_INCLUDE` to `crates/quack-rs-tools/build.rs`.
 libduckdb-sys = { version = ">=1.4.4, <1.20100", default-features = false, features = ["loadable-extension"] }

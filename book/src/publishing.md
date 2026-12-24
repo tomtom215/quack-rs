@@ -472,7 +472,7 @@ name = "my_extension"
 version = "0.1.0"
 edition = "2021"
 # With resolver 3, Cargo picks dependency versions that build on this MSRV
-# (1.88 matches quack-rs 0.21 and libduckdb-sys 1.20000.x+).
+# (1.88 matches quack-rs 0.22 and libduckdb-sys 1.20000.x+).
 rust-version = "1.88"
 resolver = "3"
 
@@ -481,7 +481,7 @@ name = "my_extension"       # Must match description.yml `name`
 crate-type = ["cdylib"]
 
 [dependencies]
-quack-rs = "0.21"
+quack-rs = "0.22"
 
 [dependencies.libduckdb-sys]
 version = ">=1.4.4, <1.20100"

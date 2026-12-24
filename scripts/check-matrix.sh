@@ -100,6 +100,8 @@ run python3 scripts/check-workflow-expressions.py
 run python3 scripts/check-ci-aggregate.py
 run python3 scripts/check-action-pins.py
 run python3 scripts/test-ci-guards.py
+run python3 scripts/check-release-metadata.py
+run python3 scripts/test-release-guards.py
 run python3 scripts/sync-book-changelog.py --check
 run python3 scripts/generate-sitemap.py --check
 

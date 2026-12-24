@@ -7,6 +7,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.22.0] - 2026-12-24
+
+Upgrade `quack-rs` and `quack-rs-tools` together to the 0.22 line. Rust 1.88
+remains the minimum. Rebuild extensions against the DuckDB version you deploy.
+
+### Migration from 0.21
+
+- **Breaking:** Registration rejects conflicting typed and raw state, duplicate
+  named parameters and empty COPY names. Capture typed state in closures,
+  remove raw initializers and use distinct names. Macro parameter names must
+  also be unique ignoring ASCII case.
+- **Breaking:** BIT writes reject missing data and invalid padding. Supply the
+  padding byte and set the unused high bits. A rejected write leaves the row unchanged.
+- **Breaking:** Scaffolding rejects conflicting crate names, invalid Git refs
+  and package versions longer than 31 bytes. Leave room for the version prefix.
+- Convert feature-dependent appender errors into `ExtensionError` before
+  sending them across threads. After a failed query append on an older
+  build, reconcile writes before retrying. Upgrading cannot repair past data.
+- Use the explicit interval comparison mode for the engine you target.
+  The existing const helpers keep DuckDB 1.x normalization.
+- At capacity, warning collection can now replace Medium and High entries.
+  Use `drain_with_dropped` when the discarded count must match the batch.
+
 ### Fixed
 
 - A full warning collector now retains higher severity warnings even when all existing warnings are Medium or High. The oldest warning at the lowest eligible severity leaves first. Equal priorities keep their original order. Rejected arrivals and evictions both count toward `dropped()`.
@@ -5455,7 +5478,8 @@ crates.io release are 0.3.0, so these two headings have no compare link.
 - CI pipeline: check, test, clippy, fmt, doc, MSRV, bench-compile
 - `SECURITY.md` vulnerability disclosure policy
 
-[Unreleased]: https://github.com/tomtom215/quack-rs/compare/v0.21.0...HEAD
+[Unreleased]: https://github.com/tomtom215/quack-rs/compare/v0.22.0...HEAD
+[0.22.0]: https://github.com/tomtom215/quack-rs/compare/v0.21.0...v0.22.0
 [0.21.0]: https://github.com/tomtom215/quack-rs/compare/v0.20.0...v0.21.0
 [0.20.0]: https://github.com/tomtom215/quack-rs/compare/v0.19.0...v0.20.0
 [0.19.0]: https://github.com/tomtom215/quack-rs/compare/v0.18.0...v0.19.0

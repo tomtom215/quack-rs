@@ -64,27 +64,22 @@ jobs:
           fetch-depth: 0
           fetch-tags: true
 
-      # RELEASING.md tags releases with `git tag -s` from main. Nothing checked
-      # either: a lightweight tag, or a tag on a commit that never reached
-      # main, got a package, an attestation and a GitHub release. The tagged
-      # commit must be on main so that what is released is what was reviewed.
-      # (This file runs from the tagged tree, so a repository rule restricting
-      # who may create `v*` tags is the control against an edited workflow.)
-      - name: Tag is annotated and on main
+      - name: Verify protected signed tag, release policies and main ancestry
         env:
           TAG: ${{ github.ref_name }}
+          PROTECTED: ${{ github.ref_protected }}
         shell: bash
         run: |
-          if [[ "$(git cat-file -t "refs/tags/$TAG")" != "tag" ]]; then
-            echo "::error::Tag '$TAG' is a lightweight tag. Release tags must be annotated (RELEASING.md Step 5 also signs them; this job does not verify the signature): git tag -s '$TAG' -m 'Release $TAG'."
+          set -euo pipefail
+          if [[ "$PROTECTED" != true || "$(git cat-file -t "refs/tags/$TAG")" != tag ]]; then
+            echo "::error::A protected annotated release tag is required."
             exit 1
           fi
           git fetch --no-tags --quiet origin '+refs/heads/main:refs/remotes/origin/main'
-          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
-            echo "::error::Tag '$TAG' points at $GITHUB_SHA, which is not on main. Merge the release commit to main and tag it there."
-            exit 1
-          fi
-          echo "::notice::Tag $TAG is annotated and points at a commit on main."
+          git merge-base --is-ancestor "$GITHUB_SHA" origin/main
+          test "$(git rev-parse "refs/tags/$TAG^{commit}")" = "$GITHUB_SHA"
+          python3 scripts/check-release-controls.py \
+            --tag-object "$(git rev-parse "refs/tags/$TAG")" --commit "$GITHUB_SHA"
 
       - name: Extract version metadata
         id: meta
@@ -445,23 +440,15 @@ jobs:
             fi
           done
 
-      # Preferred credential: crates.io Trusted Publishing, which exchanges
-      # this job's OIDC token for a short-lived crates.io token (revoked when
-      # the job ends), scoped by the trusted-publisher configuration on
-      # crates.io: this repository, this workflow file, the `crates-io`
-      # environment. One-time setup: RELEASING.md, Prerequisites.
-      # `continue-on-error` makes the CARGO_REGISTRY_TOKEN fallback reachable
-      # until that setup is done (and for the first publish of a new crate such
-      # as `quack-rs-tools`); the next step refuses to run with neither.
+      # Both packages already exist. Require a short-lived credential and
+      # stop before the first upload if the exchange fails.
       - name: Obtain a crates.io token via Trusted Publishing
         id: trusted
-        continue-on-error: true
         uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
 
       - name: Publish quack-rs then quack-rs-tools to crates.io
         env:
           TRUSTED_TOKEN: ${{ steps.trusted.outputs.token }}
-          FALLBACK_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
           VERSION: ${{ needs.validate.outputs.version }}
           CRATE: ${{ needs.validate.outputs.crate_name }}
         shell: bash
@@ -469,12 +456,11 @@ jobs:
           set -euo pipefail
           publish_one() {
             local pkg="$1"
-            local token="$2"
             echo "::group::cargo publish — $pkg v$VERSION"
             # --no-verify: ci.yml's publish-dry-run job already built this exact
             # commit from its packaged sources. Verifying again here would run
             # every dependency's build script with the token in the environment.
-            if ! CARGO_REGISTRY_TOKEN="$token" cargo publish -p "$pkg" --locked --no-verify 2>&1 | tee "/tmp/publish-${pkg}.log"; then
+            if ! CARGO_REGISTRY_TOKEN="$TRUSTED_TOKEN" cargo publish -p "$pkg" --locked --no-verify 2>&1 | tee "/tmp/publish-${pkg}.log"; then
               if grep -qE "already exists on|already uploaded" "/tmp/publish-${pkg}.log"; then
                 echo "::warning::$pkg v$VERSION is already published — skipping."
               else
@@ -485,46 +471,31 @@ jobs:
             echo "::endgroup::"
           }
 
-          if [[ -n "$TRUSTED_TOKEN" ]]; then
-            echo "Publishing $CRATE with a Trusted Publishing token."
-            PRIMARY_TOKEN="$TRUSTED_TOKEN"
-          elif [[ -n "$FALLBACK_TOKEN" ]]; then
-            echo "::warning::Trusted Publishing is not configured (or the exchange failed); using the CARGO_REGISTRY_TOKEN secret. See RELEASING.md, Prerequisites."
-            PRIMARY_TOKEN="$FALLBACK_TOKEN"
-          else
-            echo "::error::No crates.io credential: configure Trusted Publishing or the CARGO_REGISTRY_TOKEN secret (RELEASING.md, Prerequisites)."
-            exit 1
-          fi
+          : "${TRUSTED_TOKEN:?Trusted Publishing returned no token}"
+          publish_one "$CRATE"
 
-          # Step 1: Publish root SDK crate (`quack-rs`) first.
-          publish_one "$CRATE" "$PRIMARY_TOKEN"
-
-          # Wait until crates.io serves the newly published `quack-rs` archive
-          # (ensuring index propagation before publishing `quack-rs-tools`).
+          # On a partial retry, verify the existing SDK before uploading tools.
+          # CDN availability alone does not establish sparse index propagation.
           SDK_FILE="${CRATE}-${VERSION}.crate"
+          expected=$(sha256sum "$RUNNER_TEMP/release-artifacts/$SDK_FILE" | cut -d' ' -f1)
+          ready=false
           for attempt in 1 2 3 4 5 6; do
-            if curl -fsSL --retry 5 --retry-connrefused --connect-timeout 20 --max-time 120 \
-                -A "quack-rs release check" -o "/tmp/$SDK_FILE" \
-                "https://static.crates.io/crates/${CRATE}/${SDK_FILE}"; then
+            if curl -fsSL --connect-timeout 20 --max-time 120 -A "quack-rs release check" \
+                "https://index.crates.io/qu/ac/quack-rs" -o /tmp/sdk-index &&
+              jq -se --arg v "$VERSION" --arg sum "$expected" \
+                'any(.[]; .vers == $v and .cksum == $sum and .yanked == false)' /tmp/sdk-index &&
+              curl -fsSL --connect-timeout 20 --max-time 120 -A "quack-rs release check" \
+                "https://static.crates.io/crates/${CRATE}/${SDK_FILE}" -o "/tmp/$SDK_FILE"; then
+              cmp "$RUNNER_TEMP/release-artifacts/$SDK_FILE" "/tmp/$SDK_FILE"
+              ready=true
               break
             fi
-            echo "waiting for crates.io to serve $SDK_FILE (attempt $attempt); retrying in 20s"
+            echo "waiting for the verified SDK archive and index entry (attempt $attempt)"
             sleep 20
           done
-          test -s "/tmp/$SDK_FILE" || { echo "::error::could not download $SDK_FILE from crates.io"; exit 1; }
+          [[ "$ready" == true ]] || { echo "::error::could not verify $SDK_FILE"; exit 1; }
 
-          # Step 2: Publish companion tooling crate (`quack-rs-tools`).
-          # On the very first publish of `quack-rs-tools` (before Trusted
-          # Publishing can be configured on crates.io for that crate), fall
-          # back to CARGO_REGISTRY_TOKEN if the OIDC token is not authorized.
-          if ! publish_one "quack-rs-tools" "$PRIMARY_TOKEN"; then
-            if [[ -n "$FALLBACK_TOKEN" && "$PRIMARY_TOKEN" != "$FALLBACK_TOKEN" ]]; then
-              echo "::warning::Retrying quack-rs-tools publish with CARGO_REGISTRY_TOKEN fallback (required until Trusted Publishing is configured on crates.io for quack-rs-tools)."
-              publish_one "quack-rs-tools" "$FALLBACK_TOKEN"
-            else
-              exit 1
-            fi
-          fi
+          publish_one "quack-rs-tools"
 
           echo "::notice::Published $CRATE v$VERSION and quack-rs-tools v$VERSION to crates.io"
 
