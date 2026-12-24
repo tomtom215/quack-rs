@@ -252,6 +252,38 @@ unsafe extern "C" fn r_list3_grow(_i: duckdb_function_info, input: duckdb_data_c
     duckdb_list_vector_set_size(output, written as idx_t);
 }
 
+/// Same geometric policy as the SDK, refreshing validity after every reserve.
+unsafe extern "C" fn r_list4n_grow(_i: duckdb_function_info, input: duckdb_data_chunk, output: duckdb_vector) {
+    let n = duckdb_data_chunk_get_size(input) as usize;
+    let v = duckdb_data_chunk_get_vector(input, 0);
+    let src = duckdb_vector_get_data(v) as *const i64;
+    let entries = duckdb_vector_get_data(output) as *mut duckdb_list_entry;
+    let mut reserved = 0usize;
+    let mut child = duckdb_list_vector_get_child(output);
+    let mut cd = duckdb_vector_get_data(child) as *mut i64;
+    let mut cv = std::ptr::null_mut();
+    let mut written = 0usize;
+    for i in 0..n {
+        let need = written + 4;
+        if need > reserved {
+            reserved = need.next_power_of_two();
+            duckdb_list_vector_reserve(output, reserved as idx_t);
+            child = duckdb_list_vector_get_child(output);
+            duckdb_vector_ensure_validity_writable(child);
+            cv = duckdb_vector_get_validity(child);
+            cd = duckdb_vector_get_data(child) as *mut i64;
+        }
+        let x = *src.add(i);
+        *cd.add(written) = x;
+        *cd.add(written + 1) = x + 1;
+        *cd.add(written + 2) = x + 2;
+        bit_set_invalid(cv, written + 3);
+        *entries.add(i) = duckdb_list_entry { offset: written as u64, length: 4 };
+        written = need;
+    }
+    duckdb_list_vector_set_size(output, written as idx_t);
+}
+
 /// Four elements per row, the last NULL; the total is known, so one reserve.
 unsafe extern "C" fn r_list4n(_i: duckdb_function_info, input: duckdb_data_chunk, output: duckdb_vector) {
     let n = duckdb_data_chunk_get_size(input) as usize;
@@ -275,6 +307,15 @@ unsafe extern "C" fn r_list4n(_i: duckdb_function_info, input: duckdb_data_chunk
 }
 
 // --- registration ----------------------------------------------------------
+
+mod count;
+
+unsafe extern "C" fn calls(_i: duckdb_function_info, input: duckdb_data_chunk, output: duckdb_vector) {
+    let dst = duckdb_vector_get_data(output).cast::<i64>();
+    for i in 0..duckdb_data_chunk_get_size(input) as usize {
+        *dst.add(i) = count::CALLS.load(std::sync::atomic::Ordering::Relaxed) as i64;
+    }
+}
 
 unsafe fn register_all(con: &Connection) -> Result<(), ExtensionError> {
     let c = con.as_raw_connection();
@@ -300,6 +341,8 @@ unsafe fn register_all(con: &Connection) -> Result<(), ExtensionError> {
     raw_scalar(c, "r_trim", &[v], v, r_trim);
     let mut list = duckdb_create_list_type(b);
     raw_scalar(c, "r_list3_grow", &[b], list, r_list3_grow);
+    raw_scalar(c, "r_calls", &[b], b, calls);
+    raw_scalar(c, "r_list4n_grow", &[b], list, r_list4n_grow);
     raw_scalar(c, "r_list4n", &[b], list, r_list4n);
     duckdb_destroy_logical_type(&mut list);
     duckdb_destroy_logical_type(&mut b);

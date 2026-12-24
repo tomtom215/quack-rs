@@ -595,3 +595,39 @@ fn enum_type_names_a_duplicate_member_and_keeps_case_distinct() {
     // SAFETY: the type is live.
     assert_eq!(unsafe { cased.get_type_id() }, TypeId::Enum);
 }
+
+#[test]
+fn union_tags_follow_each_chunk_and_skip_nulls() {
+    let fx = Fixture::open();
+    let con = owned_connection(&fx);
+    let mut result = con
+        .query(
+            "SELECT CASE WHEN i%11=0 THEN NULL
+                     WHEN i%3=0 THEN union_value(a := i)::UNION(a BIGINT,b BIGINT)
+                     ELSE union_value(b := i)::UNION(a BIGINT,b BIGINT)
+                END FROM range(4097) t(i)",
+        )
+        .expect("union query");
+    let mut seen = 0_usize;
+    while let Some(chunk) = result.next_chunk().expect("fetch") {
+        // SAFETY: the query materializes one flat UNION. The chunk stays
+        // alive and unmodified until both iterators are exhausted.
+        unsafe {
+            let reader = chunk.reader(0);
+            let mut tags = reader.read_union_tags();
+            assert_eq!(tags.len(), chunk.size());
+            for i in 0..chunk.size() {
+                let expected =
+                    (!seen.is_multiple_of(11)).then_some(u8::from(!seen.is_multiple_of(3)));
+                assert_eq!(tags.next(), Some(expected));
+                if let Some(tag) = expected {
+                    assert_eq!(reader.read_union_tag(i), tag);
+                }
+                seen += 1;
+            }
+            assert_eq!(tags.next(), None);
+            assert_eq!(reader.read_union_tags().nth(chunk.size()), None);
+        }
+    }
+    assert_eq!(seen, 4097);
+}

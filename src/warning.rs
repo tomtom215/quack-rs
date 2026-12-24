@@ -31,6 +31,7 @@
 //! assert_eq!(warnings[0].code, "TLS_NO_VERIFY");
 //! ```
 
+use std::collections::VecDeque;
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
@@ -97,6 +98,26 @@ impl fmt::Display for ExtensionWarning {
     }
 }
 
+// Keep FIFO order within each priority. Arrival numbers let the uncommon
+// snapshot and drain operations reconstruct global order after evictions.
+#[derive(Clone, Debug, Default)]
+struct Pending {
+    levels: [VecDeque<(u128, ExtensionWarning)>; 5],
+    next: u128,
+}
+
+impl Pending {
+    fn len(&self) -> usize {
+        self.levels.iter().map(VecDeque::len).sum()
+    }
+
+    fn ordered(self) -> Vec<ExtensionWarning> {
+        let mut items: Vec<_> = self.levels.into_iter().flatten().collect();
+        items.sort_unstable_by_key(|(arrival, _)| *arrival);
+        items.into_iter().map(|(_, warning)| warning).collect()
+    }
+}
+
 /// A thread-safe collector for [`ExtensionWarning`]s.
 ///
 /// Extensions create a single `WarningCollector` (typically stored in their
@@ -108,24 +129,22 @@ impl fmt::Display for ExtensionWarning {
 ///
 /// `WarningCollector` uses a [`Mutex`] internally and is safe to share across
 /// threads via `Arc<WarningCollector>`. A panic on another thread while it held
-/// the lock does not lose warnings: every operation is a single `Vec` call, so
-/// the list is intact, and the collector keeps using it.
+/// the lock does not lose warnings: the collector recovers the protected queues.
 ///
 /// # Bounded
 ///
 /// A collector keeps at most a limit of warnings between drains
 /// ([`DEFAULT_MAX_WARNINGS`], 10,000, from [`new`][Self::new]; any other with
-/// [`with_limit`][Self::with_limit]). Past it, [`emit`][Self::emit] does not
-/// store the warning but counts it in [`dropped`][Self::dropped], so a
+/// [`with_limit`][Self::with_limit]). At capacity, [`emit`][Self::emit] keeps the
+/// highest priorities and counts every discarded warning in [`dropped`][Self::dropped], so a
 /// condition reported once per request or row cannot grow the list without
-/// bound in a long-lived process (2,000,000 warnings were 381 MB). The first
-/// warnings are the ones kept.
+/// bound in a long-lived process (2,000,000 warnings were 381 MB).
 ///
 /// **Behaviour change** in 0.20.0: before it, every warning was stored, and
 /// a collector never drained grew for as long as the process lived.
 pub struct WarningCollector {
-    warnings: Mutex<Vec<ExtensionWarning>>,
-    /// The most warnings kept at once; later ones are counted, not stored.
+    warnings: Mutex<Pending>,
+    /// Maximum number of pending warnings.
     limit: usize,
     /// How many warnings were discarded because the collector was full.
     dropped: AtomicU64,
@@ -145,8 +164,7 @@ impl WarningCollector {
     /// Creates a new, empty `WarningCollector` that keeps at most
     /// [`DEFAULT_MAX_WARNINGS`] warnings between drains.
     ///
-    /// Warnings past the limit are counted ([`dropped`][Self::dropped]), not
-    /// stored.
+    /// See [`emit`][Self::emit] for the full-collector policy.
     #[must_use]
     pub const fn new() -> Self {
         Self::with_limit(DEFAULT_MAX_WARNINGS)
@@ -156,7 +174,10 @@ impl WarningCollector {
     #[must_use]
     pub const fn with_limit(limit: usize) -> Self {
         Self {
-            warnings: Mutex::new(Vec::new()),
+            warnings: Mutex::new(Pending {
+                levels: [const { VecDeque::new() }; 5],
+                next: 0,
+            }),
             limit,
             dropped: AtomicU64::new(0),
         }
@@ -169,44 +190,29 @@ impl WarningCollector {
         self.dropped.load(Ordering::Relaxed)
     }
 
-    /// Locks the list, recovering it if a panic poisoned the lock: each
-    /// critical section below is one `Vec` operation, which leaves the `Vec`
-    /// valid even if it panics, so there is nothing to repair.
-    fn lock(&self) -> MutexGuard<'_, Vec<ExtensionWarning>> {
+    /// Recover the queues even after an unrelated panic while holding the lock.
+    fn lock(&self) -> MutexGuard<'_, Pending> {
         self.warnings.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Emits a warning, adding it to the collector, or counting it in
-    /// [`dropped`][Self::dropped] when the collector is full.
-    ///
-    /// When the collector is full (`limit > 0`) and a [`WarningSeverity::High`]
-    /// or [`WarningSeverity::Critical`] warning arrives, the oldest
-    /// [`WarningSeverity::Info`] (or failing that, [`WarningSeverity::Low`])
-    /// warning is evicted to make room for it, and [`dropped`][Self::dropped]
-    /// is incremented by 1. That prevents noisy informational messages from
-    /// starving critical security warnings (`ACID-I4`).
+    /// At capacity, evict the oldest warning at the lowest severity strictly
+    /// below the incoming severity. If none qualifies, keep the earlier
+    /// warnings. Either case adds one to [`dropped`][Self::dropped]. A zero
+    /// limit discards every arrival. Selection visits at most four queues.
+    /// Snapshots and drains return survivors in original arrival order.
     pub fn emit(&self, warning: ExtensionWarning) {
-        let mut list = self.lock();
-        if list.len() < self.limit {
-            list.push(warning);
-        } else if warning.severity >= WarningSeverity::High {
-            let victim = list
-                .iter()
-                .position(|w| w.severity == WarningSeverity::Info)
-                .or_else(|| list.iter().position(|w| w.severity == WarningSeverity::Low));
-            if let Some(idx) = victim {
-                list.remove(idx);
-                list.push(warning);
-            }
-            // Under the lock, so the count always describes the list a
-            // concurrent `drain` / `drain_with_dropped` takes.
+        let mut pending = self.lock();
+        let level = warning.severity as usize;
+        if pending.len() == self.limit {
             self.dropped.fetch_add(1, Ordering::Relaxed);
-        } else {
-            // Under the lock, so the count always describes the list a
-            // concurrent `drain` / `drain_with_dropped` takes.
-            self.dropped.fetch_add(1, Ordering::Relaxed);
+            let Some(queue) = pending.levels[..level].iter_mut().find(|q| !q.is_empty()) else {
+                return;
+            };
+            queue.pop_front();
         }
-        drop(list);
+        let arrival = pending.next;
+        pending.levels[level].push_back((arrival, warning));
+        pending.next += 1;
     }
 
     /// Returns the number of warnings currently collected.
@@ -224,7 +230,8 @@ impl WarningCollector {
     /// Returns a snapshot of all collected warnings without clearing them.
     #[must_use]
     pub fn snapshot(&self) -> Vec<ExtensionWarning> {
-        self.lock().clone()
+        let snapshot = self.lock().clone();
+        snapshot.ordered()
     }
 
     /// Atomically drains all collected warnings and returns them together with
@@ -240,7 +247,7 @@ impl WarningCollector {
         let dropped = self.dropped.swap(0, Ordering::Relaxed);
         let warnings = std::mem::take(&mut *list);
         drop(list);
-        (warnings, dropped)
+        (warnings.ordered(), dropped)
     }
 
     /// Drains all collected warnings, returning them and leaving the collector empty.
@@ -256,7 +263,7 @@ impl WarningCollector {
     pub fn clear(&self) {
         let mut list = self.lock();
         self.dropped.store(0, Ordering::Relaxed);
-        list.clear();
+        *list = Pending::default();
     }
 }
 
@@ -314,8 +321,7 @@ mod tests {
         }
     }
 
-    /// A panic while the lock is held poisons it. The `Vec` behind it is
-    /// still whole (every critical section is a single `Vec` operation), so
+    /// A panic while the lock is held poisons it. The queues are intact, so
     /// the collector must keep working rather than drop warnings.
     #[test]
     fn a_poisoned_lock_does_not_lose_warnings() {
@@ -624,11 +630,10 @@ mod tests {
         assert_eq!(codes, ["MED_1", "HIGH_1", "CRIT_1"]);
         assert_eq!(c.dropped(), 2);
 
-        // Once only Medium/High/Critical remain, a further Critical is dropped rather than
-        // displacing Medium+.
+        // Critical also displaces Medium.
         c.emit(warning("CRIT_2", WarningSeverity::Critical));
         let codes: Vec<_> = c.snapshot().iter().map(|w| w.code).collect();
-        assert_eq!(codes, ["MED_1", "HIGH_1", "CRIT_1"]);
+        assert_eq!(codes, ["HIGH_1", "CRIT_1", "CRIT_2"]);
         assert_eq!(c.dropped(), 3);
     }
 
@@ -645,5 +650,98 @@ mod tests {
         assert_eq!(dropped, 2);
         assert!(c.is_empty());
         assert_eq!(c.dropped(), 0);
+    }
+
+    #[test]
+    fn every_priority_pair_preserves_the_oldest_ties() {
+        use WarningSeverity::{Critical, High, Info, Low, Medium};
+        let levels = [Info, Low, Medium, High, Critical];
+        for resident in levels {
+            for incoming in levels {
+                let c = WarningCollector::with_limit(4);
+                for code in ["a", "b", "c", "d"] {
+                    c.emit(warning(code, resident));
+                }
+                c.emit(warning("e", incoming));
+                let expected = if incoming > resident {
+                    ["b", "c", "d", "e"]
+                } else {
+                    ["a", "b", "c", "d"]
+                };
+                let snapshot = c.snapshot();
+                assert_eq!(
+                    snapshot.iter().map(|w| w.code).collect::<Vec<_>>(),
+                    expected
+                );
+                let (items, count) = c.drain_with_dropped();
+                assert_eq!(items.iter().map(|w| w.code).collect::<Vec<_>>(), expected);
+                assert_eq!(count, 1);
+                assert_eq!(c.dropped(), 0);
+                assert!(c.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn indexed_retention_matches_a_linear_scan_after_every_arrival() {
+        use WarningSeverity::{Critical, High, Info, Low, Medium};
+        let levels = [Info, Low, Medium, High, Critical];
+        for capacity in [0, 1, 4, 17] {
+            let collector = WarningCollector::with_limit(capacity);
+            let mut model: Vec<(WarningSeverity, String)> = Vec::new();
+            for i in 0..256_usize {
+                let severity = levels[(i * 37 + i / 7) % levels.len()];
+                let mut entry = warning("model", severity);
+                entry.message = i.to_string();
+                collector.emit(entry);
+                if model.len() == capacity {
+                    if let Some((victim, _)) = model
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, (level, _))| *level < severity)
+                        .min_by_key(|(_, (level, _))| *level)
+                    {
+                        model.remove(victim);
+                    }
+                }
+                if model.len() < capacity {
+                    model.push((severity, i.to_string()));
+                }
+                let actual: Vec<_> = collector
+                    .snapshot()
+                    .into_iter()
+                    .map(|w| (w.severity, w.message))
+                    .collect();
+                assert_eq!(actual, model);
+                assert_eq!(collector.dropped() + collector.len() as u64, (i + 1) as u64);
+            }
+        }
+    }
+
+    #[test]
+    fn mixed_evictions_preserve_global_order_and_accounting() {
+        use WarningSeverity::{Critical, High, Info, Low, Medium};
+        let c = WarningCollector::with_limit(4);
+        for (code, level) in [
+            ("a", High),
+            ("b", Medium),
+            ("c", Low),
+            ("d", Medium),
+            ("e", Critical),
+            ("f", High),
+            ("g", Info),
+        ] {
+            c.emit(warning(code, level));
+        }
+        let (items, dropped) = c.drain_with_dropped();
+        assert_eq!(
+            items.iter().map(|w| w.code).collect::<Vec<_>>(),
+            ["a", "d", "e", "f"]
+        );
+        assert_eq!(dropped, 3);
+        let disabled = WarningCollector::with_limit(0);
+        disabled.emit(warning("x", Critical));
+        assert_eq!(disabled.drain_with_dropped().1, 1);
+        assert!(disabled.is_empty());
     }
 }

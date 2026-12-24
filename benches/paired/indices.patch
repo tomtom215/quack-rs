@@ -1,0 +1,43 @@
+diff --git a/src/arrow/export_check.rs b/src/arrow/export_check.rs
+index 1af50ee..c4b68a6 100644
+--- a/src/arrow/export_check.rs
++++ b/src/arrow/export_check.rs
+@@ -312,6 +312,7 @@ pub(super) fn check_chunk(options: &ArrowOptions<'_>, chunk: &DataChunk) -> Resu
+     if size == 0 {
+         return Ok(());
+     }
++    let mut indices = None;
+     for column in 0..chunk.column_count() {
+         // SAFETY: `column` is in range for the chunk.
+         let source = unsafe { chunk.vector(column) };
+@@ -328,19 +329,23 @@ pub(super) fn check_chunk(options: &ArrowOptions<'_>, chunk: &DataChunk) -> Resu
+             )
+         };
+         let flat = OwnedVector::new(&ty, size).map_err(failed)?;
+-        let mut identity = SelectionVector::new(size).map_err(failed)?;
+-        for (i, slot) in identity.as_mut_slice().iter_mut().enumerate() {
+-            // `size` is at most a vector's capacity, far below `u32::MAX`.
+-            *slot = u32::try_from(i).unwrap_or(u32::MAX);
++        if indices.is_none() {
++            let mut identity = SelectionVector::new(size).map_err(failed)?;
++            for (i, slot) in identity.as_mut_slice().iter_mut().enumerate() {
++                // `size` is at most a vector's capacity, far below `u32::MAX`.
++                *slot = u32::try_from(i).unwrap_or(u32::MAX);
++            }
++            let rows: Vec<usize> = (0..size).collect();
++            indices = Some((identity, rows));
+         }
+-        let rows: Vec<usize> = (0..size).collect();
++        let (identity, rows) = indices.as_ref().expect("initialized above");
+         // SAFETY: `source` and `flat` have the same type, `flat` has room for
+         // `size` rows, and the identity selection names rows `0..size` of the
+         // chunk. The copy is flat, children included, so the walk may index
+         // it directly.
+         let found = unsafe {
+-            copy_selected(source, flat.as_raw(), &identity, size, 0, 0);
+-            check_vector(flat.as_raw(), &rows, rules)
++            copy_selected(source, flat.as_raw(), identity, size, 0, 0);
++            check_vector(flat.as_raw(), rows, rules)
+         };
+         if let Some(what) = found {
+             return Err(ErrorData::new(

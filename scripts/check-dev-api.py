@@ -20,7 +20,12 @@ for attempt in range(10 if online else 1):
         path = f"dev/api/{module}/index.html"
         try:
             if online:
-                with urllib.request.urlopen(f"https://quack-rs.com/{path}", timeout=10) as response:
+                # The site rejects Python's generic client identifier (HTTP 403).
+                request = urllib.request.Request(
+                    f"https://quack-rs.com/{path}",
+                    headers={"User-Agent": "quack-rs documentation verifier"},
+                )
+                with urllib.request.urlopen(request, timeout=10) as response:
                     content = response.read().decode()
             else:
                 content = (Path(sys.argv[1]) / path).read_text()

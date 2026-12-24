@@ -35,5 +35,10 @@ delta inside the spread is noise; raise `--sessions`, or run on an idle box.
 The hand-written twin is the floor, not a goal: it hoists pointers and skips the
 NULL checks the SDK does for you.
 
-Results are not committed, because they depend on the machine. `AUDIT.md`
-section 13 records one run with its hardware and build profile.
+The driver checks each expression with `IS DISTINCT FROM` before timing,
+including list elements and NULL positions. Both list shapes use geometric
+growth. The four-element case also has a separate single-reserve control.
+Use `--json path` for raw seconds, checked SQL answers and untimed Rust
+allocation counts. Native DuckDB allocations are outside the counter.
+Use a fresh work directory when changing the data or engine. See the
+[paired results](../paired/README.md) for host and workload details.

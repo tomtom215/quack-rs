@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A full warning collector now retains higher severity warnings even when all existing warnings are Medium or High. The oldest warning at the lowest eligible severity leaves first. Equal priorities keep their original order. Rejected arrivals and evictions both count toward `dropped()`.
+- `FileHandle::read_to_end` checks for more data before growing a full buffer. Short reads and files that grow during the read remain supported.
+- `Value::list_items` reads the length once per collection and reserves space for the returned values.
+
 - SDK-only `duckdb-1-5` feature unification now builds. Enable the matching tools feature for mock COPY and config registration. Convert appender errors to `ExtensionError` before sending their messages across threads.
 - Typed scalars check arity on every call. Scalar validation and mock signatures respect the documented logical return type in both setter orders.
 - Registration now rejects empty COPY names, repeated named table parameters and raw payloads or local initializers on typed tables. Use unique names, capture data in typed closures or keep the raw table builder. Offline validation rejects overlapping overloads and the mock allows distinct scalar overloads and same-name tables.
@@ -28,6 +32,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Cast examples report failed rows to internal callers while preserving successful rows and input NULLs under `TRY_CAST`.
 
 ### Added
+
+- `VectorReader::read_union_tags` iterates over a flat UNION chunk with one tag child lookup. NULL rows yield `None`. Keep the chunk alive and unchanged until the iterator is dropped. Existing single-row access is unchanged.
 
 - `IntervalComparison` selects DuckDB 1.x or 2.0 normalization for `sql_normalize_with`, `sql_eq_with` and `sql_cmp_with`. Existing const methods keep 1.x behavior.
 - `SecretEntry::try_with_scopes` rejects mixed global and explicit scopes. Existing `with_scopes` callers retain empty-string filtering.
