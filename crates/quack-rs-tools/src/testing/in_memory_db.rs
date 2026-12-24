@@ -46,14 +46,14 @@
 //! ```toml
 //! # In your extension's Cargo.toml:
 //! [dev-dependencies]
-//! quack-rs-tools = { version = "0.21", features = ["bundled-test"] }
+//! quack-rs-tools = { version = "0.22", features = ["bundled-test"] }
 //! ```
 //!
 //! …or link a pre-built libduckdb for a much faster build:
 //!
 //! ```toml
 //! [dev-dependencies]
-//! quack-rs-tools = { version = "0.21", features = ["bundled-test-prebuilt"] }
+//! quack-rs-tools = { version = "0.22", features = ["bundled-test-prebuilt"] }
 //! ```
 //!
 //! With `bundled-test-prebuilt`, build with `DUCKDB_DOWNLOAD_LIB=1` (let
@@ -423,6 +423,19 @@ mod tests {
             .query_one("SELECT current_setting('allow_unsigned_extensions')")
             .expect("should read config");
         assert!(!v);
+    }
+
+    #[test]
+    fn execute_reports_rows_on_the_exposed_connection() {
+        let db = InMemoryDb::open().unwrap();
+        db.execute_batch("CREATE TEMP TABLE t(v INTEGER)").unwrap();
+        assert_eq!(db.execute("INSERT INTO t VALUES (10), (20)").unwrap(), 2);
+        let total: i64 = db
+            .conn()
+            .query_row("SELECT SUM(v) FROM t", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(total, 30);
+        assert!(db.execute("INSERT INTO missing VALUES (1)").is_err());
     }
 
     #[test]

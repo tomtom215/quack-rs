@@ -1164,7 +1164,7 @@ dependencies = [
 
 [[package]]
 name = "quack-rs"
-version = "0.21.0"
+version = "0.22.0"
 dependencies = [
  "criterion",
  "libduckdb-sys",
@@ -1174,7 +1174,7 @@ dependencies = [
 
 [[package]]
 name = "quack-rs-tools"
-version = "0.21.0"
+version = "0.22.0"
 dependencies = [
  "cc",
  "duckdb",

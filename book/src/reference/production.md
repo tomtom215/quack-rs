@@ -14,9 +14,9 @@ checked against the code and against DuckDB 1.5.6 and 2.0.1.
 
 ## Version
 
-- **Use a release that has the fixes.** 0.19.x and 0.20.x carry the defects listed
-  under "Known defects in supported releases" in `SECURITY.md`; they are fixed on
-  `main` for 0.21.0. Pin the exact quack-rs and `libduckdb-sys` versions in the
+- **Use a release that has the fixes.** For query appenders on DuckDB 1.5.x,
+  use 0.22.0 or a build containing the failed-batch replay fix. Reconcile
+  uncertain writes before retrying. See `SECURITY.md` for affected versions. Pin the exact quack-rs and `libduckdb-sys` versions in the
   extension's own lockfile, and qualify the exact DuckDB release you deploy (2.0.1 is
   the newest one this book's measurements cover).
 

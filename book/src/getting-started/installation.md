@@ -10,7 +10,7 @@ Add the following to your extension's `Cargo.toml`:
 
 ```toml
 [dependencies]
-quack-rs = "0.21"
+quack-rs = "0.22"
 
 [dependencies.libduckdb-sys]
 version = ">=1.4.4, <1.20100"
@@ -171,7 +171,7 @@ jobs on `main` and the DuckDB 2.0 branch (`v2.0-cyanoptera`), and CI's
 hard-gated pins. (The legacy DuckDB 1.5 branch, `v1.5-variegata`, still pins Rust
 **1.86.0** for its WebAssembly job, which `msrv-vs-duckdb-ci` reports as an
 informational compatibility note; extensions targeting DuckDB 1.5 WASM must
-either use quack-rs 0.20.x or exclude `wasm_*` in `description.yml`.) The `msrv`
+exclude `wasm_*` in `description.yml` while that pin is below the SDK MSRV.) The `msrv`
 job checks the workspace with `cargo +1.88.0 check`.
 
 Install or update via:
@@ -197,9 +197,9 @@ features as a dev-dependency:
 ```toml
 [dev-dependencies]
 # Compiles DuckDB from C++ source: no setup, slow cold build.
-quack-rs-tools = { version = "0.21", features = ["bundled-test"] }
+quack-rs-tools = { version = "0.22", features = ["bundled-test"] }
 # ...or link a prebuilt libduckdb instead (set DUCKDB_DOWNLOAD_LIB=1 or DUCKDB_LIB_DIR):
-# quack-rs-tools = { version = "0.21", features = ["bundled-test-prebuilt"] }
+# quack-rs-tools = { version = "0.22", features = ["bundled-test-prebuilt"] }
 ```
 
 Either one initialises the `loadable-extension` dispatch table from the linked DuckDB, so

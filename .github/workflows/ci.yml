@@ -778,10 +778,12 @@ jobs:
       - name: The upstream-guard wrapper maps exit codes as documented
         run: scripts/upstream-guard.sh --self-test
       # Cargo.toml's version, every committed Cargo.lock, the CHANGELOG,
-      # CITATION.cff, SECURITY.md and every `quack-rs = "0.X"` snippet must name
+      # CITATION.cff, SECURITY.md and dependency snippets for both packages must name
       # the same release.
       - name: Release metadata agrees with Cargo.toml
-        run: python3 scripts/check-release-metadata.py
+        run: |
+          python3 scripts/check-release-metadata.py
+          python3 scripts/test-release-guards.py
       # Every job builds with the toolchain rust-toolchain.toml pins, except the
       # informational ones and those about another toolchain (MSRV, nightly).
       - name: Workflows use the pinned Rust toolchain

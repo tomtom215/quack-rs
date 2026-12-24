@@ -684,7 +684,7 @@ is gated with it so that one feature covers both values. Keeping them out of
 
 ```toml
 [dependencies]
-quack-rs = { version = "0.21", features = ["duckdb-1-5-3"] }
+quack-rs = { version = "0.22", features = ["duckdb-1-5-3"] }
 ```
 
 Neither type yet has dedicated `VectorReader`/`VectorWriter` helpers; access

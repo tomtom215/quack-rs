@@ -78,7 +78,7 @@ name = "my_extension"
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-quack-rs = "0.21"
+quack-rs = "0.22"
 
 [dependencies.libduckdb-sys]
 version = ">=1.4.4, <1.20100"
@@ -276,9 +276,9 @@ in companion crate **`quack-rs-tools`** (`[dev-dependencies]`).
 - **The book**, [quack-rs.com](https://quack-rs.com/): guides from the
   first extension to community submission. The site root is the latest
   release; `https://quack-rs.com/vX.Y/` is each release line (for example
-  [/v0.20/](https://quack-rs.com/v0.20/)), and [/dev/](https://quack-rs.com/dev/)
+  [/v0.21/](https://quack-rs.com/v0.21/)), and [/dev/](https://quack-rs.com/dev/)
   is the `main` branch.
-- **API reference**: [docs.rs/quack-rs](https://docs.rs/quack-rs). The crate
+- **API reference**: [SDK](https://docs.rs/quack-rs) and [tools](https://docs.rs/quack-rs-tools). The crate
   root lists every module.
 - [Pitfall Catalog](https://quack-rs.com/reference/pitfalls.html) and
   [`LESSONS.md`](./LESSONS.md): all 38 known pitfalls (L1–L21, P1–P17), with
@@ -294,7 +294,7 @@ in companion crate **`quack-rs-tools`** (`[dev-dependencies]`).
 - [`docs/architecture.md`](./docs/architecture.md): module layout, design
   principles and the architecture decision records.
 - [`CHANGELOG.md`](./CHANGELOG.md): every release, with breaking changes and
-  migration notes. The latest is 0.21.0 (2026-12-08).
+  migration notes. The latest is 0.22.0 (2026-12-24).
 - [`CONTRIBUTING.md`](./CONTRIBUTING.md): development setup, quality gates and
   the test strategy.
 - [`SECURITY.md`](./SECURITY.md): supported versions and how to report a
