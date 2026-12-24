@@ -832,16 +832,21 @@ fn append_stream<E>(
             continue;
         }
         buf.resize(filled + spare.min(CHUNK), 0);
-        let read = match read_into(&mut buf[filled..]) {
-            Ok(read) => read,
-            Err(error) => {
-                buf.truncate(filled);
-                return Err(error);
+        // Only initialize this window once. A short read leaves the rest
+        // ready for the next call, even when the source trickles in bytes.
+        let mut offset = filled;
+        while offset < buf.len() {
+            match read_into(&mut buf[offset..]) {
+                Ok(0) => {
+                    buf.truncate(offset);
+                    return Ok(offset - start);
+                }
+                Ok(n) => offset += n,
+                Err(error) => {
+                    buf.truncate(offset);
+                    return Err(error);
+                }
             }
-        };
-        buf.truncate(filled + read);
-        if read == 0 {
-            return Ok(buf.len() - start);
         }
     }
 }

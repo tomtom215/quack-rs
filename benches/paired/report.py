@@ -55,3 +55,12 @@ for key, case in json.loads((HERE / "engine.json").read_text()).items():
     cases[key] = {label: [t * 1000 for t in samples[name]] for label, name in
                   [("base", "base"), ("candidate", "new"), ("raw", "hand-written")]}
 table(cases, engine=True)
+print()
+with (HERE / "short.csv").open() as file:
+    short = list(csv.DictReader(file))
+if [int(r["pair"]) for r in short] != list(range(12)):
+    raise ValueError("incomplete short-read run")
+table({"17-byte reads": {
+    "base": [int(r["first_ns"]) / 1e6 for r in short],
+    "candidate": [int(r["reuse_ns"]) / 1e6 for r in short],
+}})

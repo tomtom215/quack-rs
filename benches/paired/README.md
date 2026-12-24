@@ -16,6 +16,9 @@ taskset -c 1 python3 benches/paired/run.py
 taskset -c 1 python3 benches/engine/compare.py --base ../baseline --new . \
     --duckdb "$DUCKDB_LIB_DIR/duckdb" --workdir "$(mktemp -d)" \
     --rows 1000000 --sessions 5 --repeats 3 --json benches/paired/engine.json
+# The short-read comparison also needs the initial PR commit.
+git fetch origin refs/pull/174/head
+taskset -c 1 python3 benches/paired/short.py > benches/paired/short.csv
 python3 benches/paired/report.py
 ```
 
@@ -60,9 +63,16 @@ workers used the same guarded rendering code.
 - **W35** used a repeating 0–255 byte pattern and a fresh file handle.
   Exact 1, 16 and 100 MiB reads took one Rust allocation each, down from
   two. Capacity fell from 2, 32 and 200 MiB to 1, 16 and 100 MiB. Empty
-  reads retained the 64 KiB minimum and were about 4 µs slower. Capacity
+  reads retained the 64 KiB minimum. Capacity
   is independent of resident memory. The nonempty timing intervals
   include zero. Keep this change for the measured allocation reduction.
+  After the first PR run exposed repeated zeroing on tiny reads under
+  Miri, we repeated all four file cases with the final loop. The last
+  table separately compares the [initial loop](https://github.com/tomtom215/quack-rs/commit/4024ba51a76263fdb7709831171938323f4224b0)
+  against reusing the initialized window. Both read 131,111 bytes in
+  steps of at most 17 into a prefixed buffer. The [raw timings](short.csv)
+  cover 12 alternating pairs in separate processes after two warmups. All bytes and
+  lengths matched. The other tables use the original campaign.
 - **W36** collected 65,536 BIGINTs per sample. Each immutable list now
   supplies its length once and allocates its output once. Rust allocation
   calls fell from 8,192 to 2,048, 320 to 32 and 52 to 4 as length grew.
@@ -130,10 +140,10 @@ medians, so precision is limited. Raw controls never enter those intervals.
 | warning 100 | 0.1102 (0.1065–0.2675) | 0.0246 (0.02426–0.1614) | — | -77.4% [-80.9, -64.9] |
 | warning 1000 | 1.253 (1.13–3.534) | 0.02432 (0.02427–0.02747) | — | -98.1% [-98.1, -98.0] |
 | warning 10000 | 12.52 (11.35–15.05) | 0.0244 (0.02433–0.02469) | — | -99.8% [-99.8, -99.8] |
-| file 0 | 0.052 (0.04713–0.133) | 0.05625 (0.05037–0.1784) | — | +10.7% [+4.7, +26.8] |
-| file 1 | 0.6816 (0.4873–1.277) | 0.564 (0.467–2.318) | — | -17.9% [-36.5, +7.7] |
-| file 16 | 11.77 (9.217–12.81) | 10.23 (9.339–21.8) | — | -2.2% [-15.5, +5.5] |
-| file 100 | 73.77 (69.2–92.54) | 76.09 (69.31–97.23) | — | +4.3% [-7.6, +7.9] |
+| file 0 | 0.05253 (0.04854–0.06157) | 0.05192 (0.04848–0.08813) | — | -1.9% [-4.9, +2.6] |
+| file 1 | 0.5885 (0.4699–1.085) | 0.5155 (0.4384–1.161) | — | -17.4% [-28.7, +6.8] |
+| file 16 | 10.04 (9.059–43.31) | 9.596 (9.052–11.41) | — | +0.9% [-8.7, +3.9] |
+| file 100 | 71.26 (67.69–84.73) | 69.52 (65.45–73.15) | — | -6.3% [-9.8, +1.1] |
 | list 32 | 7.285 (6.586–8.429) | 4.034 (3.733–6.88) | — | -45.7% [-47.7, -38.6] |
 | list 2048 | 6.639 (6.097–7.378) | 4.824 (4.226–5.882) | — | -28.9% [-31.9, -24.7] |
 | list 16384 | 7.859 (6.769–10.4) | 4.805 (4.329–5.577) | — | -38.4% [-39.6, -36.0] |
@@ -156,3 +166,7 @@ medians, so precision is limited. Raw controls never enter those intervals.
 | BIGINT -> [x, x+1, x+2] | 13 (12–21) | 13 (12–16) | 7 (7–11) | +0.0% [-13.3, +0.0] |
 | four with NULL, geometric | 17 (16–25) | 17 (15–20) | 8 (7–12) | +0.0% [-10.5, +0.0] |
 | four with NULL, raw reserves once | 19 (17–67) | 19 (17–186) | 8 (7–12) | +0.0% [-18.2, +400.0] |
+
+| Case | Base | Candidate | Raw | Candidate vs base |
+|---|---:|---:|---:|---:|
+| 17-byte reads | 4.314 (4.06–5.082) | 0.1892 (0.1543–0.3807) | — | -95.7% [-96.4, -94.4] |
