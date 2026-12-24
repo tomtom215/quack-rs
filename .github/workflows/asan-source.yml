@@ -64,7 +64,7 @@ jobs:
           messages="$RUNNER_TEMP/artifacts.jsonl"
           build=(cargo +nightly test --locked --no-run -p quack-rs-tools
             -Zbuild-std --target x86_64-unknown-linux-gnu
-            --features bundled-test,duckdb-2-0 --test ffi_roundtrip)
+            --features "bundled-test,duckdb-2-0" --test ffi_roundtrip)
           "${build[@]}" -vv --color never >"$log" 2>&1 || {
             tail -100 "$log"
             exit 1
