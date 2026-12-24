@@ -683,6 +683,42 @@ mod tests {
     }
 
     #[test]
+    fn indexed_retention_matches_a_linear_scan_after_every_arrival() {
+        use WarningSeverity::{Critical, High, Info, Low, Medium};
+        let levels = [Info, Low, Medium, High, Critical];
+        for capacity in [0, 1, 4, 17] {
+            let collector = WarningCollector::with_limit(capacity);
+            let mut model: Vec<(WarningSeverity, String)> = Vec::new();
+            for i in 0..256_usize {
+                let severity = levels[(i * 37 + i / 7) % levels.len()];
+                let mut entry = warning("model", severity);
+                entry.message = i.to_string();
+                collector.emit(entry);
+                if model.len() == capacity {
+                    if let Some((victim, _)) = model
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, (level, _))| *level < severity)
+                        .min_by_key(|(_, (level, _))| *level)
+                    {
+                        model.remove(victim);
+                    }
+                }
+                if model.len() < capacity {
+                    model.push((severity, i.to_string()));
+                }
+                let actual: Vec<_> = collector
+                    .snapshot()
+                    .into_iter()
+                    .map(|w| (w.severity, w.message))
+                    .collect();
+                assert_eq!(actual, model);
+                assert_eq!(collector.dropped() + collector.len() as u64, (i + 1) as u64);
+            }
+        }
+    }
+
+    #[test]
     fn mixed_evictions_preserve_global_order_and_accounting() {
         use WarningSeverity::{Critical, High, Info, Low, Medium};
         let c = WarningCollector::with_limit(4);

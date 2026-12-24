@@ -676,6 +676,27 @@ impl VectorReader {
         }
     }
 
+    /// Iterates over the active member tags in a flat UNION chunk.
+    ///
+    /// NULL rows yield `None`. The tag child is resolved once per iterator.
+    /// Create a fresh iterator for each chunk.
+    ///
+    /// # Safety
+    ///
+    /// The vector must be a flat UNION with a flat UTINYINT tag child.
+    /// Keep the chunk and its children live and unchanged until the iterator
+    /// is dropped, including across calls that fetch or reset chunks.
+    pub unsafe fn read_union_tags(&self) -> impl ExactSizeIterator<Item = Option<u8>> + '_ {
+        // SAFETY: child zero of the caller's flat UNION holds its tags.
+        let tags = unsafe { libduckdb_sys::duckdb_struct_vector_get_child(self.vector, 0) };
+        // SAFETY: the child has one entry per parent row.
+        let reader = unsafe { Self::from_vector(tags, self.row_count) };
+        (0..self.row_count).map(move |i| {
+            // SAFETY: the range covers only live rows in both flat vectors.
+            unsafe { (self.is_valid(i) && reader.is_valid(i)).then(|| reader.read_u8(i)) }
+        })
+    }
+
     /// Reads the active member tag (`0..member_count`) of a `UNION` vector at
     /// row `idx` (child 0 of the underlying `STRUCT` vector).
     ///

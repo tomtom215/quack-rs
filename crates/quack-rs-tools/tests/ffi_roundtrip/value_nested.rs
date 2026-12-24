@@ -123,3 +123,26 @@ fn empty_array_and_union_shapes_are_refused_as_in_sql() {
     assert!(err.as_str().contains("at least one element"), "{err}");
     assert!(Value::array_value(&int, &[Value::integer(1)]).is_ok());
 }
+
+#[test]
+fn collected_list_items_outlive_the_parent_and_keep_rendering_rules() {
+    let _fx = Fixture::open();
+    let list = Value::list_value(
+        &LogicalType::new(TypeId::Varchar),
+        &[
+            Value::varchar("a\0b"),
+            Value::null_value(),
+            Value::varchar("end"),
+        ],
+    )
+    .expect("list with NULL and NUL");
+    assert!(list.list_child(3).is_none());
+    assert!(list.list_child(usize::MAX).is_none());
+    let items = list.list_items();
+    drop(list);
+    assert_eq!(items.len(), 3);
+    assert_eq!(items[0].as_str().expect("C string prefix"), "a");
+    assert!(items[1].is_sql_null());
+    assert!(items[1].as_str().is_err());
+    assert_eq!(items[2].as_str().expect("last"), "end");
+}

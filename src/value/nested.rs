@@ -29,7 +29,12 @@ impl Value {
     /// The returned [`Value`] owns its handle.
     #[must_use]
     pub fn list_child(&self, index: usize) -> Option<Self> {
-        if index >= self.list_len() {
+        self.child_with_length(index, self.list_len())
+    }
+
+    // Both callers take the length from this same immutable value.
+    fn child_with_length(&self, index: usize, len: usize) -> Option<Self> {
+        if index >= len {
             return None;
         }
         // SAFETY: `index` was bounds-checked against `list_len`.
@@ -55,9 +60,10 @@ impl Value {
     /// ```
     #[must_use]
     pub fn list_items(&self) -> Vec<Self> {
-        (0..self.list_len())
-            .filter_map(|i| self.list_child(i))
-            .collect()
+        let len = self.list_len();
+        let mut items = Vec::with_capacity(len);
+        items.extend((0..len).filter_map(|i| self.child_with_length(i, len)));
+        items
     }
 
     /// Field names of a `STRUCT` value, in order.

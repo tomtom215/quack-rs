@@ -583,6 +583,8 @@ impl FileHandle<'_> {
     /// added.
     ///
     /// Reads from the current position to end of file, looping over short reads.
+    /// If the buffer fills, a small stack read checks for more data before
+    /// growing it. An error leaves all previously read bytes in the buffer.
     ///
     /// # Errors
     ///
@@ -597,22 +599,7 @@ impl FileHandle<'_> {
         };
         reserve_for_read(buf, remaining);
 
-        let start = buf.len();
-        loop {
-            let filled = buf.len();
-            buf.resize(filled + CHUNK, 0);
-            let read = match self.read(&mut buf[filled..]) {
-                Ok(read) => read,
-                Err(error) => {
-                    buf.truncate(filled);
-                    return Err(error);
-                }
-            };
-            buf.truncate(filled + read);
-            if read == 0 {
-                return Ok(buf.len() - start);
-            }
-        }
+        append_stream(buf, |bytes| self.read(bytes))
     }
 
     /// Writes all of `buf`, or fails.
@@ -825,9 +812,85 @@ fn reserve_for_read(buf: &mut Vec<u8>, remaining: u64) {
     }
 }
 
+fn append_stream<E>(
+    buf: &mut Vec<u8>,
+    mut read_into: impl FnMut(&mut [u8]) -> Result<usize, E>,
+) -> Result<usize, E> {
+    let start = buf.len();
+    loop {
+        let filled = buf.len();
+        let spare = buf.capacity() - filled;
+        if spare == 0 {
+            // A reported size is only a hint. Probe without reallocating,
+            // then grow only if the stream really has more data.
+            let mut probe = [0; 32];
+            let n = read_into(&mut probe)?;
+            if n == 0 {
+                return Ok(filled - start);
+            }
+            buf.extend_from_slice(&probe[..n]);
+            continue;
+        }
+        buf.resize(filled + spare.min(CHUNK), 0);
+        let read = match read_into(&mut buf[filled..]) {
+            Ok(read) => read,
+            Err(error) => {
+                buf.truncate(filled);
+                return Err(error);
+            }
+        };
+        buf.truncate(filled + read);
+        if read == 0 {
+            return Ok(buf.len() - start);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn eof_never_grows_an_exact_fit_and_a_hint_is_not_a_limit() {
+        use std::io::Read;
+        for size in [0, 1, CHUNK - 1, CHUNK, CHUNK + 1, CHUNK * 2 + 39] {
+            let mut buf = Vec::with_capacity(CHUNK);
+            buf.push(7);
+            let cap = buf.capacity();
+            let bytes = vec![42; size];
+            let mut source = bytes.as_slice();
+            let n = append_stream(&mut buf, |out| {
+                let len = out.len().min(17);
+                source.read(&mut out[..len])
+            })
+            .unwrap();
+            assert_eq!(n, size);
+            assert_eq!(buf[0], 7);
+            assert_eq!(&buf[1..], bytes);
+            if size < cap {
+                assert_eq!(buf.capacity(), cap);
+            }
+        }
+    }
+
+    #[test]
+    fn read_error_preserves_partial_data_including_at_the_probe() {
+        for capacity in [3, 20] {
+            let mut buf = Vec::with_capacity(capacity);
+            let mut first = true;
+            let result = append_stream(&mut buf, |out| {
+                if !first {
+                    return Err(std::io::ErrorKind::Interrupted);
+                }
+                first = false;
+                out[..3].copy_from_slice(b"abc");
+                Ok(3)
+            });
+            assert_eq!(result, Err(std::io::ErrorKind::Interrupted));
+            assert_eq!(buf, b"abc");
+            assert_eq!(buf.capacity(), capacity);
+        }
+    }
 
     /// A file reporting an impossible size must not abort the process: the
     /// up-front reservation is capped, and a refused one is not fatal.

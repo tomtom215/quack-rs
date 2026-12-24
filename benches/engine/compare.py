@@ -9,10 +9,10 @@ the same results, and times each query interleaved: base, new and the
 hand-written `r_*` twin, in alternating order across sessions, so drift in the
 machine's load hits all three alike.
 
-    python3 benches/engine/compare.py --base ../quack-rs-0.19.0 --new . \\
+    python3 benches/engine/compare.py --base ../quack-base --new . \\
         --duckdb /path/to/duckdb --workdir /tmp/quack-bench
 
-Each `--base`/`--new` is a quack-rs checkout (`git worktree add ../base v0.19.0`
+Each `--base`/`--new` is a quack-rs checkout (`git worktree add ../base v0.21.0`
 makes one). Each session runs one query `repeats + 1` times in one `duckdb`
 process with `SET threads=1` and discards the first run (the table is read cold).
 Reported per variant: median, minimum and maximum wall time of all timed runs and
@@ -27,6 +27,7 @@ default, loads in every release since 1.2.0).
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import re
 import shutil
@@ -48,7 +49,8 @@ CASES = [
     ("VARCHAR -> BIGINT, long strings", "SELECT sum(q_len(s)) FROM t_sl", "SELECT sum(r_len(s)) FROM t_sl", "t_sl"),
     ("VARCHAR -> VARCHAR trim, short", "SELECT sum(length(q_trim(s))) FROM t_ss", "SELECT sum(length(r_trim(s))) FROM t_ss", "t_ss"),
     ("BIGINT -> [x, x+1, x+2]", "SELECT sum(len(q_list3(x))) FROM t_i", "SELECT sum(len(r_list3_grow(x))) FROM t_i", "t_i"),
-    ("BIGINT -> [x, x+1, x+2, NULL]", "SELECT sum(len(q_list4n(x))) FROM t_i", "SELECT sum(len(r_list4n(x))) FROM t_i", "t_i"),
+    ("four with NULL, geometric", "SELECT sum(len(q_list4n(x))) FROM t_i", "SELECT sum(len(r_list4n_grow(x))) FROM t_i", "t_i"),
+    ("four with NULL, raw reserves once", "SELECT sum(len(q_list4n(x))) FROM t_i", "SELECT sum(len(r_list4n(x))) FROM t_i", "t_i"),
 ]
 
 
@@ -60,13 +62,13 @@ def build(tree: Path, label: str, work: Path, target: Path) -> Path:
     """Build the benchmark extension against `tree`; return the unstamped library."""
     crate = work / f"crate-{label}"
     shutil.rmtree(crate, ignore_errors=True)
-    shutil.copytree(HERE, crate, ignore=shutil.ignore_patterns("target", "Cargo.lock", "__pycache__"))
+    shutil.copytree(HERE, crate, ignore=shutil.ignore_patterns("target", "__pycache__"))
     manifest = crate / "Cargo.toml"
     text = manifest.read_text(encoding="utf-8")
     manifest.write_text(text.replace('path = "../.."', f'path = "{tree.resolve()}"'), encoding="utf-8")
     env = {**os.environ, "CARGO_TARGET_DIR": str(target)}
     print(f"building {label}: {tree}", flush=True)
-    run(["cargo", "build", "--release", "--manifest-path", str(manifest)], env=env)
+    run(["cargo", "build", "--locked", "--release", "--manifest-path", str(manifest)], env=env)
     library = work / f"libbenchext-{label}.so"
     shutil.copy2(target / "release" / "libbenchext.so", library)
     return library
@@ -106,15 +108,23 @@ def session(duckdb: str, db: Path, ext: Path, sql: str, repeats: int) -> list[fl
     script = [".mode trash", f"LOAD '{ext}';", "SET threads=1;", ".timer on"] + [sql + ";"] * (repeats + 1)
     out = run([duckdb, "-unsigned", "-readonly", str(db)], input="\n".join(script))
     runs = [float(real) for real, _user, _sys in RUN_TIME.findall(out.stdout + out.stderr)]
-    if len(runs) < repeats + 1:
+    if len(runs) != repeats + 1:
         raise SystemExit(f"{sql!r}: expected {repeats + 1} timings, got {len(runs)}:\n{out.stdout[-500:]}{out.stderr[-500:]}")
     return runs[1:]  # the first run reads the table cold
 
 
 def answer(duckdb: str, db: Path, ext: Path, sql: str) -> str:
-    out = subprocess.run([duckdb, "-unsigned", "-readonly", str(db), "-noheader", "-list", "-c",
-                          f"LOAD '{ext}'; {sql}"], capture_output=True, text=True)
-    return (out.stdout + out.stderr).strip()
+    out = run([duckdb, "-unsigned", "-readonly", str(db), "-noheader", "-list", "-c",
+               f"LOAD '{ext}'; SET threads=1; {sql}"])
+    return out.stdout.strip()
+
+
+def expression(sql: str) -> str:
+    """Extract the sole scalar invocation from one of the fixed reductions."""
+    calls = re.findall(r"[qr]_\w+\([a-z, ]+\)", sql)
+    if len(calls) != 1:
+        raise ValueError(f"expected one scalar invocation in {sql}")
+    return calls[0]
 
 
 def main() -> int:
@@ -130,14 +140,18 @@ def main() -> int:
     ap.add_argument("--duckdb-version", default="v1.2.0", help="C API version to stamp (default v1.2.0)")
     ap.add_argument("--only", help="run only the cases whose title contains this text")
     ap.add_argument("--check", action="store_true", help="only compare results between the two builds")
+    ap.add_argument("--json", type=Path, help="write raw samples and allocation counts")
     args = ap.parse_args()
+    if args.rows < 2 or min(args.sessions, args.repeats) < 1:
+        ap.error("need at least two rows and positive session and repeat counts")
+    results = {}
 
     work = args.workdir.resolve()
     work.mkdir(parents=True, exist_ok=True)
     target = (args.target_dir or work / "target").resolve()
     libs = {label: build(tree, label, work, target) for label, tree in (("base", args.base), ("new", args.new))}
     print("building append_metadata", flush=True)
-    run(["cargo", "build", "--release", "-p", "quack-rs-tools", "--bin", "append_metadata", "--manifest-path", str(args.new.resolve() / "Cargo.toml")],
+    run(["cargo", "build", "--locked", "--release", "-p", "quack-rs-tools", "--bin", "append_metadata", "--manifest-path", str(args.new.resolve() / "Cargo.toml")],
         env={**os.environ, "CARGO_TARGET_DIR": str(target)})
     tool = target / "release" / "append_metadata"
     ext = {label: stamp(tool, lib, label, work, args.duckdb_version) for label, lib in libs.items()}
@@ -146,11 +160,21 @@ def main() -> int:
     make_data(args.duckdb, db, args.rows)
     rows = table_rows(args.duckdb, db)
 
+    if rows != {"t_n": args.rows, "t_i": args.rows, "t_ss": args.rows, "t_sl": args.rows // 2}:
+        raise SystemExit("unexpected table sizes, use a fresh workdir")
     cases = [c for c in CASES if not args.only or args.only in c[0]]
+    if not cases:
+        raise SystemExit("no matching cases")
     bad = 0
     for title, q, r, _table in cases:
         a, b = answer(args.duckdb, db, ext["base"], q), answer(args.duckdb, db, ext["new"], q)
-        status = "same" if a == b and a and "Error" not in a else "DIFFERENT"
+        raw = answer(args.duckdb, db, ext["new"], r)
+        # Compare the actual list elements, strings and NULLs before reducing.
+        check = f"SELECT count(*) FROM {_table} WHERE {expression(q)} IS DISTINCT FROM {expression(r)}"
+        if any(answer(args.duckdb, db, path, check) != "0" for path in ext.values()):
+            raise SystemExit(f"row mismatch: {title}")
+        status = "same" if a == b == raw and a else "DIFFERENT"
+        results[title] = {"answer": a, "rows": rows[_table], "allocations": {}}
         bad += status != "same"
         print(f"{status:9s} {title}: base={a!r} new={b!r}")
     if bad:
@@ -165,6 +189,13 @@ def main() -> int:
         n = rows[table]
         variants = {"base": (q, ext["base"]), "new": (q, ext["new"]), "hand-written": (r, ext["new"])}
         samples: dict[str, list[float]] = {k: [] for k in variants}
+        for name, (sql, path) in variants.items():
+            before, value, after = answer(args.duckdb, db, path,
+                f"SELECT r_calls(0); {sql}; SELECT r_calls(1)").splitlines()
+            if value != results[title]["answer"]:
+                raise SystemExit("allocation probe changed result")
+            results[title]["allocations"][name] = int(after) - int(before)
+        results[title]["seconds"] = samples
         for s in range(args.sessions):
             for k in (list(variants) if s % 2 == 0 else list(reversed(list(variants)))):
                 sql, path = variants[k]
@@ -176,6 +207,8 @@ def main() -> int:
             med = statistics.median(v)
             print(f"{k:14s} {med:8.3f} {min(v):8.3f} {max(v):8.3f} {len(v):3d} {med / n * 1e9:8.2f} {(med - ref) / n * 1e9:+13.2f} ns")
         sys.stdout.flush()
+    if args.json:
+        args.json.write_text(json.dumps(results, indent=2) + "\n")
     return 0
 
 
