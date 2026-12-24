@@ -61,15 +61,33 @@ jobs:
           export CARGO_TARGET_DIR="$RUNNER_TEMP/source-asan"
           echo "CARGO_TARGET_DIR=$CARGO_TARGET_DIR" >> "$GITHUB_ENV"
           log="$RUNNER_TEMP/source-asan.log"
-          cargo +nightly test --locked -vv --color never --no-run -p quack-rs-tools \
-            -Zbuild-std --target x86_64-unknown-linux-gnu \
-            --features bundled-test,duckdb-2-0 --test ffi_roundtrip >"$log" 2>&1 || {
-              tail -100 "$log"
+          messages="$RUNNER_TEMP/artifacts.jsonl"
+          build=(cargo +nightly test --locked --no-run -p quack-rs-tools
+            -Zbuild-std --target x86_64-unknown-linux-gnu
+            --features bundled-test,duckdb-2-0 --test ffi_roundtrip)
+          "${build[@]}" -vv --color never >"$log" 2>&1 || {
+            tail -100 "$log"
+            exit 1
+          }
+          # With -vv, native build scripts also write non-JSON to stdout.
+          # Ask Cargo for the cached artifact separately, without verbosity.
+          "${build[@]}" --message-format=json >"$messages"
+          python3 scripts/check-source-asan.py "$log" "$messages" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Verify leak detection with clean and leaking controls
+        run: |
+          set -euo pipefail
+          probe() {
+            PROBE="$1" cargo +nightly test --locked -p quack-rs-tools -Zbuild-std --target x86_64-unknown-linux-gnu \
+              --features bundled-test,duckdb-2-0 --test lsan_probe >"$RUNNER_TEMP/source-$1.log" 2>&1
+          }
+          probe nothing || { tail -100 "$RUNNER_TEMP/source-nothing.log"; exit 1; }
+          for what in rust logical_type value; do
+            if probe "$what" || ! grep -q 'LeakSanitizer: detected memory leaks' "$RUNNER_TEMP/source-$what.log"; then
+              tail -100 "$RUNNER_TEMP/source-$what.log"
               exit 1
-            }
-          binary=$(find "$CARGO_TARGET_DIR/x86_64-unknown-linux-gnu/debug/deps" -type f \
-            -name 'ffi_roundtrip-*' -executable)
-          python3 scripts/check-source-asan.py "$log" "$binary" | tee -a "$GITHUB_STEP_SUMMARY"
+            fi
+            echo "LeakSanitizer caught the requested $what leak"
+          done
       - name: Run ffi_roundtrip under ASan + LSan against source-built DuckDB
         run: |
           cargo +nightly test --locked -p quack-rs-tools -Zbuild-std --target x86_64-unknown-linux-gnu \
