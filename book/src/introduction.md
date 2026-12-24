@@ -17,6 +17,11 @@
 
 ## What is quack-rs?
 
+Browse the [SDK](https://docs.rs/quack-rs/latest/quack_rs/index.html),
+[scaffolding](https://docs.rs/quack-rs-tools/latest/quack_rs_tools/scaffold/index.html),
+[validation](https://docs.rs/quack-rs-tools/latest/quack_rs_tools/validate/index.html)
+and [testing](https://docs.rs/quack-rs-tools/latest/quack_rs_tools/testing/index.html) APIs.
+
 `quack-rs` is a Rust SDK for building [DuckDB](https://duckdb.org/) loadable extensions
 without writing C++ or CMake. It wraps DuckDB's C Extension API — the C interface DuckDB exposes
 to loadable extensions — in safe builders and RAII types, and guards against the FFI

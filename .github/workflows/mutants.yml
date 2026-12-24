@@ -57,6 +57,9 @@ jobs:
           RUSTFLAGS: ""
         run: cargo install cargo-mutants --locked --version "27.1.0"
 
+      - name: Check workspace selection and catch seeded mutants
+        run: python3 scripts/test-workspace-quality.py mutations
+
       - name: Run mutation tests
         id: mutants
         run: |
@@ -69,7 +72,7 @@ jobs:
           # job passed green no matter how many mutants survived.
           set +e
           cargo mutants \
-            --package quack-rs \
+            --workspace \
             --output . \
             --timeout 120 \
             --jobs 4 2>&1 | tee /tmp/mutants-run.log
@@ -111,7 +114,7 @@ jobs:
   # below is the single check to require: it keeps the name this check always had.
   #
   # Which files changed is decided once, by `mutants-changes`, before any shard
-  # starts: a pull request that touches no Rust under `src/` (documentation, a
+  # starts: a pull request that touches neither package’s Rust sources (documentation, a
   # lockfile, CI, the book, hello-ext) used to start all eight shards, each of
   # which checked out, restored the cache and compiled cargo-mutants before
   # finding nothing to do.
@@ -135,30 +138,16 @@ jobs:
           BASE_REF: ${{ github.base_ref }}
         run: |
           set -euo pipefail
-          # Fail closed: `git diff` runs on its own, so a failure (no merge base,
-          # a missing origin/<base>, a shallow checkout) fails this step and the
-          # gate below, instead of producing an empty list that reads as "no
-          # change" and passes the gate having tested nothing. Until November
-          # 2026 it ran inside the pipeline below, where `|| true` swallowed it.
-          ALL=$(git diff --name-only "origin/${BASE_REF}...HEAD" -- 'src/')
-          # Filter to .rs in the shell rather than with a `src/**/*.rs`
-          # pathspec: git's default wildmatch lets `*` cross `/`, so that
-          # pattern requires at least one directory component after `src/` and
-          # silently matches NO top-level file. `src/value.rs`, `src/query.rs`,
-          # `src/arrow.rs` and every other module directly under `src/` were
-          # skipped entirely, with the job still reporting success.
-          # `|| true` covers only `grep`, which exits 1 on no match: a pull
-          # request that touches no Rust file must reach the `skip=true` branch.
-          FILES=$(printf '%s\n' "$ALL" | grep '\.rs$' | sort -u || true)
+          FILES=$(python3 scripts/mutation-files.py "origin/${BASE_REF}")
           FILE_COUNT=$(printf '%s\n' "$FILES" | grep -c . || true)
 
           if [ -z "$FILES" ] || [ "$FILE_COUNT" -eq 0 ]; then
             echo "skip=true" >> "$GITHUB_OUTPUT"
-            echo "No Rust source files changed in src/ — mutation testing will be skipped."
+            echo "No Rust source files changed in either package — mutation testing will be skipped."
             {
               echo "# Mutation Testing — Skipped"
               echo ""
-              echo "No Rust source files changed in \`src/\` — nothing to mutate."
+              echo "No Rust source files changed in either package — nothing to mutate."
             } >> "$GITHUB_STEP_SUMMARY"
           else
             echo "skip=false" >> "$GITHUB_OUTPUT"
@@ -199,6 +188,10 @@ jobs:
           # break CI for a reason unrelated to this repo.
           RUSTFLAGS: ""
         run: cargo install cargo-mutants --locked --version "27.1.0"
+
+      - name: Check workspace selection and catch seeded mutants
+        if: matrix.shard == 0
+        run: python3 scripts/test-workspace-quality.py mutations
 
       - name: Run mutation tests on changed files
         id: mutants
@@ -247,7 +240,7 @@ jobs:
           # arrow bridge, v2 entry point and handles) is cfg'd out — its
           # mutations would be inert and reported as false "missed".
           #
-          # `--cargo-arg=--lib` kills mutants with FAST, deterministic *unit*
+          # Library and binary unit tests kill mutants with FAST, deterministic *unit*
           # tests: the bundled-DuckDB integration suite is slow, and run
           # per-mutant under --jobs its contention misclassifies caught mutants.
           # `--exclude-re ErrorData` drops the error_data FFI methods (ErrorData /
@@ -266,9 +259,9 @@ jobs:
           # report below accepts for an incremental run.
           set +e
           cargo mutants "${ARGS[@]}" \
-            --package quack-rs \
+            --workspace \
             --features duckdb-2-0,capi-v2-unstable \
-            --cargo-arg=--lib \
+            --cargo-arg=--lib --cargo-arg=--bins \
             --exclude-re 'ErrorData' \
             --output . \
             --shard "${SHARD}/${SHARDS}" \
@@ -328,7 +321,7 @@ jobs:
             exit 1
           fi
           if [ "$SKIP" = true ] && [ "$SHARDS" = skipped ]; then
-            echo "No Rust source file changed under src/: nothing to mutate."
+            echo "No Rust source file changed in either package: nothing to mutate."
             exit 0
           fi
           if [ "$SKIP" != false ]; then

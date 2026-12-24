@@ -555,38 +555,27 @@ the scaffold generates since 0.20.0 runs the runner through a check that fails `
 on `SKIPPED` and when no test file ran; in a project from an older scaffold, read the
 runner's output for `SKIPPED` and fail the job on it in your own CI.
 
-### Installing DuckDB (1.4.4 or later)
+### Installing DuckDB for this checkout
 
-E2E testing needs the DuckDB CLI. Download it with `curl`; no system package
-manager is needed. quack-rs supports DuckDB 1.4.4 through 2.0.x, and every one
-of them loads an extension stamped with
-C API version `v1.2.0` (1.4.4 through 1.5.5 declare that version; 1.5.6 and 2.0.x
-declare `v1.5.6` and accept every earlier one). The quack-rs CI `extension-load` job
-loads its example extension into 1.4.4, 1.5.0, 1.5.5, 1.5.6, 2.0.0 and the latest
-release (currently 2.0.0).
-
-DuckDB renamed its release assets in 2.0.0, so the download depends on the release:
+The CLI loads the extension for end-to-end tests. The prebuilt test harness
+needs a shared library matching its bindings. From the repository root on
+Linux x86-64, derive each version from its own lock file.
 
 ```bash
-# DuckDB 2.0.0 and later: a .tar.gz named duckdb-cli-<platform>
-curl -fsSL https://github.com/duckdb/duckdb/releases/download/v2.0.0/duckdb-cli-linux-amd64.tar.gz \
-    | tar -xz -C /tmp \
-    && /tmp/duckdb --version
-
-# DuckDB 1.x (1.4.4 to 1.5.6): a .zip named duckdb_cli-<platform>
-curl -fsSL https://github.com/duckdb/duckdb/releases/download/v1.5.6/duckdb_cli-linux-amd64.zip \
-    -o /tmp/duckdb.zip \
-    && unzip -o /tmp/duckdb.zip -d /tmp/ \
-    && chmod +x /tmp/duckdb \
-    && /tmp/duckdb --version
-# → v1.5.6
+root_tag=$(scripts/duckdb-version-from-lock.sh)
+book_tag=$(scripts/duckdb-version-from-lock.sh book/doctest/Cargo.lock)
+scripts/fetch-duckdb.sh "$root_tag" cli /tmp/duckdb-cli
+scripts/fetch-duckdb.sh "$root_tag" lib /tmp/duckdb-root
+scripts/fetch-duckdb.sh "$book_tag" lib /tmp/duckdb-book
+/tmp/duckdb-cli/duckdb --version
 ```
 
-To match a pinned CI engine instead, substitute `v1.4.4`, `v1.5.0`, `v1.5.5` or `v1.5.6`
-in the 1.x URL. `releases/latest/download/duckdb_cli-linux-amd64.zip` has returned
-404 since 2.0.0 became the latest release. In a quack-rs checkout,
-`scripts/fetch-duckdb.sh <vX.Y.Z|latest> cli <dir>` picks the right name for the
-linux-amd64 build.
+Set `DUCKDB_LIB_DIR` and `LD_LIBRARY_PATH` to the corresponding library
+directory for each run. The compatibility floor of 1.4.4 applies to the
+baseline C API v1.2.0 extension. The `extension-load` matrix also checks
+newer releases and `latest`. Neither the floor nor `latest` selects the
+library for a locked build. The fetch script handles the switch from ZIP
+to tar.gz assets in DuckDB 2.0.
 
 For the 1.x archives on macOS, replace `linux-amd64` with `osx-universal`; for
 Windows, use `windows-amd64` and unzip to a directory on `%PATH%`.
@@ -608,7 +597,7 @@ append_metadata \
     --platform linux_amd64
 
 # Load it in the DuckDB CLI (-unsigned allows an unsigned extension)
-/tmp/duckdb -unsigned -c "
+/tmp/duckdb-cli/duckdb -unsigned -c "
 LOAD '/tmp/my_extension.duckdb_extension';
 SELECT my_function('hello world');
 "

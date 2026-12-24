@@ -1011,7 +1011,7 @@ jobs:
       # noticing, so the validator was rejecting real platforms and accepting
       # one that no longer exists. This re-derives the list from the file the
       # community-extensions build actually reads.
-      - name: Verify src/validate/platform.rs matches upstream
+      - name: Verify crates/quack-rs-tools/src/validate/platform.rs matches upstream
         # These guards fetch from upstream. Exit 2 is their documented
         # "could not check" code -- the distribution matrix was unreachable -- and must not
         # be read as drift. Only exit 1 means the checked-in data is wrong.
@@ -1029,7 +1029,7 @@ jobs:
       # nobody could satisfy, and SPDX deprecates identifiers over time
       # (GPL-3.0 -> GPL-3.0-only / -or-later), which would have quack-rs
       # recommending a stale name.
-      - name: Verify src/validate/spdx.rs matches the SPDX registry
+      - name: Verify crates/quack-rs-tools/src/validate/spdx.rs matches the SPDX registry
         # These guards fetch from upstream. Exit 2 is their documented
         # "could not check" code -- the SPDX registry was unreachable -- and must not
         # be read as drift. Only exit 1 means the checked-in data is wrong.
@@ -1067,7 +1067,7 @@ jobs:
       # are copied from DuckDB's sources and documentation; this fails when
       # upstream adds one the lists lack. No workflow ran it before November
       # 2026, so the core extension `glue` went unnoticed until then.
-      - name: Verify src/validate/extension_name.rs matches upstream
+      - name: Verify crates/quack-rs-tools/src/validate/extension_name.rs matches upstream
         # Exit 2 is the documented "could not check" code (upstream
         # unreachable) and must not be read as drift.
         run: scripts/upstream-guard.sh scripts/check-extension-names.py
@@ -1110,7 +1110,8 @@ jobs:
       # mdBook checks neither `#anchor`s nor docs.rs links. Rustdoc with the
       # docs.rs feature set (Cargo.toml [package.metadata.docs.rs]) gives the
       # pages the docs.rs links must resolve to once released.
-      - run: cargo doc --workspace --no-deps --features duckdb-2-0,capi-v2-unstable
+      - run: python3 scripts/build-api-docs.py
+      - run: cargo check --locked -p quack-rs-tools --features _duckdb-testing --test documented_imports
       - name: Book and README links resolve
         run: python3 scripts/check-book-links.py
       # What docs.yml deploys: every release line from its tag, main as
@@ -1118,6 +1119,7 @@ jobs:
       # the root and the copies. Fails on a build error or a failed check.
       - name: Versioned site builds
         run: python3 scripts/build-versioned-site.py --out site --dev-api target/doc
+      - run: python3 scripts/check-dev-api.py site
 
   msrv-vs-duckdb-ci:
     name: MSRV vs DuckDB's extension CI
@@ -2159,52 +2161,30 @@ jobs:
           # break CI for a reason unrelated to this repo.
           RUSTFLAGS: ""
         run: cargo install cargo-semver-checks --locked --version "0.51.0"
-      - name: Check the public API against the last published release
-        # cargo-semver-checks derives what to enforce from the version bump.
-        # When the bump is itself breaking (a major bump, or a minor bump of a
-        # 0.x crate -- it prints "(major change)"), everything is allowed and it
-        # runs 0 checks; that is correct for a breaking release, and the next
-        # step lists what broke. For any other bump, "0 checks" means nothing
-        # was verified, so it fails here rather than passing silently.
-        #
-        # `--only-explicit-features` with `_duckdb-testing`, not the default
-        # heuristic, which also enables `bundled-test` and so compiles each
-        # side's C++ test shim against DuckDB's source. The baseline is built
-        # with a fresh resolution, which since 2026-10-22 picks `libduckdb-sys`
-        # 1.20000.0 (DuckDB 2.0, C++17 headers), and 0.18.0's shim is C++11, so
-        # it no longer builds. `_duckdb-testing` gates every public item of the
-        # `testing` module, so the API compared is the same; no shim is built.
+      - name: Verify that removal of a public function fails for each package
+        run: python3 scripts/test-workspace-quality.py semver
+      - name: Check stable features against each package's latest published release
+        run: python3 scripts/check-public-api.py
+      - name: List public API changes since origin/main (informational)
+        # The published comparisons above remain mandatory. List breaking
+        # changes even on a version bump that permits them.
+        continue-on-error: true
+        env:
+          CARGO_TARGET_DIR: ${{ runner.temp }}/semver-main
         run: |
           set -euo pipefail
-          # Use `--features duckdb-1-5-4` (present on both 0.20.0 baseline and
-          # 0.21.0; `_duckdb-testing` moved to `quack-rs-tools`).
-          cargo semver-checks check-release --package quack-rs --only-explicit-features \
-            --features duckdb-1-5-4 2>&1 | tee /tmp/semver.log
-          if grep -q "(major change)" /tmp/semver.log; then
-            echo "::notice::the version bump is breaking, so the published-baseline comparison enforces nothing; review the origin/main comparison for the changelog"
-          elif grep -qE "Checked \[[^]]*\] 0 checks" /tmp/semver.log; then
-            echo "::error::cargo-semver-checks ran 0 checks against the published baseline for a non-breaking version bump"
-            exit 1
-          fi
-      - name: List public API changes since origin/main (informational)
-        # Not a gate: 0.x releases may break, and the published-baseline step
-        # already decides pass/fail. `--release-type patch` makes every lint run
-        # whatever the two versions are, so each breaking change on this branch
-        # is listed -- in the log and the job summary -- for the CHANGELOG
-        # review. Needs the full history (`fetch-depth: 0` above).
-        continue-on-error: true
+          python3 scripts/check-public-api.py --baseline-rev origin/main 2>&1 | tee /tmp/semver-main.log
+      - name: Summarize changes since main
+        if: always()
         run: |
-          set -uo pipefail
-          # Same feature set as the step above, for the same reason.
-          cargo semver-checks check-release --package quack-rs --baseline-rev origin/main --release-type patch \
-            --only-explicit-features --features duckdb-1-5-4 2>&1 \
-            | tee /tmp/semver-main.log
-          {
-            echo "### Public API changes since origin/main"
-            echo '```'
-            tail -n 200 /tmp/semver-main.log
-            echo '```'
-          } >> "$GITHUB_STEP_SUMMARY"
+          if [ -f /tmp/semver-main.log ]; then
+            {
+              echo "### Public API changes since origin/main"
+              echo '```'
+              tail -n 200 /tmp/semver-main.log
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
 
   fuzz:
     name: Fuzz (smoke)

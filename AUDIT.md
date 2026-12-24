@@ -4070,3 +4070,19 @@ Figures, each read from its gate's log:
   panic both passed it here.
 - A claim about engine behaviour from reading, delegated or not, is measured before it goes
   into a document (16.8, first item).
+
+## 17. Independent review, November 27, 2026
+
+This index restores the targets cited by the code and book. It summarizes
+the findings recorded in the [0.21.0 release commit](https://github.com/tomtom215/quack-rs/commit/bb8a70c7a44fa52b4991808d0b0c75dc979b4ad5)
+and the corresponding regression tests. The original review text is unavailable.
+
+| Finding | Evidence and outcome |
+|---|---|
+| F-05 | Arrow-backed chunks may borrow read-only buffers. The appender rejects a default write into such a chunk. See `crates/quack-rs-tools/tests/ffi_roundtrip/arrow_import.rs`. |
+| F-06 | `QUACK_RS_REQUIRE_STRICT_ABI` applies strict ABI policy at build time. See `tests/build_script_env.rs`. |
+| F-07 | Check ABI policy and engine identity before publishing the dispatch table. See `tests/engine_identity.rs`. |
+| F-08 | `ChunkWriter::begin_row` holds a pending row until commit. See `crates/quack-rs-tools/tests/ffi_roundtrip/chunk_writer.rs`. |
+| F-09 | `QueryResult::into_raw` frees the stored message of a failed stream. See `src/query/result.rs` and the regression in `src/query.rs`. |
+| F-10 | Early termination under `LIMIT` can leave boxed aggregate states allocated. See `crates/quack-rs-tools/tests/aggregate_leaks.rs` and the book's Known Limitations. |
+| F-12 | Generated release profiles enable overflow checks. See `crates/quack-rs-tools/src/scaffold/tests.rs`. |
