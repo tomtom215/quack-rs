@@ -2159,52 +2159,30 @@ jobs:
           # break CI for a reason unrelated to this repo.
           RUSTFLAGS: ""
         run: cargo install cargo-semver-checks --locked --version "0.51.0"
-      - name: Check the public API against the last published release
-        # cargo-semver-checks derives what to enforce from the version bump.
-        # When the bump is itself breaking (a major bump, or a minor bump of a
-        # 0.x crate -- it prints "(major change)"), everything is allowed and it
-        # runs 0 checks; that is correct for a breaking release, and the next
-        # step lists what broke. For any other bump, "0 checks" means nothing
-        # was verified, so it fails here rather than passing silently.
-        #
-        # `--only-explicit-features` with `_duckdb-testing`, not the default
-        # heuristic, which also enables `bundled-test` and so compiles each
-        # side's C++ test shim against DuckDB's source. The baseline is built
-        # with a fresh resolution, which since 2026-10-22 picks `libduckdb-sys`
-        # 1.20000.0 (DuckDB 2.0, C++17 headers), and 0.18.0's shim is C++11, so
-        # it no longer builds. `_duckdb-testing` gates every public item of the
-        # `testing` module, so the API compared is the same; no shim is built.
+      - name: Verify that removal of a public function fails for each package
+        run: python3 scripts/test-workspace-quality.py semver
+      - name: Check stable features against each package's latest published release
+        run: python3 scripts/check-public-api.py
+      - name: List public API changes since origin/main (informational)
+        # The published comparisons above remain mandatory. List breaking
+        # changes even on a version bump that permits them.
+        continue-on-error: true
+        env:
+          CARGO_TARGET_DIR: ${{ runner.temp }}/semver-main
         run: |
           set -euo pipefail
-          # Use `--features duckdb-1-5-4` (present on both 0.20.0 baseline and
-          # 0.21.0; `_duckdb-testing` moved to `quack-rs-tools`).
-          cargo semver-checks check-release --package quack-rs --only-explicit-features \
-            --features duckdb-1-5-4 2>&1 | tee /tmp/semver.log
-          if grep -q "(major change)" /tmp/semver.log; then
-            echo "::notice::the version bump is breaking, so the published-baseline comparison enforces nothing; review the origin/main comparison for the changelog"
-          elif grep -qE "Checked \[[^]]*\] 0 checks" /tmp/semver.log; then
-            echo "::error::cargo-semver-checks ran 0 checks against the published baseline for a non-breaking version bump"
-            exit 1
-          fi
-      - name: List public API changes since origin/main (informational)
-        # Not a gate: 0.x releases may break, and the published-baseline step
-        # already decides pass/fail. `--release-type patch` makes every lint run
-        # whatever the two versions are, so each breaking change on this branch
-        # is listed -- in the log and the job summary -- for the CHANGELOG
-        # review. Needs the full history (`fetch-depth: 0` above).
-        continue-on-error: true
+          python3 scripts/check-public-api.py --baseline-rev origin/main 2>&1 | tee /tmp/semver-main.log
+      - name: Summarize changes since main
+        if: always()
         run: |
-          set -uo pipefail
-          # Same feature set as the step above, for the same reason.
-          cargo semver-checks check-release --package quack-rs --baseline-rev origin/main --release-type patch \
-            --only-explicit-features --features duckdb-1-5-4 2>&1 \
-            | tee /tmp/semver-main.log
-          {
-            echo "### Public API changes since origin/main"
-            echo '```'
-            tail -n 200 /tmp/semver-main.log
-            echo '```'
-          } >> "$GITHUB_STEP_SUMMARY"
+          if [ -f /tmp/semver-main.log ]; then
+            {
+              echo "### Public API changes since origin/main"
+              echo '```'
+              tail -n 200 /tmp/semver-main.log
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
 
   fuzz:
     name: Fuzz (smoke)

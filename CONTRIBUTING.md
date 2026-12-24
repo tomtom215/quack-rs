@@ -239,7 +239,7 @@ actionlint
 ```bash
 # 9. Mutation testing — zero surviving mutants in changed files
 #    (`.github/workflows/mutants.yml`, a separate workflow)
-cargo mutants --file <changed-files>
+cargo mutants --workspace --file <changed-files>
 ```
 
 CI sets `RUSTFLAGS="-D warnings"` for every job, so a compiler warning anywhere
@@ -381,25 +381,38 @@ tests still pass, the test suite has a gap.
 cargo install cargo-mutants
 
 # Run mutation tests on all library source
-cargo mutants
+cargo mutants --workspace
 
 # Run on a specific file
-cargo mutants --file src/interval.rs
+cargo mutants --workspace --file src/interval.rs
 
 # List mutants without running (dry-run)
-cargo mutants --list
+cargo mutants --workspace --list
 ```
 
 Configuration is in `.cargo/mutants.toml` — the one place cargo-mutants reads it
 from without `--config`.
 
+Both mutation jobs cover `src/` and `crates/quack-rs-tools/src/`. Run
+`python3 scripts/test-workspace-quality.py mutations` to check selection
+and verify that both packages catch a seeded behavioral change.
+
 On a pull request, `mutants.yml` mutates the whole of every changed source file,
 split over eight jobs (`--shard k/8 --sharding round-robin`); the job named
 "Mutation Testing (incremental)" is the one that fails if any shard does. One
-shard locally: `cargo mutants --file <path> --shard 0/8 --sharding round-robin`.
+shard locally: `cargo mutants --workspace --file <path> --shard 0/8 --sharding round-robin`.
 A pull request that changes a hundred files generates over a thousand mutants,
 about twenty seconds each: a shard of one-eighth fits the 60-minute limit, one
 job for all of them did not.
+
+**Public API policy.** Run `python3 scripts/check-public-api.py` with
+cargo-semver-checks 0.51.0. The required check compares each crate with its
+latest published release at default features and each stable DuckDB tier
+through `duckdb-2-0`. The tools comparison also includes the shared live
+testing API exposed by both bundled modes. The experimental `capi-v2-unstable`
+surface can change outside semver and remains in compile and mutation tests.
+A missing baseline fails the comparison. A breaking version bump permits
+breaks and is reported alongside an informational patch comparison with main.
 
 **What the gate cannot see.** cargo-mutants 27.1.0 generates no mutants inside
 the body of an `unsafe fn` (free, associated, `const`, trait-default and
@@ -524,7 +537,7 @@ standalone example, benchmark, fuzz, and documentation crates:
 - [ ] `CHANGELOG.md` updated under `[Unreleased]` (for user-facing changes)
 - [ ] Book (`book/src/`) updated if the change affects extension authors
 - [ ] New FFI pitfall discovered → added to `LESSONS.md` and `book/src/reference/pitfalls.md`
-- [ ] `cargo mutants --file <changed-files>` shows zero surviving mutants for changed files
+- [ ] `cargo mutants --workspace --file <changed-files>` shows zero surviving mutants for changed files
 
 ---
 
