@@ -48,19 +48,15 @@
 //! - **`duckdb_schema_from_arrow` does not take the schema.** It reads it
 //!   (`PopulateArrowTableSchema` takes `const ArrowSchema &`) and the caller
 //!   still owns it, which is why [`schema_from_arrow`] borrows.
-//! - **`duckdb_data_chunk_from_arrow` takes the array.** It sets
-//!   `arrow_array->release = nullptr` *before* the conversion loop body, so
-//!   ownership moves on the error path too. [`data_chunk_from_arrow`] takes the
-//!   [`ArrowArray`] **by value** for exactly that reason. The one case where
-//!   `DuckDB` before 2.0.0 does *not* claim it is a zero-column schema, where
-//!   the loop never runs — which is handled by the same code, because the
-//!   by-value array is dropped on the way out and its `Drop` releases only if
-//!   `release` survived. `DuckDB` 2.0.0 claims it before the loop in that case
-//!   too.
+//! - [`data_chunk_from_arrow`] **takes the array by value**. Before
+//!   `DuckDB` clears `release`, Rust releases the array on return, including
+//!   when 2.0.1 rejects a shape before transfer or a pre-2.0 host skips the
+//!   loop for a zero-column schema. After transfer only the engine releases
+//!   it, even on conversion failure.
 //!
-//! # What this module refuses that `DuckDB` would not
+//! # Checks before import
 //!
-//! `duckdb_data_chunk_from_arrow` indexes `arrow_array->children[i]` once per
+//! In 1.5.6, `duckdb_data_chunk_from_arrow` indexes `arrow_array->children[i]` once per
 //! column in the converted schema, with no bounds check, dereferences each
 //! child without a null check, reads `offset + length` rows of each child
 //! without comparing its length, and dereferences the array without checking

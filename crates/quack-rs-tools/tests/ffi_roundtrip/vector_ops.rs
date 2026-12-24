@@ -390,3 +390,56 @@ fn reference_vector_shares_the_source_data_and_nulls() {
         destroy_kept();
     }
 }
+
+#[test]
+fn bulk_updates_preserve_nulls_and_selected_order() {
+    let _fx = Fixture::open();
+    let ty = LogicalType::new(TypeId::Integer);
+    let src = OwnedVector::new(&ty, 3).unwrap();
+    let dst = OwnedVector::new(&ty, 3).unwrap();
+    let mut sel = SelectionVector::new(3).unwrap();
+    sel.as_mut_slice().copy_from_slice(&[2, 1, 0]);
+    // SAFETY: both vectors are flat INTEGERs of capacity three. Initialize
+    // even the NULL slot before borrowing all three elements exclusively.
+    unsafe {
+        let mut writer = VectorWriter::from_vector(src.as_raw());
+        for i in 0..3 {
+            writer.write_i32(i, 0);
+        }
+        writer.set_null(1);
+        writer.as_mut_slice::<i32>(3).copy_from_slice(&[10, 11, 12]);
+        copy_selected(src.as_raw(), dst.as_raw(), &sel, 3, 0, 0);
+        let reader = VectorReader::from_vector(dst.as_raw(), 3);
+        assert!(reader.is_valid(0) && !reader.is_valid(1) && reader.is_valid(2));
+        assert_eq!((reader.read_i32(0), reader.read_i32(2)), (12, 10));
+    }
+}
+
+#[test]
+fn bignum_writer_preserves_engine_encodings() {
+    let fx = Fixture::open();
+    let dst = OwnedVector::new(&LogicalType::new(TypeId::Varint), 1).unwrap();
+    for number in [
+        "0",
+        "1",
+        "-1",
+        "256",
+        "-256",
+        "1844674407370955161600000000000",
+    ] {
+        let bytes = fx
+            .scalar(&format!("SELECT '{number}'::BIGNUM"), |r, i| {
+                // SAFETY: the non-NULL result is a BIGNUM.
+                unsafe { r.read_bignum(i).to_vec() }
+            })
+            .unwrap();
+        // SAFETY: one live flat BIGNUM slot, no outstanding borrows.
+        unsafe {
+            VectorWriter::from_vector(dst.as_raw())
+                .try_write_bignum(0, &bytes)
+                .unwrap();
+            let reader = VectorReader::from_vector(dst.as_raw(), 1);
+            assert_eq!(reader.read_bignum(0), bytes, "{number}");
+        }
+    }
+}

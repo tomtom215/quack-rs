@@ -15,9 +15,10 @@
 //! [`slice()`] turns its vector into a **dictionary vector**: the payload stays
 //! put and the vector gains an indirection through the selection. That is the
 //! point — no data is copied — but it also means
-//! `duckdb_vector_get_data` no longer maps row `i` to element `i`, so a
-//! [`VectorReader`][crate::vector::VectorReader] over a sliced vector reads the
-//! wrong rows, silently.
+//! raw access is unsafe even before the first read. On a dictionary vector
+//! `duckdb_vector_get_data` returned a pointer on 1.5.6 but threw a C++
+//! exception on 2.0.1 (see `scripts/probe-vector-slice.cpp`). Do not construct
+//! a reader or writer until the rows have been materialized in a flat vector.
 //!
 //! quack-rs's readers are flat readers, which is correct everywhere `DuckDB`
 //! hands an extension a vector — `CAPIScalarFunction`, `CAPIAggregateUpdate`,
@@ -35,7 +36,7 @@
 //! Prefer [`copy_selected()`]: it writes the selected rows into a flat
 //! destination, which every reader in this crate can then read normally.
 //!
-//! # Example: filter without copying the payload
+//! # Example: copy selected rows to a flat vector
 //!
 //! ```rust,no_run
 //! use quack_rs::selection_vector::SelectionVector;
@@ -298,11 +299,9 @@ pub unsafe fn copy_selected(
 /// # This makes the vector non-flat
 ///
 /// `duckdb.h`: "Turns the vector into a dictionary vector." Row `i` of the
-/// result is element `sel[i]` of the original payload, so
-/// `duckdb_vector_get_data` — and therefore every
-/// [`VectorReader`][crate::vector::VectorReader] in this crate — no longer
-/// indexes it correctly. Nothing detects this at run time; the reads are simply
-/// wrong.
+/// result is element `sel[i]` of the original payload. Even constructing a
+/// [`VectorReader`][crate::vector::VectorReader] or writer over this dictionary
+/// can abort the process if the data accessor throws through the C API.
 ///
 /// Use it when the vector's next stop is `DuckDB` itself, which understands
 /// dictionary vectors. When *you* need to read the result, use

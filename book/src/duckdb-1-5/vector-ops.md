@@ -89,8 +89,11 @@ every selected index is a row of `src`, and that `dst` has room for
 
 `slice`, `reference_value` and `reference_vector` copy no data. The price is
 that the vector stops being **flat**, and quack-rs's `VectorReader` and
-`VectorWriter` assume flat vectors. Reading a non-flat vector with them returns
-the wrong rows, and nothing reports it.
+`VectorWriter` assume flat vectors. After `slice`, even constructing
+a reader or writer can abort the process. In the C++ slice probe,
+`duckdb_vector_get_data` returned a pointer on DuckDB 1.5.6 without resolving
+the selection, and threw on 2.0.1. Use the flat destination in the
+`copy_selected` example above. It preserves NULLs as well as row order.
 
 Use these operations when the vector goes back to DuckDB, which understands
 every layout. When you need to read the result yourself, use `copy_selected`.

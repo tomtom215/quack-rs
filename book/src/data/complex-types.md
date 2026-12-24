@@ -115,6 +115,33 @@ for row in 0..batch_size {
 # }
 ```
 
+### Writing individual STRUCT fields
+
+Use `writer.field_mut(field)` to get the child vector writer. Each write below
+uses a valid row in a flat child with exactly the declared type. Finish writing
+before creating a reader. Test parent validity first, then field validity,
+before reading a value. A NULL parent can hide a valid child.
+
+| Child type | Call on `writer.field_mut(field)` | Call on `StructReader` |
+|---|---|---|
+| DECIMAL | `write_decimal(row, width, unscaled)` | `read_decimal(row, field, width)` |
+| UHUGEINT | `write_u128(row, value)` | `read_u128(row, field)` |
+| TIME_NS | `write_time_ns(row, nanos)` | `read_time_ns(row, field)` |
+| TIMETZ | `write_time_tz(row, packed_bits)` | `read_time_tz(row, field)` |
+| TIMESTAMP_S | `write_timestamp_s(row, seconds)` | `read_timestamp_s(row, field)` |
+| TIMESTAMP_MS | `write_timestamp_ms(row, millis)` | `read_timestamp_ms(row, field)` |
+| TIMESTAMP_NS | `write_timestamp_ns(row, nanos)` | `read_timestamp_ns(row, field)` |
+| TIMESTAMPTZ | `write_timestamp_tz(row, micros)` | `read_timestamp_tz(row, field)` |
+| TIMESTAMPTZ_NS (2.0+) | `write_timestamp_tz_ns(row, nanos)` | `read_timestamp_tz_ns(row, field)` |
+
+Use the declared decimal precision for `width`. TIME_NS counts from midnight,
+timestamps from the Unix epoch. TIMETZ expects DuckDB's packed time and offset.
+The compiled examples in `crates/quack-rs-tools/tests/ffi_roundtrip/vector_traits.rs`
+compare each field with a mock column. Mocks represent scalar values, so the
+test applies the parent NULL mask separately and uses the physical integer
+for time types without a dedicated mock variant. Only mocks support a checked
+lookup past the end. Always check the live row count before an unsafe read.
+
 ### Nested complex types inside STRUCT (v0.11.0+)
 
 When a STRUCT field is itself a LIST, MAP or ARRAY, `child_vector(field_idx)` on

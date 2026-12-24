@@ -114,26 +114,30 @@ Note the asymmetry, which mirrors what DuckDB actually does:
 
 - `schema_from_arrow` **borrows** the schema. You still own it and it is released
   when its `ArrowSchema` drops.
-- `data_chunk_from_arrow` **takes** the array by value. DuckDB sets
-  `arrow_array->release = nullptr` before the conversion loop body — so it claims
-  the array even when the conversion then fails. The by-value binding is still
-  dropped on the way out, which releases the array in the one case where DuckDB
-  does *not* claim it (a zero-column schema, where the loop never runs).
+- `data_chunk_from_arrow` **takes** the array by value. Before DuckDB
+  clears the release callback, Rust releases the record on return. This
+  includes preflight failures, native shape rejection before transfer and
+  zero-column schemas on hosts before 2.0. Once DuckDB clears the callback,
+  it alone releases the array, even when conversion subsequently fails.
 
-The resulting chunk keeps the Arrow buffers alive, so most columns share the
-data rather than copy it. Dictionary-encoded columns are the exception: the
-wrapper copies them into flat vectors.
+The resulting chunk shares most buffers. The wrapper copies dictionary and
+null-type columns into flat vectors for direct reads.
 
-## What the wrapper refuses that DuckDB would not
+## Shape checks before import
 
-`duckdb_data_chunk_from_arrow` indexes `arrow_array->children[i]` once per column
-in the converted schema with no bounds check, dereferences each child without a
-null check, reads `offset + length` rows from each child without comparing its
-length, and dereferences an array without checking whether it was already
-released. Those are segfaults or out-of-bounds reads, not errors.
-`data_chunk_from_arrow` checks them first — which is why `ArrowConvertedSchema`
-remembers the column count of the schema it was built from — and returns an
-`InvalidInput` error instead.
+For portability, use zero parent offset and exactly as many rows in each
+child as in the parent. With one INTEGER child these are the observed results.
+
+| Parent / child rows | DuckDB 1.5.6 | DuckDB 2.0.1 |
+|---|---|---|
+| 3 / 2 | Rust rejects before import | Rust rejects before import |
+| 3 / 3 or 4 / 4 | All rows | All rows |
+| 3 / 4 | First three rows | Engine rejects before transfer |
+
+A child offset selects the first value and validity bit for this INTEGER
+column. A parent offset is refused. The wrapper also checks for a released
+record, missing children and mismatched column counts before the engine can
+dereference the child pointers. Older hosts can read past the end otherwise.
 
 It also refuses a **zero-row** array. DuckDB passes `arrow_array->length`
 through as the chunk's capacity, and a capacity of zero trips a
@@ -189,7 +193,9 @@ Arrays that `data_chunk_to_arrow` produced, paired with the schema they were
 produced with, never take these shapes. Arrays from other producers can: one
 that slices a nested array without copying it may leave offsets below the top
 level. Copying the slice before export avoids them. Every error DuckDB
-reports from the conversion arrives as `InvalidInput`.
+reports from the conversion arrives as `InvalidInput`. Display decodes DuckDB
+exception JSON and leaves plain text intact. Use `ErrorData::message()` before
+converting the error to retrieve the original text, including metadata.
 
 ## Round trips are not always exact
 

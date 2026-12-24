@@ -213,15 +213,18 @@ pub unsafe fn schema_from_arrow(
 ///
 /// # Why `array` is taken by value
 ///
-/// `DuckDB` claims the array: it copies the record into the chunk's owned data
-/// and then sets `arrow_array->release = nullptr` — *before* the conversion
-/// loop body, so the transfer happens on the error path too. Taking it by value
-/// makes that visible in the signature, and the by-value binding is dropped on
-/// the way out, which releases the array in the one case where `DuckDB` before
-/// 2.0.0 does not claim it (a zero-column converted schema, where the loop
-/// never runs). `DuckDB` 2.0.0 claims it before the loop, so it releases that
-/// array itself; the binding's `Drop` then finds `release` null and does
-/// nothing.
+/// The caller moves the array into this function even on failure. Until
+/// `DuckDB` copies the record and clears its release callback, the Rust
+/// binding owns it and releases it on return. This includes preflight failures,
+/// native shape rejection before transfer, and a zero-column schema before
+/// 2.0.0. After transfer only the engine releases it, even on conversion error.
+/// Version 1.5.6 transfers during the first iteration, 2.0.x before the loop.
+///
+/// For portable batches use a zero parent offset and exactly the parent
+/// length for each child. Short children are refused here. With a longer
+/// INTEGER child, 1.5.6 imports the parent-length prefix. Version 2.0.1
+/// checks equality before transfer and rejects the batch. The native error
+/// remains available via [`ErrorData::message`], including exception JSON.
 ///
 /// The resulting chunk keeps the Arrow buffers alive, so the data is shared, not
 /// copied — with two exceptions, which are copied so that the chunk is flat

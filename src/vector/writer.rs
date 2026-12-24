@@ -117,7 +117,7 @@ impl VectorWriter {
     ///
     /// # Safety
     ///
-    /// `vector` must be a valid `DuckDB` output vector obtained in a `finalize`
+    /// `vector` must be a valid, flat `DuckDB` output vector obtained in a `finalize`
     /// callback. The vector must not be destroyed while this writer is live.
     pub unsafe fn new(vector: duckdb_vector) -> Self {
         // SAFETY: Caller guarantees vector is valid.
@@ -138,7 +138,7 @@ impl VectorWriter {
     ///
     /// # Safety
     ///
-    /// `vector` must be a valid, writable `duckdb_vector`. The vector must not be
+    /// `vector` must be a flat, writable `duckdb_vector`. The vector must not be
     /// destroyed while this writer is live. If `vector` lies inside the child
     /// of a `LIST` or `MAP` vector — is that child, or a STRUCT field or ARRAY
     /// element vector below it with no other `LIST` or `MAP` in between — the
@@ -639,22 +639,25 @@ impl VectorWriter {
     ///
     /// # Errors
     ///
-    /// Returns an error if `bytes` is empty (a 0-byte `BIGNUM` throws/aborts on
-    /// render) or exceeds [`MAX_STRING_LEN`][crate::vector::string::MAX_STRING_LEN].
+    /// Rejects malformed encodings before writing. A positive value has a
+    /// three-byte big-endian header with bit 23 set and the magnitude length
+    /// in the low 23 bits, followed by that many big-endian bytes. Zero is
+    /// `[0x80, 0, 1, 0]`. Leading zero bytes and negative zero are invalid.
+    /// Negative values complement every byte of the positive encoding.
+    /// The string storage length limit alone cannot validate this layout.
     ///
     /// # Safety
     ///
     /// - `idx` must be within the vector's capacity.
-    /// - The vector must have `BIGNUM` (`VARINT`) type and `bytes` must follow
-    ///   `DuckDB`'s encoded `BIGNUM` format.
+    /// - The vector must have `BIGNUM` (`VARINT`) type.
     pub unsafe fn try_write_bignum(
         &mut self,
         idx: usize,
         bytes: &[u8],
     ) -> Result<(), ExtensionError> {
-        if bytes.is_empty() {
+        if !canonical_bignum(bytes) {
             return Err(ExtensionError::new(
-                "write_bignum: BIGNUM payload must not be empty",
+                "write_bignum: expected a three-byte header and a canonical BIGNUM magnitude",
             ));
         }
         // SAFETY: BIGNUM stores its encoded payload in `duckdb_string_t`.
@@ -702,6 +705,12 @@ impl VectorWriter {
     ///   (which can violate `align_of::<i128>() == 16` and swaps halves on
     ///   big-endian targets); use [`write_i128`][Self::write_i128] /
     ///   [`write_u128`][Self::write_u128] instead.
+    /// - Every slot, including NULL rows, must already contain an initialized,
+    ///   valid `T` before forming the slice. `Copy` and matching layout alone
+    ///   are insufficient. Initialize fresh output with individual writes.
+    /// - The slice must fit within one allocation and `isize::MAX` bytes.
+    ///   Do not access the buffer through other handles or reallocate it
+    ///   while the slice lives. Mutating data does not update validity.
     /// - `len` must not exceed the vector's capacity.
     #[inline]
     pub unsafe fn as_mut_slice<T: Copy>(&mut self, len: usize) -> &mut [T] {
@@ -1174,6 +1183,17 @@ impl VectorWriter {
     }
 }
 
+/// Mirrors `Bignum::Verify` and `Bignum::SetHeader` in `DuckDB`'s `bignum.cpp`.
+const fn canonical_bignum(bytes: &[u8]) -> bool {
+    let [hi, mid, lo, first, ..] = *bytes else {
+        return false;
+    };
+    let negative = hi & 0x80 == 0;
+    let mask = if negative { 0xff } else { 0 };
+    let count = u32::from_be_bytes([0, (hi ^ mask) & 0x7f, mid ^ mask, lo ^ mask]);
+    count as usize == bytes.len() - 3 && (first != mask || (!negative && count == 1))
+}
+
 /// `DuckDB`'s `Bit::Finalize` sets the unused leading bits to one.
 fn canonical_bit(bytes: &[u8]) -> bool {
     matches!(bytes, [padding, first, ..] if *padding <= 7 && first.leading_ones() >= u32::from(*padding))
@@ -1184,6 +1204,35 @@ mod tests {
     // Functional tests for VectorWriter require a live DuckDB instance and are
     // located in tests/integration_test.rs. Unit tests here verify the struct
     // layout and any pure-Rust logic.
+
+    #[test]
+    fn bignum_header_and_magnitude_agree() {
+        use super::canonical_bignum;
+        for bad in [
+            &[][..],
+            &[0x80, 0, 1],
+            &[0x80, 0, 0, 1],
+            &[0x80, 0, 2, 1],
+            &[0x80, 0, 1, 1, 0],
+            &[0x80, 0, 2, 0, 1],
+            &[0x7f, 0xff, 0xfe, 0xff],
+            &[0x7f, 0xff, 0xfd, 0xff, 1],
+            &[0x81, 0, 1, 1],
+            &[0x80, 1, 1, 1],
+        ] {
+            assert!(!canonical_bignum(bad), "{bad:?}");
+        }
+        assert!(canonical_bignum(&[0x80, 0, 1, 0]));
+        for count in [1_u32, 2, 255, 256, 65_536] {
+            let mut bytes = (count | 0x80_0000).to_be_bytes()[1..].to_vec();
+            bytes.resize(3 + count as usize, 1);
+            assert!(canonical_bignum(&bytes));
+            for b in &mut bytes {
+                *b = !*b;
+            }
+            assert!(canonical_bignum(&bytes));
+        }
+    }
 
     #[test]
     fn canonical_bit_requires_data_and_one_filled_padding() {

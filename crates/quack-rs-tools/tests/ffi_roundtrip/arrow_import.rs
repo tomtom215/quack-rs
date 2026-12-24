@@ -61,7 +61,7 @@ fn parent(
 /// allocations it points into.
 struct IntChild {
     raw: Box<RawArrowArray>,
-    _buffers: Box<[*const c_void; 2]>,
+    buffers: Box<[*const c_void; 2]>,
     data: Box<[i32]>,
 }
 
@@ -80,11 +80,7 @@ fn int_child(length: i64, data_len: usize) -> IntChild {
         release: Some(release_nothing),
         private_data: ptr::null_mut(),
     });
-    IntChild {
-        raw,
-        _buffers: buffers,
-        data,
-    }
+    IntChild { raw, buffers, data }
 }
 
 /// Converts a one-column `INTEGER` schema on `con`.
@@ -675,4 +671,116 @@ fn append_default_to_chunk_refuses_an_arrow_chunk_over_read_only_memory() {
     appender.close().expect("close");
     // SAFETY: the chunk that referenced the page is gone.
     unsafe { munmap(page, PAGE) };
+}
+
+#[test]
+fn import_shapes_release_once() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let fx = Fixture::open();
+    // SAFETY: the fixture outlives this connection.
+    let con = unsafe { OwnedConnection::open(fx.db()) }.unwrap();
+    let converted = integer_schema(&con);
+    for (rows, len, offset) in [(3, 2, 0), (3, 3, 0), (3, 4, 0), (4, 4, 0), (3, 4, 1)] {
+        let releases = AtomicUsize::new(0);
+        let valid = [0xfb_u8; 64];
+        let mut child = int_child(len, 64);
+        child.data[1..5].copy_from_slice(&[10, 20, 30, 40]);
+        child.buffers[0] = valid.as_ptr().cast();
+        child.raw.offset = 1;
+        child.raw.null_count = 1;
+        let mut kids = [ptr::from_mut(&mut *child.raw)];
+        let (mut raw, _buffers) = parent(rows, 1, kids.as_mut_ptr());
+        raw.offset = offset;
+        raw.private_data = ptr::from_ref(&releases).cast_mut().cast();
+        raw.release = Some(count_release);
+        // SAFETY: the counter and padded child buffers outlive the array and chunk.
+        let array = unsafe { ArrowArray::from_raw(raw) };
+        // SAFETY: schema from this live connection, with a single INTEGER.
+        let result = unsafe { data_chunk_from_arrow(con.as_raw(), array, &converted) };
+        let native_rejection = offset == 0 && len > rows && fx.engine_version_tuple() >= (2, 0, 1);
+        assert_eq!(
+            result.is_ok(),
+            offset == 0 && len >= rows && !native_rejection,
+            "{rows}/{len}/{offset}"
+        );
+        match result {
+            Ok(chunk) => {
+                assert_eq!(releases.load(Ordering::SeqCst), 0);
+                assert_eq!(chunk.size(), usize::try_from(rows).unwrap());
+                // SAFETY: one flat INTEGER column, only valid in-bounds values read.
+                unsafe {
+                    let reader = chunk.reader(0);
+                    for row in 0..chunk.size() {
+                        assert_eq!(reader.is_valid(row), row != 1);
+                        if row != 1 {
+                            assert_eq!(reader.read_i32(row), child.data[1 + row]);
+                        }
+                    }
+                }
+            }
+            Err(err) => {
+                assert_eq!(err.error_type(), DuckDbErrorType::InvalidInput);
+                let raw = err.message().unwrap();
+                let displayed = err.to_string();
+                if native_rejection {
+                    assert!(raw.contains("exception_message"), "{raw}");
+                    assert!(
+                        displayed.contains("child length does not match"),
+                        "{displayed}"
+                    );
+                    assert!(!displayed.contains("exception_message"));
+                    assert!(err
+                        .into_extension_error()
+                        .as_str()
+                        .starts_with("Invalid Input: Arrow array child length"));
+                } else {
+                    assert!(
+                        raw.contains(if offset == 0 { "needs 3" } else { "offset 1" }),
+                        "{raw}"
+                    );
+                    assert!(displayed.ends_with(&raw));
+                }
+            }
+        }
+        assert_eq!(releases.load(Ordering::SeqCst), 1);
+    }
+}
+
+/// Inspect the callback before Rust drops the rejected record. The total
+/// count alone cannot distinguish the native and caller-owned paths.
+#[test]
+fn native_shape_check_leaves_release_with_caller() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let fx = Fixture::open();
+    if fx.engine_version_tuple() < (2, 0, 1) {
+        return;
+    }
+    // SAFETY: the fixture outlives the connection.
+    let con = unsafe { OwnedConnection::open(fx.db()) }.unwrap();
+    let converted = integer_schema(&con);
+    let releases = AtomicUsize::new(0);
+    let mut child = int_child(4, 64);
+    let mut kids = [ptr::from_mut(&mut *child.raw)];
+    let (mut raw, _buffers) = parent(3, 1, kids.as_mut_ptr());
+    raw.private_data = ptr::from_ref(&releases).cast_mut().cast();
+    raw.release = Some(count_release);
+    // SAFETY: the padded child and release counter outlive the record.
+    let mut array = unsafe { ArrowArray::from_raw(raw) };
+    let mut chunk = ptr::null_mut();
+    // SAFETY: a valid Arrow prefix, matching schema and live connection.
+    // The return value is an owned error handle or null.
+    let err = unsafe {
+        quack_rs::error_data::ErrorData::from_raw(libduckdb_sys::duckdb_data_chunk_from_arrow(
+            con.as_raw(),
+            array.as_mut_ptr(),
+            converted.as_raw(),
+            &raw mut chunk,
+        ))
+    };
+    assert!(err.has_error());
+    assert!(chunk.is_null());
+    assert!(!array.is_released());
+    assert_eq!(releases.load(Ordering::SeqCst), 0);
+    drop(array);
+    assert_eq!(releases.load(Ordering::SeqCst), 1);
 }
