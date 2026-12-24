@@ -1,20 +1,14 @@
 # SPDX-License-Identifier: MIT
 # Copyright 2026 Tom F.
 #
-# Weekly AddressSanitizer + UndefinedBehaviorSanitizer sweep against a
-# source-built DuckDB compiled WITHOUT jemalloc (QRS-020).
-#
-# The PR `asan` job in ci.yml links the prebuilt release `libduckdb.so`, which
-# allocates DuckDB vector data buffers and LIST child arrays from its own
-# bundled jemalloc arena — invisible to ASan/LSan. Building DuckDB from source
-# with jemalloc disabled routes every vector buffer allocation through the
-# system allocator intercepted by ASan/UBSan so out-of-bounds writes, UAFs, and
-# leaks in DuckDB-owned vector memory are caught.
+# Nightly rustc instruments the test target. The locked cc crate forwards
+# CARGO_CFG_SANITIZE to the shim and bundled DuckDB on Linux. Verify both
+# compiler commands and the linked runtime. No UBSan or allocator guarantee.
 #
 # Kept in its own workflow (rather than a conditional job in ci.yml) so `ci-ok`
 # never sees a skipped job on pull requests.
 
-name: ASan + UBSan (source-built DuckDB, no jemalloc)
+name: ASan + LSan (source-built DuckDB)
 
 on:
   schedule:
@@ -37,18 +31,16 @@ env:
 
 jobs:
   asan-source:
-    name: ASan + UBSan (source-built DuckDB, no jemalloc)
+    name: ASan + LSan (source-built DuckDB)
     runs-on: ubuntu-24.04
     timeout-minutes: 150
     env:
       RUSTFLAGS: "-Zsanitizer=address"
       CFLAGS: "-fno-omit-frame-pointer"
       CXXFLAGS: "-fno-omit-frame-pointer"
-      # Disable DuckDB's bundled jemalloc so vector/LIST/string buffers use
-      # malloc/free and are tracked by ASan/LSan.
-      DUCKDB_NO_JEMALLOC: "1"
-      DUCKDB_BUILD_DISABLE_JEMALLOC: "1"
-      CMAKE_ARGS: "-DSKIP_EXTENSIONS=jemalloc -DENABLE_EXTENSION_AUTOLOADING=0"
+      CC_ENABLE_DEBUG_OUTPUT: "1"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
       ASAN_OPTIONS: "detect_leaks=1:detect_stack_use_after_return=1:strict_string_checks=1"
       LSAN_OPTIONS: "suppressions=${{ github.workspace }}/lsan-suppressions.txt:print_suppressions=0:malloc_context_size=30"
     steps:
@@ -63,8 +55,22 @@ jobs:
         with:
           cache-targets: false
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: Run ffi_roundtrip under ASan + LSan against source-built DuckDB
+      - name: Verify compiler flags and linked ASan and LSan runtime
         run: |
           set -euo pipefail
-          cargo +nightly test -p quack-rs-tools -Zbuild-std --target x86_64-unknown-linux-gnu \
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/source-asan"
+          echo "CARGO_TARGET_DIR=$CARGO_TARGET_DIR" >> "$GITHUB_ENV"
+          log="$RUNNER_TEMP/source-asan.log"
+          cargo +nightly test --locked -vv --color never --no-run -p quack-rs-tools \
+            -Zbuild-std --target x86_64-unknown-linux-gnu \
+            --features bundled-test,duckdb-2-0 --test ffi_roundtrip >"$log" 2>&1 || {
+              tail -100 "$log"
+              exit 1
+            }
+          binary=$(find "$CARGO_TARGET_DIR/x86_64-unknown-linux-gnu/debug/deps" -type f \
+            -name 'ffi_roundtrip-*' -executable)
+          python3 scripts/check-source-asan.py "$log" "$binary" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Run ffi_roundtrip under ASan + LSan against source-built DuckDB
+        run: |
+          cargo +nightly test --locked -p quack-rs-tools -Zbuild-std --target x86_64-unknown-linux-gnu \
             --features bundled-test,duckdb-2-0 --test ffi_roundtrip

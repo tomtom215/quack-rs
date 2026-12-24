@@ -351,9 +351,15 @@ DuckDB allocates through C++ `new` and `malloc`, which includes validity masks
 handles, so LeakSanitizer still sees a handle that is never destroyed. A clean
 sanitizer or valgrind run therefore says nothing about the pointer arithmetic
 into vector buffers; the end-to-end tests' answers, and Miri for the pure-Rust
-paths, are what cover it. A sanitizer run against a DuckDB built from source
-without jemalloc would close the gap; none is set up (CI compiles DuckDB from
-source in `test-bundled` but does not sanitize that build).
+paths, are what cover it.
+
+The separate weekly `asan-source.yml` job builds DuckDB from source on Linux.
+Nightly Rust enables AddressSanitizer with leak detection. The locked `cc`
+crate forwards the address flag to the C dispatch shim and DuckDB C++ code.
+The job checks verbose compiler output and the test binary's ASan and LSan
+symbols before running the live suite. Frame pointers help diagnostics.
+They do not enable instrumentation. The bundled build uses `cc` rather than
+CMake. This job makes no UBSan, allocator or complete buffer coverage claim.
 
 ### Property-based tests
 
