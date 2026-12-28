@@ -243,9 +243,11 @@ and generate a destructor that contains a panic in `T::drop`, so no `Box::into_r
 that changes needs a `Mutex` or atomics inside `T`. A read returns `None` when nothing was
 set or when the value has another type, instead of reinterpreting memory. The readers are
 `unsafe` only because they cannot tell a typed value from one set through the raw
-`set_bind_data` or `set_global_state`: use one form per slot. `FileHandle` is `Send` (not
-`Sync`) from 0.20.0, so a file opened in global init can be kept in the global state inside
-a `Mutex`.
+`set_bind_data` or `set_global_state`: use one form per slot. Because `FileHandle` is
+neither `Send` nor `Sync` (remote VFS handles may reference the `!Send` `ClientContext`),
+keeping an open handle in global state requires wrapping `FileHandle<'static>` in a
+newtype with an explicit `unsafe impl Send` inside a `Mutex` — see the
+`FileHandle` rustdoc for the pattern.
 
 ## Callback signatures
 

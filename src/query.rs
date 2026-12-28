@@ -337,10 +337,9 @@ pub(crate) unsafe fn query_one_borrowing<'con>(
         unsafe { duckdb_destroy_prepare(&raw mut statement) };
         return Err(ExtensionError::new(message));
     }
-    let stmt: PreparedStatement<'con> = PreparedStatement {
-        statement,
-        _con: core::marker::PhantomData,
-    };
+    let stmt: PreparedStatement<'con> =
+        // SAFETY: `prep_rc == DuckDBSuccess && !statement.is_null()`.
+        unsafe { PreparedStatement::from_valid_raw(statement) };
     stmt.execute()
 }
 
@@ -392,7 +391,30 @@ fn no_error_message(api_func: &str) -> String {
 /// [`prepare`] returns `PreparedStatement<'static>`.
 pub struct PreparedStatement<'con> {
     statement: duckdb_prepared_statement,
+    /// Cached `duckdb_nparams` value; `usize::MAX` means not yet queried (only
+    /// when constructed via `const unsafe fn from_raw`).
+    param_count: core::cell::Cell<usize>,
     _con: core::marker::PhantomData<&'con OwnedConnection>,
+}
+
+impl PreparedStatement<'_> {
+    /// Wraps a freshly prepared non-null `duckdb_prepared_statement`, caching
+    /// its immutable parameter count once (`PERF-06`).
+    ///
+    /// # Safety
+    ///
+    /// `statement` must be a valid, non-null prepared statement owned by the
+    /// caller.
+    unsafe fn from_valid_raw(statement: duckdb_prepared_statement) -> Self {
+        // SAFETY: `statement` is a valid non-null prepared statement.
+        let param_count =
+            usize::try_from(unsafe { libduckdb_sys::duckdb_nparams(statement) }).unwrap_or(0);
+        Self {
+            statement,
+            param_count: core::cell::Cell::new(param_count),
+            _con: core::marker::PhantomData,
+        }
+    }
 }
 
 /// Prepares `sql` on `con`.
@@ -430,18 +452,20 @@ pub(crate) unsafe fn prepare_borrowing<'con>(
     let mut statement: duckdb_prepared_statement = std::ptr::null_mut();
     // SAFETY: `con` is valid per the caller's contract; `c_sql` outlives the call.
     let state = unsafe { duckdb_prepare(con, c_sql.as_ptr(), &raw mut statement) };
-    if state == DuckDBSuccess {
-        return Ok(PreparedStatement {
-            statement,
-            _con: core::marker::PhantomData,
-        });
+    if state == DuckDBSuccess && !statement.is_null() {
+        // SAFETY: `state == DuckDBSuccess && !statement.is_null()`.
+        return Ok(unsafe { PreparedStatement::from_valid_raw(statement) });
     }
-    // SAFETY: on failure DuckDB still allocates the statement so the error is
-    // readable; it must be destroyed either way. (Except after an allocation
-    // failure, which can leave a freed statement here: upstream item 36.)
-    let message = unsafe { c_str_error_to_owned(duckdb_prepare_error(statement)) }
-        .unwrap_or_else(|| String::from("prepare failed without an error message"));
-    // SAFETY: destroyed exactly once, here, on the error path.
+    let message = if statement.is_null() {
+        None
+    } else {
+        // SAFETY: on failure DuckDB still allocates the statement so the error is
+        // readable; it must be destroyed either way. (Except after an allocation
+        // failure, which can leave a freed statement here: upstream item 36.)
+        unsafe { c_str_error_to_owned(duckdb_prepare_error(statement)) }
+    }
+    .unwrap_or_else(|| String::from("prepare failed without an error message"));
+    // SAFETY: destroyed exactly once, here, on the error path (no-op if null).
     unsafe { duckdb_destroy_prepare(&raw mut statement) };
     Err(ExtensionError::new(message))
 }

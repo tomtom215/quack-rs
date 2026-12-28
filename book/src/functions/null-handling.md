@@ -85,7 +85,7 @@ Against DuckDB 1.5.4, a function that unconditionally writes `999` returns:
 | NULL | **999** ← not NULL |
 | 3 | 999 |
 
-quack-rs pins this behaviour in `tests/ffi_roundtrip.rs`, so a future DuckDB that
+quack-rs pins this behaviour in `crates/quack-rs-tools/tests/ffi_roundtrip.rs`, so a future DuckDB that
 starts propagating will show up as a test failure rather than as a surprise.
 
 ---

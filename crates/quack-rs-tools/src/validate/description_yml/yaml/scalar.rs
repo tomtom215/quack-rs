@@ -28,7 +28,7 @@ impl<'a> Segs<'_, 'a> {
         if i == 0 {
             Some(self.first)
         } else {
-            self.more.get(i - 1).map(|l| (l.number, l.text))
+            self.more.get(i - 1).map(|l| (l.number, &l.raw[l.indent..]))
         }
     }
 
@@ -168,6 +168,7 @@ pub(super) fn plain_scalar(
     first: &str,
     children: &[Line<'_>],
     line: usize,
+    record_plain: Option<&mut Vec<String>>,
 ) -> Result<Value, String> {
     check_plain_start(first, line)?;
     let (head, comment) = split_comment(first);
@@ -219,6 +220,9 @@ pub(super) fn plain_scalar(
         value.push_str(text.trim_end_matches(' '));
     }
     check_timestamp(&value, line)?;
+    if let Some(recorded) = record_plain {
+        recorded.push(value.clone());
+    }
     Ok(match value.as_str() {
         "~" | "null" | "Null" | "NULL" => Value::Null,
         _ => Value::Scalar(value),

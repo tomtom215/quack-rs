@@ -42,8 +42,13 @@ pub(super) fn check_plain_key(
     check_timestamp(key, line)
 }
 
-/// Splits a mapping entry into its key and the text after the `:`.
-fn mapping_key<'a>(line: &Line<'a>, path: &str, mode: Mode) -> Result<(String, &'a str), String> {
+/// Splits a mapping entry into its key, the text after the `:`, and whether
+/// the key was plain (unquoted) rather than quoted.
+fn mapping_key<'a>(
+    line: &Line<'a>,
+    path: &str,
+    mode: Mode,
+) -> Result<(String, &'a str, bool), String> {
     let text = line.text;
     if text == "?" || text.starts_with("? ") {
         return Err(format!(
@@ -53,7 +58,7 @@ fn mapping_key<'a>(line: &Line<'a>, path: &str, mode: Mode) -> Result<(String, &
     }
     if starts_quoted(text) && mode == Mode::Check {
         if let Some((key, rest)) = quoted_key(text, line.number)? {
-            return Ok((key, rest));
+            return Ok((key, rest, false));
         }
     }
     let (key, rest) = split_key(text).ok_or_else(|| {
@@ -63,7 +68,7 @@ fn mapping_key<'a>(line: &Line<'a>, path: &str, mode: Mode) -> Result<(String, &
         )
     })?;
     check_plain_key(text, key, rest, line.number)?;
-    Ok((key.to_string(), rest))
+    Ok((key.to_string(), rest, true))
 }
 
 /// A quoted key — `"a b": value` — decoded, with the text after its `:`, or
@@ -163,7 +168,7 @@ pub(super) fn parse_mapping(
         if line.text.starts_with('\t') {
             return Err(tab_error(line.number));
         }
-        let (key, rest) = mapping_key(&line, path, mode)?;
+        let (key, rest, key_is_plain) = mapping_key(&line, path, mode)?;
         if mode == Mode::Read {
             if let Some(&first) = first_lines.get(&key) {
                 return Err(format!(
@@ -172,9 +177,13 @@ pub(super) fn parse_mapping(
                 ));
             }
             first_lines.insert(key.clone(), line.number);
+            doc.read_plain_items.clear();
         }
+        let rest_offset = line.text.len() - rest.len();
+        let raw_rest = &line.raw[(line.indent + rest_offset).min(line.raw.len())..];
         let value = ValueAt {
             rest,
+            raw_rest,
             lines: &lines[after..],
             parent_indent: field_indent,
             line: line.number,
@@ -182,17 +191,23 @@ pub(super) fn parse_mapping(
         };
         let child_path = format!("{path}.{key}");
         let (parsed, used) = parse_value(&value, &child_path, mode, doc, depth + 1)?;
-        if key == "<<" && matches!(parsed, Value::Scalar(_) | Value::Null) {
+        if key_is_plain && key == "<<" && !super::is_mergeable(&parsed) {
             return Err(format!(
                 "line {}: a `<<` merge key needs a mapping (or a list of them); PyYAML refuses \
-                 a scalar",
+                 this value",
                 line.number
             ));
         }
+        let plain_items = if mode == Mode::Read {
+            std::mem::take(&mut doc.read_plain_items)
+        } else {
+            Vec::new()
+        };
         entries.push(Entry {
             key,
             line: line.number,
             plain: is_plain(rest, &lines[after..after + used]),
+            plain_items,
             value: parsed,
         });
         i = after + used;
@@ -267,8 +282,11 @@ pub(super) fn parse_seq(
             let (_, used) = parse_mapping(nested, path, Mode::Check, doc, depth + 1)?;
             (Value::Mapping, used)
         } else {
+            let item_offset = line.text.len() - item.len();
+            let raw_rest = &line.raw[(line.indent + item_offset).min(line.raw.len())..];
             let value = ValueAt {
                 rest: item,
+                raw_rest,
                 lines: rest,
                 parent_indent: seq_indent,
                 line: line.number,

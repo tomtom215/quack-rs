@@ -1,10 +1,12 @@
 # SPDX-License-Identifier: MIT
 [workspace]
+resolver = "3"
 
 [package]
 name = "registrar-client"
 version = "0.0.0"
 edition = "2021"
+rust-version = "1.88.0"
 publish = false
 
 [dependencies]

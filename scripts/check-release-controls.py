@@ -66,9 +66,17 @@ def main():
             re.fullmatch(r"[0-9a-f]{40}", x or "") for x in [args.tag_object, args.commit]):
         parser.error("provide both full tag-object and commit SHAs")
 
+    token = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
+
     def get(path):
         url = f"https://api.github.com/repos/{args.repo}/{path}"
-        req = urllib.request.Request(url, headers={"User-Agent": "quack-rs release verification"})
+        headers = {
+            "User-Agent": "quack-rs release verification",
+            "Accept": "application/vnd.github+json",
+        }
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
+        req = urllib.request.Request(url, headers=headers)
         with urllib.request.urlopen(req, timeout=20) as response:
             return json.load(response)
 

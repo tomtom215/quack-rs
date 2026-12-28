@@ -6369,3 +6369,6 @@ mod log_storage_and_config_logical;
 #[cfg(panic = "unwind")]
 #[path = "ffi_roundtrip/callback_lifetimes.rs"]
 mod callback_lifetimes;
+
+#[path = "ffi_roundtrip/audit_remediation.rs"]
+mod audit_remediation;

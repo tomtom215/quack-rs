@@ -722,8 +722,17 @@ impl VectorReader {
     /// - The column must be a flat vector whose physical element layout matches
     ///   `T` (e.g., `i32` for `INTEGER`, `i64` for `BIGINT`, `f64` for
     ///   `DOUBLE`) and is aligned to `align_of::<T>()`.
+    /// - **Every slot `0..self.row_count()` — including NULL rows — must
+    ///   contain initialized bytes representing a valid `T`.** `DuckDB` does
+    ///   not guarantee that NULL data slots are initialized, and forming `&[T]`
+    ///   over uninitialized memory is immediate Undefined Behavior in Rust even
+    ///   for integer `T: Copy`. When [`all_valid`][Self::all_valid] is `false`
+    ///   and NULL slots are not known to be initialized, use
+    ///   [`as_slice_uninit`][Self::as_slice_uninit] and call `assume_init_read`
+    ///   only on valid rows.
     /// - Reading `bool` via `as_slice::<bool>` is **unsound** (Pitfall L5:
-    ///   `DuckDB` may store non-0/1 bytes); read `as_slice::<u8>` instead.
+    ///   `DuckDB` may store non-0/1 bytes); read `as_slice::<u8>` (or
+    ///   `as_slice_uninit::<u8>`) instead.
     /// - Do **not** use `i128` or `u128` (`HUGEINT` / `UHUGEINT` / `UUID`):
     ///   `DuckDB` stores 128-bit integers as 8-byte-aligned `{ lower: u64, upper: i64/u64 }`
     ///   (which can violate `align_of::<i128>() == 16` and swaps halves on
@@ -740,7 +749,41 @@ impl VectorReader {
             "VectorReader::as_slice: vector data buffer is not aligned for T"
         );
         // SAFETY: `ptr` is non-null, aligned, and readable for `self.row_count`
-        // elements of `T` per caller's contract.
+        // initialized elements of `T` per caller's contract.
+        unsafe { core::slice::from_raw_parts(ptr, self.row_count) }
+    }
+
+    /// Returns a bulk slice over the vector's flat data buffer as
+    /// [`core::mem::MaybeUninit<T>`] for all `self.row_count()` rows.
+    ///
+    /// Unlike [`as_slice`][Self::as_slice], this is sound even when the vector
+    /// contains NULL rows whose underlying data slots `DuckDB` left
+    /// uninitialized: check [`is_valid`][Self::is_valid] (or
+    /// [`validity_words`][Self::validity_words]) before calling
+    /// `slot.assume_init()`.
+    ///
+    /// # Safety
+    ///
+    /// - The column must be a flat vector whose physical element layout matches
+    ///   `T` and is aligned to `align_of::<T>()`.
+    /// - The underlying vector must remain valid for the lifetime of the
+    ///   returned slice.
+    /// - Do **not** use `i128` or `u128` (`HUGEINT` / `UHUGEINT` / `UUID`) for
+    ///   the alignment and endianness reasons documented on
+    ///   [`as_slice`][Self::as_slice].
+    #[inline]
+    pub unsafe fn as_slice_uninit<T: Copy>(&self) -> &[core::mem::MaybeUninit<T>] {
+        if self.row_count == 0 || self.data.is_null() {
+            return &[];
+        }
+        let ptr = self.data.cast::<core::mem::MaybeUninit<T>>();
+        debug_assert!(
+            ptr.is_aligned(),
+            "VectorReader::as_slice_uninit: vector data buffer is not aligned for T"
+        );
+        // SAFETY: `ptr` is non-null, aligned, and points to `self.row_count`
+        // slots of `size_of::<T>()` bytes per caller's contract; `MaybeUninit<T>`
+        // permits uninitialized bytes in NULL slots.
         unsafe { core::slice::from_raw_parts(ptr, self.row_count) }
     }
 

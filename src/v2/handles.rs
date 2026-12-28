@@ -220,23 +220,23 @@ mod tests {
         _ctx: duckdb_v2_context_handle,
         out_factory: *mut duckdb_v2_factory_handle,
         _err: *mut duckdb_v2_error_info_handle,
-    ) -> DUCKDB_V2_ERROR {
+    ) -> u32 {
         if FAIL_CALL.with(Cell::get) {
-            return DUCKDB_V2_ERROR::DUCKDB_V2_ERROR_RESOURCE_CONNECTION;
+            return DUCKDB_V2_ERROR::DUCKDB_V2_ERROR_RESOURCE_CONNECTION.0;
         }
         unsafe { *out_factory = MOCK_FACTORY.with(Cell::get) };
-        DUCKDB_V2_ERROR::DUCKDB_V2_ERROR_NONE
+        DUCKDB_V2_ERROR::DUCKDB_V2_ERROR_NONE.0
     }
 
     unsafe extern "C" fn mock_lib_version(
         out_ver: *mut duckdb_v2_str,
         _err: *mut duckdb_v2_error_info_handle,
-    ) -> DUCKDB_V2_ERROR {
+    ) -> u32 {
         if FAIL_CALL.with(Cell::get) {
-            return DUCKDB_V2_ERROR::DUCKDB_V2_ERROR_API;
+            return DUCKDB_V2_ERROR::DUCKDB_V2_ERROR_API.0;
         }
         unsafe { *out_ver = v2_str_from_rust("v2.0.1") };
-        DUCKDB_V2_ERROR::DUCKDB_V2_ERROR_NONE
+        DUCKDB_V2_ERROR::DUCKDB_V2_ERROR_NONE.0
     }
 
     #[test]
@@ -265,11 +265,11 @@ mod tests {
             duckdb_v2_context_handle,
             *mut duckdb_v2_factory_handle,
             *mut duckdb_v2_error_info_handle,
-        ) -> DUCKDB_V2_ERROR = mock_get_factory;
+        ) -> u32 = mock_get_factory;
         let f_version: unsafe extern "C" fn(
             *mut duckdb_v2_str,
             *mut duckdb_v2_error_info_handle,
-        ) -> DUCKDB_V2_ERROR = mock_lib_version;
+        ) -> u32 = mock_lib_version;
         table[SLOT_CONTEXT_GET_FACTORY] = f_factory as *const ();
         table[SLOT_LIBRARY_VERSION] = f_version as *const ();
         let _guard = DispatchTestGuard::lock_and_install(&table);

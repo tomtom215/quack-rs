@@ -230,23 +230,20 @@ jobs:
             [ -n "$f" ] && ARGS+=(--file "$f")
           done
 
-          # Re-apply .cargo/mutants.toml `exclude_globs` as CLI `--exclude` flags.
-          # `--file` bypasses config excludes, so without this an edit to an
-          # excluded module (test helper / FFI wrapper) gets mutated and reports
-          # unkillable "missed" mutants. .cargo/mutants.toml stays the single source of
-          # truth; `--exclude` wins over `--file` for the same path.
+          # Re-apply .cargo/mutants.toml `exclude_globs` and `exclude_re` as CLI
+          # flags using Python's stdlib `tomllib` (avoiding brittle sed/grep on
+          # TOML arrays). `--file` bypasses config excludes, so without this an
+          # edit to an excluded module (test helper / FFI wrapper) gets mutated
+          # and reports unkillable "missed" mutants. `.cargo/mutants.toml` stays
+          # the single source of truth — including its surgical `ErrorData` FFI
+          # method exclusions (rather than a blanket `--exclude-re ErrorData`).
           while IFS= read -r glob; do
             [ -n "$glob" ] && ARGS+=(--exclude "$glob")
-          done < <(sed -n '/^exclude_globs = \[/,/^]/p' .cargo/mutants.toml | grep -oE '"[^"]+"' | tr -d '"')
+          done < <(python3 -c 'import tomllib; cfg = tomllib.load(open(".cargo/mutants.toml", "rb")); print("\n".join(cfg.get("exclude_globs", [])))')
 
-          # Same for `exclude_re`. cargo-mutants only *combines* a CLI
-          # `--exclude-re` with the config file from 27.0.0 onwards; before
-          # that the flag replaced the config list outright. This job passes
-          # one below, so re-applying the config entries here keeps
-          # .cargo/mutants.toml authoritative on either side of that change.
           while IFS= read -r re; do
             [ -n "$re" ] && ARGS+=(--exclude-re "$re")
-          done < <(sed -n '/^exclude_re = \[/,/^]/p' .cargo/mutants.toml | grep -oE '"[^"]+"' | tr -d '"')
+          done < <(python3 -c 'import tomllib; cfg = tomllib.load(open(".cargo/mutants.toml", "rb")); print("\n".join(cfg.get("exclude_re", [])))')
 
           # `--features duckdb-2-0,capi-v2-unstable` is explicit as well as in
           # .cargo/mutants.toml: until the config moved there (Sept 2026)
@@ -259,9 +256,6 @@ jobs:
           # Library and binary unit tests kill mutants with FAST, deterministic *unit*
           # tests: the bundled-DuckDB integration suite is slow, and run
           # per-mutant under --jobs its contention misclassifies caught mutants.
-          # `--exclude-re ErrorData` drops the error_data FFI methods (ErrorData /
-          # check_valid_utf8) that need a live runtime; the pure DuckDbErrorType
-          # logic stays mutation-tested.
           # `--output` names the PARENT directory: cargo-mutants writes its
           # results to `<output>/mutants.out/`. Passing `mutants.out` put them
           # in `mutants.out/mutants.out/`, where the report step below never
@@ -278,7 +272,6 @@ jobs:
             --workspace \
             --features duckdb-2-0,capi-v2-unstable,bundled-test-prebuilt \
             --cargo-arg=--lib --cargo-arg=--bins \
-            --exclude-re 'ErrorData' \
             --output . \
             --shard "${SHARD}/${SHARDS}" \
             --sharding round-robin \

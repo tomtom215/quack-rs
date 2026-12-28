@@ -66,7 +66,7 @@ fn next_steps(config: &ScaffoldConfig, dir: &Path, files: &[GeneratedFile]) -> S
                 .find_map(|l| l.trim().strip_prefix("branch = "))
         })
         .unwrap_or(quack_rs_tools::scaffold::DISTRIBUTION_CI_TOOLS_REF);
-    let abi = if config.use_unstable_c_api {
+    let abi = if config.use_unstable_c_api || config.use_c_api_v2 {
         "C_STRUCT_UNSTABLE"
     } else {
         "C_STRUCT"

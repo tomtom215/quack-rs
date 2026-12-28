@@ -82,6 +82,30 @@ impl Value {
         (!copy.is_sql_null() && copy.type_id() == Some(target)).then_some(copy)
     }
 
+    /// Whether this value's logical type has no user-defined alias.
+    ///
+    /// On `DuckDB` 1.x, `CAPIGetValue` calls non-`const` `DefaultTryCastAs`,
+    /// which only skips mutating `self` when `type_ == target_type` (including
+    /// equal alias). Checking that the alias is null guarantees same-type reads
+    /// never mutate `self` on 1.x without allocating.
+    fn has_no_alias(&self) -> bool {
+        // SAFETY: `self.raw` is a live non-null value; `duckdb_get_value_type`
+        // returns a borrowed logical type owned by `self`.
+        let ty = unsafe { libduckdb_sys::duckdb_get_value_type(self.raw) };
+        if ty.is_null() {
+            return false;
+        }
+        // SAFETY: `ty` is live; returns null when unaliased or a malloc'd C string.
+        let alias = unsafe { libduckdb_sys::duckdb_logical_type_get_alias(ty) };
+        if alias.is_null() {
+            true
+        } else {
+            // SAFETY: non-null string returned by `duckdb_logical_type_get_alias`.
+            unsafe { libduckdb_sys::duckdb_free(alias.cast()) };
+            false
+        }
+    }
+
     /// Runs a `DuckDB` scalar getter that casts to `target`, without its
     /// hazards (see the module docs).
     ///
@@ -90,7 +114,20 @@ impl Value {
     /// function whose target type is `target`, whose own cast is then a
     /// plain copy.
     fn read_cast<R>(&self, target: TypeId, read: impl FnOnce(duckdb_value) -> R) -> Option<R> {
-        let copy = self.checked_cast_copy(target)?;
+        let source = self.type_id()?;
+        if self.is_sql_null() || !is_scalar_cast_source(source) {
+            return None;
+        }
+        // Fast path (`PERF-04`): when the value already has the target type
+        // (and on 1.x carries no alias that `DefaultTryCastAs` would strip),
+        // `CAPIGetValue` performs a plain copy without casting, failing, or
+        // mutating `self`.
+        if source == target
+            && (super::temporal_checks::engine_is_2_0_or_later() || self.has_no_alias())
+        {
+            return Some(read(self.raw));
+        }
+        let copy = self.checked_cast_copy_from(source, target)?;
         let out = read(copy.raw);
         (copy.type_id() == Some(target)).then_some(out)
     }
@@ -108,21 +145,44 @@ impl Value {
         if self.is_sql_null() || !is_scalar_cast_source(source) {
             return None;
         }
-        // A temporal source whose own payload is out of range: `DuckDB`'s cast
-        // of it can overflow a signed multiply (`Timestamp::GetTime` on
-        // `i64::MIN`, reported by UBSan) or throw, and such values do reach a
-        // `Value` — `make_timestamp(-9223372036854775808)` is ordinary SQL. The
-        // same-type read `temporal_payload` makes comes back here with
-        // `source == target`, which skips this.
-        if source != target && !self.own_payload_in_range(source) {
-            return None;
-        }
-        // A pair `DuckDB` converts with a throwing loop or an overflowing
-        // multiply: check the payload first. `cast_guard(t, t)` is `None`, so
-        // the same-type read inside `timestamp_payload` does not come back here.
-        if let Some(guard) = cast_guard(source, target) {
-            if !guard.accepts(self.timestamp_payload(source)?) {
-                return None;
+        self.checked_cast_copy_from(source, target)
+    }
+
+    /// Implementation of [`checked_cast_copy`][Self::checked_cast_copy] once
+    /// `source`, non-nullness, and scalar-source eligibility are already known.
+    fn checked_cast_copy_from(&self, source: TypeId, target: TypeId) -> Option<Self> {
+        if source != target {
+            match source {
+                TypeId::Time
+                | TypeId::TimeNs
+                | TypeId::Timestamp
+                | TypeId::TimestampTz
+                | TypeId::TimestampS
+                | TypeId::TimestampMs
+                | TypeId::TimestampNs
+                | TypeId::TimestampTzNs => {
+                    // Fetch the temporal payload once and reuse it for both the
+                    // own-range check and any throwing-pair `cast_guard` (`PERF-04`).
+                    let payload = self.temporal_payload(source)?;
+                    if !temporal_in_range(source, payload) {
+                        return None;
+                    }
+                    if let Some(guard) = cast_guard(source, target) {
+                        if !guard.accepts(payload) {
+                            return None;
+                        }
+                    }
+                }
+                _ => {
+                    if !self.own_payload_in_range(source) {
+                        return None;
+                    }
+                    if let Some(guard) = cast_guard(source, target) {
+                        if !guard.accepts(self.timestamp_payload(source)?) {
+                            return None;
+                        }
+                    }
+                }
             }
         }
         // The cast happens here, reporting failure as `None`. The caller then
@@ -142,64 +202,36 @@ impl Value {
         // exactly the getter's type.
         match source {
             TypeId::Timestamp => {
-                // SAFETY: `read_cast` only calls this closure with `copy.raw`, a live
-                // non-null cast copy of a non-NULL scalar (it refuses null handles, SQL
-                // NULL and non-scalar types first), so `CAPIGetValue`'s unchecked
-                // `UnwrapValue` and `GetValue<T>` (duckdb_value-c.cpp) neither see null nor
-                // throw on NULL. This arm reads a `TIMESTAMP` at its own type, so
-                // `duckdb_get_timestamp`'s `DefaultTryCastAs` is a plain copy of the
-                // throwaway cast copy.
+                // SAFETY: `read_cast` only calls this closure with a live
+                // non-null handle of type `TIMESTAMP` (non-NULL scalar), so
+                // `CAPIGetValue`'s unchecked `UnwrapValue` and `GetValue<T>`
+                // neither see null nor throw on NULL, and `DefaultTryCastAs`
+                // is a plain copy.
                 self.read_cast(source, |v| unsafe { duckdb_get_timestamp(v) }.micros)
             }
             TypeId::TimestampTz => {
-                // SAFETY: `read_cast` only calls this closure with `copy.raw`, a live
-                // non-null cast copy of a non-NULL scalar (it refuses null handles, SQL
-                // NULL and non-scalar types first), so `CAPIGetValue`'s unchecked
-                // `UnwrapValue` and `GetValue<T>` (duckdb_value-c.cpp) neither see null nor
-                // throw on NULL. This arm reads a `TIMESTAMPTZ` at its own type, so
-                // `duckdb_get_timestamp_tz`'s `DefaultTryCastAs` is a plain copy of the
-                // throwaway cast copy.
+                // SAFETY: same as `Timestamp` arm above.
                 self.read_cast(source, |v| unsafe { duckdb_get_timestamp_tz(v) }.micros)
             }
             TypeId::TimestampS => {
-                // SAFETY: `read_cast` only calls this closure with `copy.raw`, a live
-                // non-null cast copy of a non-NULL scalar (it refuses null handles, SQL
-                // NULL and non-scalar types first), so `CAPIGetValue`'s unchecked
-                // `UnwrapValue` and `GetValue<T>` (duckdb_value-c.cpp) neither see null nor
-                // throw on NULL. This arm reads a `TIMESTAMP_S` at its own type, so
-                // `duckdb_get_timestamp_s`'s `DefaultTryCastAs` is a plain copy of the
-                // throwaway cast copy.
+                // SAFETY: same as `Timestamp` arm above.
                 self.read_cast(source, |v| unsafe { duckdb_get_timestamp_s(v) }.seconds)
             }
             TypeId::TimestampMs => {
-                // SAFETY: `read_cast` only calls this closure with `copy.raw`, a live
-                // non-null cast copy of a non-NULL scalar (it refuses null handles, SQL
-                // NULL and non-scalar types first), so `CAPIGetValue`'s unchecked
-                // `UnwrapValue` and `GetValue<T>` (duckdb_value-c.cpp) neither see null nor
-                // throw on NULL. This arm reads a `TIMESTAMP_MS` at its own type, so
-                // `duckdb_get_timestamp_ms`'s `DefaultTryCastAs` is a plain copy of the
-                // throwaway cast copy.
+                // SAFETY: same as `Timestamp` arm above.
                 self.read_cast(source, |v| unsafe { duckdb_get_timestamp_ms(v) }.millis)
             }
             TypeId::TimestampNs => {
-                // SAFETY: `read_cast` only calls this closure with `copy.raw`, a live
-                // non-null cast copy of a non-NULL scalar (it refuses null handles, SQL
-                // NULL and non-scalar types first), so `CAPIGetValue`'s unchecked
-                // `UnwrapValue` and `GetValue<T>` (duckdb_value-c.cpp) neither see null nor
-                // throw on NULL. This arm reads a `TIMESTAMP_NS` at its own type, so
-                // `duckdb_get_timestamp_ns`'s `DefaultTryCastAs` is a plain copy of the
-                // throwaway cast copy.
+                // SAFETY: same as `Timestamp` arm above.
                 self.read_cast(source, |v| unsafe { duckdb_get_timestamp_ns(v) }.nanos)
             }
             // `duckdb_get_timestamp_tz_ns` is one of the two slots DuckDB 2.0.0
             // appended to `duckdb_ext_api_v1`, past the 546 a build against the
-            // 1.5.2 - 1.5.6 bindings (and an engine before 2.0.0) has. It is not
-            // used, so a `TIMESTAMPTZ_NS` value reads on any bindings. The payload
-            // is instead taken from the `TIMESTAMP_NS` cast, which is a
-            // `ReinterpretCast` (`TimestampTzNsCastSwitch`, `time_casts.cpp`): the
-            // same 64 bits for every input, with no range or finiteness check to
-            // throw. This does not go through `read_cast`, whose checks read this
-            // payload.
+            // 1.5.2 - 1.5.6 bindings (and an engine before 2.0.0) has. On builds
+            // without `duckdb-2-0`, the payload is taken from the `TIMESTAMP_NS`
+            // cast, which is a `ReinterpretCast` (`TimestampTzNsCastSwitch`,
+            // `time_casts.cpp`): the same 64 bits for every input, with no range
+            // or finiteness check to throw.
             TypeId::TimestampTzNs => {
                 if self.is_sql_null() {
                     return None;
@@ -215,11 +247,7 @@ impl Value {
                 {
                     let copy = self.cast_copy(TypeId::TimestampNs)?;
                     // SAFETY: `cast_copy` returns a live, non-null, non-NULL
-                    // `TIMESTAMP_NS` (it checks the type id and refuses null and
-                    // SQL NULL), so `CAPIGetValue`'s unchecked `UnwrapValue` and
-                    // `GetValue<T>` neither see null nor throw on NULL, and
-                    // `duckdb_get_timestamp_ns`'s `DefaultTryCastAs` is a plain
-                    // copy of a same-type value.
+                    // `TIMESTAMP_NS`, so `duckdb_get_timestamp_ns` is a plain copy.
                     Some(unsafe { duckdb_get_timestamp_ns(copy.raw) }.nanos)
                 }
             }
@@ -242,16 +270,21 @@ impl Value {
                 }
                 #[cfg(not(feature = "duckdb-1-5"))]
                 {
-                    // Without `duckdb-1-5`, `duckdb_get_time_ns` is not linked;
-                    // `TIME_NS -> TIME` divides by 1000 without throwing, letting us
-                    // validate whether the time lies in 00:00:00..=24:00:00 (`PREC-04`).
+                    // Without `duckdb-1-5`, `duckdb_get_time_ns` is not linked.
+                    // Casting `TIME_NS -> TIME` rounds nanoseconds to microseconds
+                    // (`-499..=-1` -> `0`, `86_400_000_000_001..=499` -> `24:00:00`),
+                    // letting out-of-range payloads slip past validation and abort on
+                    // `duckdb_get_varchar` (`CRIT-02`). Casting to `VARCHAR` via
+                    // `cast_into` runs inside DuckDB's C++ `try/catch` (returning
+                    // `None` cleanly for negative values) and preserves full
+                    // nanosecond precision for exact parsing.
                     if self.is_sql_null() {
                         return None;
                     }
-                    let copy = self.cast_copy(TypeId::Time)?;
-                    // SAFETY: `copy` is a live, non-NULL `TIME` value.
-                    let micros = unsafe { duckdb_get_time(copy.raw) }.micros;
-                    micros.checked_mul(1_000)
+                    let text_val =
+                        self.cast_into(&crate::types::LogicalType::new(TypeId::Varchar))?;
+                    let text = text_val.as_str().ok()?;
+                    parse_time_ns_str(&text)
                 }
             }
             _ => self.timestamp_payload(source),
@@ -265,8 +298,8 @@ impl Value {
         self.read_cast(TypeId::TimeTz, |v| unsafe { duckdb_get_time_tz(v) }.bits)
     }
 
-    /// Whether a temporal value's own payload is in the range `DuckDB`
-    /// converts safely; `true` for every other type.
+    /// Whether a value's own payload is in the range `DuckDB` converts safely;
+    /// `true` for every type whose payloads all cast cleanly.
     fn own_payload_in_range(&self, source: TypeId) -> bool {
         match source {
             TypeId::TimeTz => self.time_tz_payload().is_some_and(time_tz_in_range),
@@ -280,6 +313,12 @@ impl Value {
             | TypeId::TimestampTzNs => self
                 .temporal_payload(source)
                 .is_some_and(|v| temporal_in_range(source, v)),
+            // Out-of-width `DECIMAL` payloads (e.g., `i128::MIN` in
+            // `DECIMAL(38, 38)`) silently flip sign or corrupt values in
+            // DuckDB's integer casts (`HIGH-01`).
+            TypeId::Decimal => self.as_decimal().is_some_and(|d| {
+                super::checks::validate_decimal(d.width, d.scale, d.value).is_ok()
+            }),
             // Malformed 0-byte `BIGNUM` throws on cast; `renderable()` probes
             // via `cast_into(VARCHAR)` inside DuckDB's C++ `try/catch`.
             TypeId::Varint => self.renderable(),
@@ -559,6 +598,11 @@ impl Value {
     /// [`TypeId::TimestampTzNs`] column type.
     #[must_use]
     pub fn as_timestamp_tz_ns(&self) -> Option<i64> {
+        if self.holds(TypeId::TimestampTzNs) {
+            return self
+                .timestamp_payload(TypeId::TimestampTzNs)
+                .filter(|&v| temporal_in_range(TypeId::TimestampTzNs, v));
+        }
         let copy = self.checked_cast_copy(TypeId::TimestampTzNs)?;
         copy.timestamp_payload(TypeId::TimestampTzNs)
             .filter(|&v| temporal_in_range(TypeId::TimestampTzNs, v))
@@ -626,5 +670,97 @@ impl Value {
         // SAFETY: `self.raw` is a live handle holding a non-NULL ENUM;
         // `duckdb_get_enum_value` reads a copy of it.
         Some(unsafe { duckdb_get_enum_value(self.raw) })
+    }
+}
+
+/// Parses a `DuckDB` `TIME_NS` text rendering (`HH:MM:SS` or `HH:MM:SS.f{1..9}`)
+/// into exact nanoseconds since midnight.
+///
+/// Used on builds without `duckdb-1-5` (where `duckdb_get_time_ns` is not
+/// linked) so sub-microsecond out-of-range values like `24:00:00.000000001` are
+/// never rounded down to `24:00:00` (`CRIT-02`), while valid boundary values
+/// like `23:59:59.999999999` and `24:00:00` parse to their exact nanosecond
+/// counts.
+#[cfg(any(not(feature = "duckdb-1-5"), test))]
+fn parse_time_ns_str(s: &str) -> Option<i64> {
+    if s.is_empty() || s.starts_with('-') {
+        return None;
+    }
+    let (hms, frac_str) = match s.split_once('.') {
+        Some((hms, frac)) => {
+            if frac.is_empty() || frac.len() > 9 || !frac.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            (hms, Some(frac))
+        }
+        None => (s, None),
+    };
+    let mut parts = hms.split(':');
+    let h_str = parts.next()?;
+    let m_str = parts.next()?;
+    let s_str = parts.next()?;
+    if parts.next().is_some()
+        || h_str.is_empty()
+        || m_str.is_empty()
+        || s_str.is_empty()
+        || !h_str.bytes().all(|b| b.is_ascii_digit())
+        || !m_str.bytes().all(|b| b.is_ascii_digit())
+        || !s_str.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let hours: i64 = h_str.parse().ok()?;
+    let mins: i64 = m_str.parse().ok()?;
+    let secs: i64 = s_str.parse().ok()?;
+    if mins >= 60 || secs >= 60 {
+        return None;
+    }
+    let frac_ns: i64 = match frac_str {
+        Some(frac) => {
+            let digits: i64 = frac.parse().ok()?;
+            let exp = u32::try_from(9usize.checked_sub(frac.len())?).ok()?;
+            digits.checked_mul(10_i64.checked_pow(exp)?)?
+        }
+        None => 0,
+    };
+    hours
+        .checked_mul(3_600_000_000_000)?
+        .checked_add(mins.checked_mul(60_000_000_000)?)?
+        .checked_add(secs.checked_mul(1_000_000_000)?)?
+        .checked_add(frac_ns)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_time_ns_str;
+    use crate::types::TypeId;
+    use crate::value::temporal_checks::temporal_in_range;
+
+    #[test]
+    fn parse_time_ns_str_handles_sub_microsecond_boundaries() {
+        assert_eq!(parse_time_ns_str("00:00:00"), Some(0));
+        assert_eq!(parse_time_ns_str("00:00:00.000000001"), Some(1));
+        assert_eq!(
+            parse_time_ns_str("23:59:59.999999999"),
+            Some(86_399_999_999_999)
+        );
+        assert!(temporal_in_range(
+            TypeId::TimeNs,
+            parse_time_ns_str("23:59:59.999999999").unwrap()
+        ));
+        assert_eq!(parse_time_ns_str("24:00:00"), Some(86_400_000_000_000));
+        assert!(temporal_in_range(
+            TypeId::TimeNs,
+            parse_time_ns_str("24:00:00").unwrap()
+        ));
+        let over = parse_time_ns_str("24:00:00.000000001").unwrap();
+        assert_eq!(over, 86_400_000_000_001);
+        assert!(!temporal_in_range(TypeId::TimeNs, over));
+        assert_eq!(parse_time_ns_str("12:34:56.7"), Some(45_296_700_000_000));
+        assert_eq!(parse_time_ns_str("-00:00:01"), None);
+        assert_eq!(parse_time_ns_str(""), None);
+        assert_eq!(parse_time_ns_str("00:00:00.1234567890"), None);
+        assert_eq!(parse_time_ns_str("00:60:00"), None);
+        assert_eq!(parse_time_ns_str("00:00:60"), None);
     }
 }

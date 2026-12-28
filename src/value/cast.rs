@@ -135,15 +135,34 @@ impl Value {
     // Every path past the null-handle check calls DuckDB, so a `--lib` mutation run
     // with no engine cannot reach it; covered end to end in tests/ffi_roundtrip.
     #[cfg_attr(test, mutants::skip)]
-    fn payload_casts_safely(&self, target: &LogicalType) -> bool {
+    pub(super) fn payload_casts_safely(&self, target: &LogicalType) -> bool {
         if !self.renderable() {
             return false;
         }
         self.nested_cast_guards_pass(target, 0)
     }
 
+    /// Whether this value's logical type equals `target` (same type id, alias,
+    /// decimal precision/scale, geometry CRS, array size, and child types).
+    ///
+    /// When `true`, `DuckDB`'s composite constructors copy the value unchanged
+    /// without invoking `DefaultCastAs`.
+    #[cfg_attr(test, mutants::skip)]
+    pub(super) fn has_exact_logical_type(&self, target: &LogicalType) -> bool {
+        if self.raw.is_null() {
+            return false;
+        }
+        // SAFETY: `self.raw` is a live non-null value; returned type is borrowed.
+        let src_ty = unsafe { duckdb_get_value_type(self.raw) };
+        if src_ty.is_null() {
+            return false;
+        }
+        // SAFETY: both `src_ty` and `target.as_raw()` are live logical types.
+        unsafe { logical_types_equal(src_ty, target.as_raw(), 0) }
+    }
+
     /// Recursively checks [`cast_guard`] at the current value and across any
-    /// nested `LIST`, `ARRAY`, `MAP`, or `STRUCT` children matching `target`.
+    /// nested `LIST`, `ARRAY`, `MAP`, `STRUCT`, or `UNION` children matching `target`.
     ///
     /// Fails closed (returns `false`) if nesting exceeds 64 levels or if child
     /// types/elements cannot be inspected.
@@ -176,7 +195,14 @@ impl Value {
                 self.list_or_array_cast_guards_pass(target, target_id, depth + 1)
             }
             (TypeId::Map, TypeId::Map) => self.map_cast_guards_pass(target, depth + 1),
+            (TypeId::Map, TypeId::List | TypeId::Array) => {
+                self.map_to_list_or_array_cast_guards_pass(target, target_id, depth + 1)
+            }
+            (TypeId::List | TypeId::Array, TypeId::Map) => {
+                self.list_or_array_to_map_cast_guards_pass(target, depth + 1)
+            }
             (TypeId::Struct, TypeId::Struct) => self.struct_cast_guards_pass(target, depth + 1),
+            (_, TypeId::Union) => self.union_target_cast_guards_pass(source, target, depth + 1),
             _ => true,
         }
     }
@@ -211,33 +237,180 @@ impl Value {
     }
 
     /// Recursively verifies [`cast_guard`] on every key/value entry of a `MAP`
-    /// cast target. Fails closed if the target key/value types are unavailable.
+    /// cast target. Fails closed if the target key/value types or entries are
+    /// unavailable.
     #[cfg_attr(test, mutants::skip)]
     fn map_cast_guards_pass(&self, target: &LogicalType, next_depth: usize) -> bool {
         // SAFETY: `target` is a live MAP logical type.
         let raw_k = unsafe { libduckdb_sys::duckdb_map_type_key_type(target.as_raw()) };
-        // SAFETY: `target` is a live MAP logical type.
-        let raw_v = unsafe { libduckdb_sys::duckdb_map_type_value_type(target.as_raw()) };
-        if raw_k.is_null() || raw_v.is_null() {
+        if raw_k.is_null() {
             return false;
         }
-        // SAFETY: `raw_k` and `raw_v` are non-null owned logical types.
+        // SAFETY: `raw_k` is a non-null owned logical type.
         let k_ty = unsafe { LogicalType::from_raw(raw_k) };
-        // SAFETY: as above.
+        // SAFETY: `target` is a live MAP logical type.
+        let raw_v = unsafe { libduckdb_sys::duckdb_map_type_value_type(target.as_raw()) };
+        if raw_v.is_null() {
+            return false;
+        }
+        // SAFETY: `raw_v` is a non-null owned logical type.
         let v_ty = unsafe { LogicalType::from_raw(raw_v) };
-        (0..self.map_len()).all(|i| {
+        let len = self.map_len();
+        (0..len).all(|i| {
             self.map_key(i)
-                .is_none_or(|k| k.nested_cast_guards_pass(&k_ty, next_depth))
+                .is_some_and(|k| k.nested_cast_guards_pass(&k_ty, next_depth))
                 && self
                     .map_value(i)
-                    .is_none_or(|v| v.nested_cast_guards_pass(&v_ty, next_depth))
+                    .is_some_and(|v| v.nested_cast_guards_pass(&v_ty, next_depth))
         })
+    }
+
+    /// Verifies [`cast_guard`] for `MAP -> LIST(STRUCT(key, value))` /
+    /// `ARRAY(STRUCT(key, value), N)` casts (`MED-08`).
+    #[cfg_attr(test, mutants::skip)]
+    fn map_to_list_or_array_cast_guards_pass(
+        &self,
+        target: &LogicalType,
+        target_id: TypeId,
+        next_depth: usize,
+    ) -> bool {
+        let raw_child = if target_id == TypeId::List {
+            // SAFETY: `target` is a live LIST logical type.
+            unsafe { libduckdb_sys::duckdb_list_type_child_type(target.as_raw()) }
+        } else {
+            // SAFETY: `target` is a live ARRAY logical type.
+            unsafe { duckdb_array_type_child_type(target.as_raw()) }
+        };
+        if raw_child.is_null() {
+            return false;
+        }
+        // SAFETY: `raw_child` is a non-null owned logical type.
+        let child_ty = unsafe { LogicalType::from_raw(raw_child) };
+        // SAFETY: `child_ty` is a live logical type.
+        if unsafe { child_ty.try_get_type_id() } != Some(TypeId::Struct) {
+            return true;
+        }
+        // SAFETY: `child_ty` is a live STRUCT logical type.
+        let field_count = usize::try_from(unsafe {
+            libduckdb_sys::duckdb_struct_type_child_count(child_ty.as_raw())
+        })
+        .unwrap_or(0);
+        if field_count != 2 {
+            return true;
+        }
+        // SAFETY: `field_count == 2`, so indices 0 and 1 are in bounds.
+        let raw_f0 = unsafe { libduckdb_sys::duckdb_struct_type_child_type(child_ty.as_raw(), 0) };
+        if raw_f0.is_null() {
+            return false;
+        }
+        // SAFETY: `raw_f0` is a non-null owned logical type.
+        let f0 = unsafe { LogicalType::from_raw(raw_f0) };
+        // SAFETY: `field_count == 2`, so index 1 is in bounds.
+        let raw_f1 = unsafe { libduckdb_sys::duckdb_struct_type_child_type(child_ty.as_raw(), 1) };
+        if raw_f1.is_null() {
+            return false;
+        }
+        // SAFETY: `raw_f1` is a non-null owned logical type.
+        let f1 = unsafe { LogicalType::from_raw(raw_f1) };
+        let len = self.map_len();
+        (0..len).all(|i| {
+            self.map_key(i)
+                .is_some_and(|k| k.nested_cast_guards_pass(&f0, next_depth))
+                && self
+                    .map_value(i)
+                    .is_some_and(|v| v.nested_cast_guards_pass(&f1, next_depth))
+        })
+    }
+
+    /// Verifies [`cast_guard`] for `LIST/ARRAY(STRUCT(k, v)) -> MAP(K, V)` casts (`MED-08`).
+    #[cfg_attr(test, mutants::skip)]
+    fn list_or_array_to_map_cast_guards_pass(
+        &self,
+        target: &LogicalType,
+        next_depth: usize,
+    ) -> bool {
+        // SAFETY: `target` is a live MAP logical type.
+        let raw_k = unsafe { libduckdb_sys::duckdb_map_type_key_type(target.as_raw()) };
+        if raw_k.is_null() {
+            return false;
+        }
+        // SAFETY: `raw_k` is a non-null owned logical type.
+        let k_ty = unsafe { LogicalType::from_raw(raw_k) };
+        // SAFETY: `target` is a live MAP logical type.
+        let raw_v = unsafe { libduckdb_sys::duckdb_map_type_value_type(target.as_raw()) };
+        if raw_v.is_null() {
+            return false;
+        }
+        // SAFETY: `raw_v` is a non-null owned logical type.
+        let v_ty = unsafe { LogicalType::from_raw(raw_v) };
+        let Some(items) = self.array_items() else {
+            return false;
+        };
+        items.iter().all(|item| {
+            if item.is_sql_null() || item.type_id() != Some(TypeId::Struct) {
+                return true;
+            }
+            item.struct_child(0)
+                .is_some_and(|k| k.nested_cast_guards_pass(&k_ty, next_depth))
+                && item
+                    .struct_child(1)
+                    .is_some_and(|v| v.nested_cast_guards_pass(&v_ty, next_depth))
+        })
+    }
+
+    /// Verifies [`cast_guard`] when casting into a `UNION` target (`MED-08`).
+    ///
+    /// If any member matches `self`'s exact logical type, `DuckDB` picks that
+    /// member without casting; otherwise every member type is checked so no
+    /// implicit target cast can hit a throwing/overflowing temporal conversion.
+    #[cfg_attr(test, mutants::skip)]
+    fn union_target_cast_guards_pass(
+        &self,
+        source: TypeId,
+        target: &LogicalType,
+        next_depth: usize,
+    ) -> bool {
+        if source == TypeId::Union {
+            // `renderable()` already refused any `UNION` containing a checked
+            // temporal/decimal/opaque member type.
+            return true;
+        }
+        // SAFETY: `target` is a live UNION logical type.
+        let count = usize::try_from(unsafe {
+            libduckdb_sys::duckdb_union_type_member_count(target.as_raw())
+        })
+        .unwrap_or(0);
+        if count == 0 {
+            return false;
+        }
+        let mut members = Vec::with_capacity(count);
+        for idx in 0..count {
+            // SAFETY: `idx < count`.
+            let raw_ty = unsafe {
+                libduckdb_sys::duckdb_union_type_member_type(
+                    target.as_raw(),
+                    idx as libduckdb_sys::idx_t,
+                )
+            };
+            if raw_ty.is_null() {
+                return false;
+            }
+            // SAFETY: `raw_ty` is a non-null owned logical type.
+            let ty = unsafe { LogicalType::from_raw(raw_ty) };
+            if self.has_exact_logical_type(&ty) {
+                return true;
+            }
+            members.push(ty);
+        }
+        members
+            .iter()
+            .all(|member_ty| self.nested_cast_guards_pass(member_ty, next_depth))
     }
 
     /// Recursively verifies [`cast_guard`] on every field of a `STRUCT` cast
     /// target (matching by case-insensitive field name when both structs are
     /// named, or positionally otherwise). Fails closed if any target child type
-    /// cannot be read.
+    /// or field value cannot be read.
     #[cfg_attr(test, mutants::skip)]
     fn struct_cast_guards_pass(&self, target: &LogicalType, next_depth: usize) -> bool {
         // SAFETY: `target` is a live STRUCT logical type.
@@ -294,10 +467,11 @@ impl Value {
                 tgt_fields.get(i).map(|(_, ty)| ty)
             };
             if let Some(tgt_ty) = tgt_ty {
-                if let Some(child) = self.struct_child(i) {
-                    if !child.nested_cast_guards_pass(tgt_ty, next_depth) {
-                        return false;
-                    }
+                let Some(child) = self.struct_child(i) else {
+                    return false;
+                };
+                if !child.nested_cast_guards_pass(tgt_ty, next_depth) {
+                    return false;
                 }
             }
         }
@@ -466,4 +640,250 @@ impl Value {
         // `duckdb_vector_reference_value` above.
         Some(unsafe { *data })
     }
+}
+
+/// Wraps two nullable owned `duckdb_logical_type` handles in RAII [`LogicalType`]
+/// (preventing leaks if either is null) and compares them recursively.
+///
+/// # Safety
+///
+/// Each non-null pointer must be an owned `duckdb_logical_type` handle returned
+/// by a `DuckDB` getter.
+#[cfg_attr(test, mutants::skip)]
+unsafe fn owned_logical_types_equal(
+    raw_a: libduckdb_sys::duckdb_logical_type,
+    raw_b: libduckdb_sys::duckdb_logical_type,
+    depth: usize,
+) -> bool {
+    // SAFETY: each non-null pointer is an owned handle per the caller's contract.
+    let la = (!raw_a.is_null()).then(|| unsafe { LogicalType::from_raw(raw_a) });
+    // SAFETY: as above.
+    let lb = (!raw_b.is_null()).then(|| unsafe { LogicalType::from_raw(raw_b) });
+    let (Some(la), Some(lb)) = (la, lb) else {
+        return false;
+    };
+    // SAFETY: both handles are live.
+    unsafe { logical_types_equal(la.as_raw(), lb.as_raw(), depth) }
+}
+
+/// Compares `count` named child types (for `STRUCT` or `UNION`) by name and type.
+///
+/// # Safety
+///
+/// `a` and `b` must be live composite handles of the matching kind, and `count`
+/// must equal the child/member count of both.
+#[cfg_attr(test, mutants::skip)]
+unsafe fn named_children_equal(
+    a: libduckdb_sys::duckdb_logical_type,
+    b: libduckdb_sys::duckdb_logical_type,
+    count: libduckdb_sys::idx_t,
+    depth: usize,
+    get_name: unsafe fn(
+        libduckdb_sys::duckdb_logical_type,
+        libduckdb_sys::idx_t,
+    ) -> *mut std::os::raw::c_char,
+    get_type: unsafe fn(
+        libduckdb_sys::duckdb_logical_type,
+        libduckdb_sys::idx_t,
+    ) -> libduckdb_sys::duckdb_logical_type,
+) -> bool {
+    for idx in 0..count {
+        // SAFETY: `idx < count`; returned names are owned by us and freed inside helper.
+        if !unsafe { c_strings_equal_and_free(get_name(a, idx), get_name(b, idx)) } {
+            return false;
+        }
+        // SAFETY: `idx < count`; returned child handles are wrapped in RAII immediately.
+        let ca = unsafe { get_type(a, idx) };
+        // SAFETY: as above.
+        let cb = unsafe { get_type(b, idx) };
+        // SAFETY: both non-null pointers are owned handles returned by `get_type`.
+        if !unsafe { owned_logical_types_equal(ca, cb, depth) } {
+            return false;
+        }
+    }
+    true
+}
+
+/// Depth-bounded structural equality check for two live `duckdb_logical_type`
+/// handles. Returns `false` (conservative: triggers full cast validation) on
+/// unknown types, excessive nesting, or any mismatch.
+///
+/// # Safety
+///
+/// `a` and `b` must be non-null, live `duckdb_logical_type` handles.
+#[cfg_attr(test, mutants::skip)]
+unsafe fn logical_types_equal(
+    a: libduckdb_sys::duckdb_logical_type,
+    b: libduckdb_sys::duckdb_logical_type,
+    depth: usize,
+) -> bool {
+    const MAX_DEPTH: usize = 64;
+    if depth >= MAX_DEPTH || a.is_null() || b.is_null() {
+        return false;
+    }
+    // SAFETY: `a` and `b` are live logical types.
+    let (raw_a, raw_b) = unsafe {
+        (
+            libduckdb_sys::duckdb_get_type_id(a),
+            libduckdb_sys::duckdb_get_type_id(b),
+        )
+    };
+    if raw_a != raw_b {
+        return false;
+    }
+    let Some(id) = TypeId::try_from_duckdb_type(raw_a) else {
+        return false;
+    };
+    // SAFETY: `a` and `b` are live; returned strings (if non-null) are owned by us.
+    let same_alias = unsafe {
+        c_strings_equal_and_free(
+            libduckdb_sys::duckdb_logical_type_get_alias(a),
+            libduckdb_sys::duckdb_logical_type_get_alias(b),
+        )
+    };
+    if !same_alias {
+        return false;
+    }
+    // SAFETY: `a` and `b` are live handles sharing `TypeId` `id`.
+    unsafe { composite_types_equal(id, a, b, depth) }
+}
+
+/// Compares type-specific parameters/children of two live `duckdb_logical_type`
+/// handles that already share `id` and alias.
+///
+/// # Safety
+///
+/// `a` and `b` must be non-null, live `duckdb_logical_type` handles with `TypeId` `id`.
+#[cfg_attr(test, mutants::skip)]
+unsafe fn composite_types_equal(
+    id: TypeId,
+    a: libduckdb_sys::duckdb_logical_type,
+    b: libduckdb_sys::duckdb_logical_type,
+    depth: usize,
+) -> bool {
+    use libduckdb_sys::{
+        duckdb_array_type_array_size, duckdb_decimal_scale, duckdb_decimal_width,
+        duckdb_list_type_child_type, duckdb_map_type_key_type, duckdb_map_type_value_type,
+        duckdb_struct_type_child_count, duckdb_struct_type_child_name,
+        duckdb_struct_type_child_type, duckdb_union_type_member_count,
+        duckdb_union_type_member_name, duckdb_union_type_member_type,
+    };
+
+    match id {
+        TypeId::Decimal => {
+            // SAFETY: both handles are live DECIMAL logical types.
+            unsafe {
+                duckdb_decimal_width(a) == duckdb_decimal_width(b)
+                    && duckdb_decimal_scale(a) == duckdb_decimal_scale(b)
+            }
+        }
+        TypeId::List => {
+            // SAFETY: both handles are live LIST logical types.
+            unsafe {
+                owned_logical_types_equal(
+                    duckdb_list_type_child_type(a),
+                    duckdb_list_type_child_type(b),
+                    depth + 1,
+                )
+            }
+        }
+        TypeId::Array => {
+            // SAFETY: both handles are live ARRAY logical types.
+            unsafe {
+                duckdb_array_type_array_size(a) == duckdb_array_type_array_size(b)
+                    && owned_logical_types_equal(
+                        duckdb_array_type_child_type(a),
+                        duckdb_array_type_child_type(b),
+                        depth + 1,
+                    )
+            }
+        }
+        TypeId::Map => {
+            // SAFETY: both handles are live MAP logical types.
+            unsafe {
+                owned_logical_types_equal(
+                    duckdb_map_type_key_type(a),
+                    duckdb_map_type_key_type(b),
+                    depth + 1,
+                ) && owned_logical_types_equal(
+                    duckdb_map_type_value_type(a),
+                    duckdb_map_type_value_type(b),
+                    depth + 1,
+                )
+            }
+        }
+        TypeId::Struct => {
+            // SAFETY: both handles are live STRUCT logical types.
+            unsafe {
+                let n = duckdb_struct_type_child_count(a);
+                n == duckdb_struct_type_child_count(b)
+                    && named_children_equal(
+                        a,
+                        b,
+                        n,
+                        depth + 1,
+                        duckdb_struct_type_child_name,
+                        duckdb_struct_type_child_type,
+                    )
+            }
+        }
+        TypeId::Union => {
+            // SAFETY: both handles are live UNION logical types.
+            unsafe {
+                let n = duckdb_union_type_member_count(a);
+                n == duckdb_union_type_member_count(b)
+                    && named_children_equal(
+                        a,
+                        b,
+                        n,
+                        depth + 1,
+                        duckdb_union_type_member_name,
+                        duckdb_union_type_member_type,
+                    )
+            }
+        }
+        #[cfg(feature = "duckdb-1-5-3")]
+        TypeId::Geometry => {
+            // SAFETY: both handles are live GEOMETRY logical types.
+            unsafe {
+                c_strings_equal_and_free(
+                    libduckdb_sys::duckdb_geometry_type_get_crs(a),
+                    libduckdb_sys::duckdb_geometry_type_get_crs(b),
+                )
+            }
+        }
+        // Conservative on `ENUM` (in `renders_at_any_payload`).
+        TypeId::Enum => false,
+        _ => true,
+    }
+}
+
+/// Compares two optional `duckdb_malloc`-allocated C strings and frees both.
+///
+/// # Safety
+///
+/// Each non-null pointer must be a valid NUL-terminated string allocated by
+/// `DuckDB` and owned by the caller.
+#[cfg_attr(test, mutants::skip)]
+unsafe fn c_strings_equal_and_free(
+    a: *mut std::os::raw::c_char,
+    b: *mut std::os::raw::c_char,
+) -> bool {
+    let eq = match (a.is_null(), b.is_null()) {
+        (true, true) => true,
+        (false, false) => {
+            // SAFETY: both pointers are non-null NUL-terminated C strings.
+            unsafe { std::ffi::CStr::from_ptr(a) == std::ffi::CStr::from_ptr(b) }
+        }
+        _ => false,
+    };
+    if !a.is_null() {
+        // SAFETY: non-null `duckdb_malloc` string freed once.
+        unsafe { libduckdb_sys::duckdb_free(a.cast()) };
+    }
+    if !b.is_null() {
+        // SAFETY: non-null `duckdb_malloc` string freed once.
+        unsafe { libduckdb_sys::duckdb_free(b.cast()) };
+    }
+    eq
 }

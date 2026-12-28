@@ -38,8 +38,8 @@ pointers are only populated when `duckdb_rs_extension_api_init` is called from
 within a real DuckDB extension load — or by `testing::InMemoryDb::open()` under
 the `bundled-test` / `bundled-test-prebuilt` features. Without one of those,
 calling any `duckdb_*` function in a unit test panics ("DuckDB API not
-initialized or DuckDB feature omitted"). Put such tests in `tests/ffi_roundtrip.rs`
-or its submodules under `tests/ffi_roundtrip/`, which open an `InMemoryDb`.
+initialized or DuckDB feature omitted"). Put such tests in `crates/quack-rs-tools/tests/ffi_roundtrip.rs`
+or its submodules under `crates/quack-rs-tools/tests/ffi_roundtrip/`, which open an `InMemoryDb`.
 
 ### Integration tests
 

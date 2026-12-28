@@ -6,7 +6,9 @@
 //! `MockVectorWriter` — an in-memory mock output vector.
 
 use super::{MockDuckValue, MockVectorWriter};
+use quack_rs::error::ExtensionError;
 use quack_rs::interval::DuckInterval;
+use quack_rs::vector::string::MAX_STRING_LEN;
 use quack_rs::vector::VectorWrite;
 
 impl MockVectorWriter {
@@ -185,7 +187,7 @@ impl MockVectorWriter {
     /// # Panics
     ///
     /// Panics if `idx` is out of bounds or `value` is longer than
-    /// [`MAX_STRING_LEN`][quack_rs::vector::string::MAX_STRING_LEN].
+    /// [`MAX_STRING_LEN`].
     #[track_caller]
     pub fn write_varchar(&mut self, idx: usize, value: &str) {
         self.check_bounds(idx);
@@ -213,7 +215,7 @@ impl MockVectorWriter {
     /// # Panics
     ///
     /// Panics if `idx` is out of bounds or `value` is longer than
-    /// [`MAX_STRING_LEN`][quack_rs::vector::string::MAX_STRING_LEN].
+    /// [`MAX_STRING_LEN`].
     #[track_caller]
     pub fn write_blob(&mut self, idx: usize, value: &[u8]) {
         self.check_bounds(idx);
@@ -421,22 +423,121 @@ impl MockVectorWriter {
         self.rows[idx] = Some(MockDuckValue::TimestampTzNs(nanos_since_epoch));
     }
 
-    /// Writes an unscaled `DECIMAL` value with declared `width` at row `idx`.
-    pub fn write_decimal(&mut self, idx: usize, width: u8, unscaled: i128) {
+    /// Writes an unscaled `DECIMAL` value with declared `width` at row `idx`,
+    /// returning an error without modifying the row if `width` is outside
+    /// `1..=38` or `|unscaled| >= 10^width` (`MED-14`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExtensionError`] if `width` is outside `1..=38` or `unscaled`
+    /// overflows `width` decimal digits.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `idx` is not less than the capacity.
+    #[track_caller]
+    pub fn try_write_decimal(
+        &mut self,
+        idx: usize,
+        width: u8,
+        unscaled: i128,
+    ) -> Result<(), ExtensionError> {
         self.check_bounds(idx);
+        validate_decimal_unscaled(width, unscaled)?;
         self.rows[idx] = Some(MockDuckValue::Decimal { unscaled, width });
+        Ok(())
     }
 
-    /// Writes a `BIT` value at row `idx`.
-    pub fn write_bit(&mut self, idx: usize, bytes: &[u8]) {
+    /// Writes an unscaled `DECIMAL` value with declared `width` at row `idx`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `idx` is out of bounds, `width` is outside `1..=38`, or
+    /// `|unscaled| >= 10^width` (matching real `DuckDB` bounds so tests catch
+    /// silent narrowing before hitting FFI, `MED-14`).
+    #[track_caller]
+    pub fn write_decimal(&mut self, idx: usize, width: u8, unscaled: i128) {
+        if let Err(e) = self.try_write_decimal(idx, width, unscaled) {
+            panic!("MockVectorWriter::write_decimal: {e}");
+        }
+    }
+
+    /// Writes a canonical `BIT` value at row `idx`, returning an error without
+    /// modifying the row if `bytes` fails `DuckDB`'s `BIT` layout check
+    /// (`MED-14`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExtensionError`] if `bytes` has invalid `BIT` layout (empty,
+    /// padding byte `>= 8`, missing data, noncanonical high padding bits, or
+    /// longer than [`MAX_STRING_LEN`]).
+    ///
+    /// # Panics
+    ///
+    /// Panics if `idx` is not less than the capacity.
+    #[track_caller]
+    pub fn try_write_bit(&mut self, idx: usize, bytes: &[u8]) -> Result<(), ExtensionError> {
         self.check_bounds(idx);
+        if !canonical_bit(bytes) {
+            return Err(ExtensionError::new(
+                "write_bit: invalid BIT payload layout (need padding 0..=7 and data with high \
+                 padding bits set)",
+            ));
+        }
         self.rows[idx] = Some(MockDuckValue::Bit(bytes.to_vec()));
+        Ok(())
     }
 
-    /// Writes a `BIGNUM` value at row `idx`.
-    pub fn write_bignum(&mut self, idx: usize, bytes: &[u8]) {
+    /// Writes a canonical `BIT` value at row `idx`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `idx` is out of bounds or `bytes` is not a canonical `BIT`
+    /// payload (`MED-14`). Use [`try_write_bit`][Self::try_write_bit] to
+    /// handle invalid payloads without panicking.
+    #[track_caller]
+    pub fn write_bit(&mut self, idx: usize, bytes: &[u8]) {
+        if let Err(e) = self.try_write_bit(idx, bytes) {
+            panic!("MockVectorWriter::write_bit: {e}");
+        }
+    }
+
+    /// Writes a canonical `BIGNUM` value at row `idx`, returning an error
+    /// without modifying the row if `bytes` is malformed (`MED-14`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExtensionError`] if `bytes` does not carry a valid 3-byte
+    /// `DuckDB` `BIGNUM` header and canonical magnitude or exceeds
+    /// [`MAX_STRING_LEN`].
+    ///
+    /// # Panics
+    ///
+    /// Panics if `idx` is not less than the capacity.
+    #[track_caller]
+    pub fn try_write_bignum(&mut self, idx: usize, bytes: &[u8]) -> Result<(), ExtensionError> {
         self.check_bounds(idx);
+        if !canonical_bignum(bytes) {
+            return Err(ExtensionError::new(
+                "write_bignum: expected a three-byte header and a canonical BIGNUM magnitude",
+            ));
+        }
         self.rows[idx] = Some(MockDuckValue::Bignum(bytes.to_vec()));
+        Ok(())
+    }
+
+    /// Writes a canonical `BIGNUM` value at row `idx`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `idx` is out of bounds or `bytes` is not a canonical `BIGNUM`
+    /// payload (`MED-14`). Use [`try_write_bignum`][Self::try_write_bignum] to
+    /// handle invalid payloads without panicking.
+    #[track_caller]
+    pub fn write_bignum(&mut self, idx: usize, bytes: &[u8]) {
+        if let Err(e) = self.try_write_bignum(idx, bytes) {
+            panic!("MockVectorWriter::write_bignum: {e}");
+        }
     }
 
     /// Returns the `UHUGEINT` value at row `idx`, or `None` if NULL or wrong type.
@@ -594,4 +695,40 @@ impl VectorWrite for MockVectorWriter {
     unsafe fn write_decimal(&mut self, idx: usize, width: u8, unscaled: i128) {
         Self::write_decimal(self, idx, width, unscaled);
     }
+}
+
+/// Validates that `width` is in `1..=38` and `|unscaled| < 10^width` (`MED-14`).
+pub(super) fn validate_decimal_unscaled(width: u8, unscaled: i128) -> Result<(), ExtensionError> {
+    if !(1..=38).contains(&width) {
+        return Err(ExtensionError::new(format!(
+            "DECIMAL width must be in 1..=38, got {width}"
+        )));
+    }
+    let limit = 10_u128.pow(u32::from(width));
+    if unscaled.unsigned_abs() >= limit {
+        return Err(ExtensionError::new(format!(
+            "DECIMAL value {unscaled} exceeds width {width} (|unscaled| must be < 10^{width})"
+        )));
+    }
+    Ok(())
+}
+
+/// Mirrors `VectorWriter::try_write_bit`'s `DuckDB` canonical `BIT` check.
+pub(super) fn canonical_bit(bytes: &[u8]) -> bool {
+    bytes.len() <= MAX_STRING_LEN
+        && matches!(bytes, [padding, first, ..] if *padding <= 7 && first.leading_ones() >= u32::from(*padding))
+}
+
+/// Mirrors `VectorWriter::try_write_bignum`'s `DuckDB` canonical `BIGNUM` check.
+pub(super) const fn canonical_bignum(bytes: &[u8]) -> bool {
+    if bytes.len() > MAX_STRING_LEN {
+        return false;
+    }
+    let [hi, mid, lo, first, ..] = *bytes else {
+        return false;
+    };
+    let negative = hi & 0x80 == 0;
+    let mask = if negative { 0xff } else { 0 };
+    let count = u32::from_be_bytes([0, (hi ^ mask) & 0x7f, mid ^ mask, lo ^ mask]);
+    count as usize == bytes.len() - 3 && (first != mask || (!negative && count == 1))
 }

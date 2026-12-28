@@ -131,7 +131,8 @@ reasoning and what happens when 2.1 bindings are published.
 - Typed, tag-checked extra info (`extra_info_typed` on the aggregate, cast and `COPY` builders,
   read with `extra_info_ref::<T>()`) and typed `COPY TO` state: see
   [Copy Functions](../functions/copy-functions.md#typed-state-without-raw-pointers).
-  `FileHandle` and `ClientContext` are `Send`. `ErrorData` implements `From<ExtensionError>`.
+  `ErrorData` implements `From<ExtensionError>`. (`ClientContext` and `FileHandle` were
+  later made `!Send` for soundness — `ClientContext` in 0.21.0 and `FileHandle` in 0.22.0.)
 
 ### New pitfalls
 

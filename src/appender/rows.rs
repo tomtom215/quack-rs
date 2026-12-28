@@ -109,6 +109,7 @@ impl Appender {
         F: FnOnce(&mut RowWriter<'_>) -> Result<(), AppendError>,
     {
         self.usable()?;
+        self.not_in_row("row")?;
         if self.column.get() != 0 {
             return Err(append_error(&format!(
                 "row: a row appended by hand is still open ({} value(s) without end_row); \
@@ -116,9 +117,12 @@ impl Appender {
                 self.column.get()
             )));
         }
+        self.in_row.set(true);
         let unwinding = PoisonOnUnwind(self);
         let mut writer = RowWriter(self);
-        let result = append(&mut writer).and_then(|()| self.end_row());
+        let body_result = append(&mut writer);
+        self.in_row.set(false);
+        let result = body_result.and_then(|()| self.end_row_inner());
         core::mem::forget(unwinding);
         if result.is_err() && self.column.get() != 0 {
             self.lifecycle.set(Lifecycle::Poisoned);
@@ -132,7 +136,8 @@ impl Appender {
     ///
     /// Returns an [`AppendError`] if fewer values were appended than the
     /// appender has active columns (append the rest and call it again), or if
-    /// the appender is closed or poisoned. Also when the automatic flush
+    /// the appender is closed or poisoned, or if called re-entrantly from inside
+    /// an [`Appender::row`] closure. Also when the automatic flush
     /// `DuckDB` runs every 204,800 rows fails — a constraint violation in any
     /// buffered row. The row has then ended and the appender stays usable.
     /// Query appenders created by `for_query` discard a failed batch.
@@ -142,6 +147,11 @@ impl Appender {
     /// flush writes only the rows appended after it.
     pub fn end_row(&self) -> Result<(), AppendError> {
         self.usable()?;
+        self.not_in_row("end_row")?;
+        self.end_row_inner()
+    }
+
+    fn end_row_inner(&self) -> Result<(), AppendError> {
         // SAFETY: self.handle is valid.
         let state = unsafe { duckdb_appender_end_row(self.handle) };
         let result = self.check(state);
@@ -363,6 +373,7 @@ struct PoisonOnUnwind<'a>(&'a Appender);
 
 impl Drop for PoisonOnUnwind<'_> {
     fn drop(&mut self) {
+        self.0.in_row.set(false);
         if self.0.column.get() != 0 {
             self.0.lifecycle.set(Lifecycle::Poisoned);
         }

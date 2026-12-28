@@ -105,17 +105,20 @@ To test the loop itself against real vectors, use `InMemoryDb` (below): it
 runs the callback inside a real DuckDB.
 
 `MockVectorReader` and `MockVectorWriter` are in-memory stand-ins with the
-same method names as `VectorReader` and `VectorWriter`. They are **separate
-types**, so a function written against the mocks cannot be handed the real
-reader and writer; they are for prototyping and checking row-loop logic
-without a database. They do reproduce the behaviour of a real vector that a
-more forgiving mock would hide:
+same method names as `VectorReader` and `VectorWriter`. Both the real and mock
+types implement [`VectorRead`](https://docs.rs/quack-rs/latest/quack_rs/vector/traits/trait.VectorRead.html)
+and [`VectorWrite`](https://docs.rs/quack-rs/latest/quack_rs/vector/traits/trait.VectorWrite.html),
+so you can write a generic row loop (`fn transform<R: VectorRead, W: VectorWrite>(...)`)
+that unit-tests directly against the mocks and runs unchanged against real DuckDB
+vectors. The mocks reproduce the behaviour of a real vector that a more forgiving
+stub would hide:
 
 - `set_null` clears a validity bit and a later `write_*` does not set it
   again (a real vector keeps returning NULL for that row);
 - a row that is never written is valid, not NULL — use `is_written` to check
   a loop wrote every row;
-- writing past the capacity given to `MockVectorWriter::new` panics.
+- writing past the capacity given to `MockVectorWriter::new`, writing an
+  out-of-width `DECIMAL`, or writing noncanonical `BIT`/`BIGNUM` bytes panics.
 
 ```rust
 use quack_rs_tools::testing::{MockVectorReader, MockVectorWriter};
@@ -315,7 +318,7 @@ fn triple_it_works() {
 
 This is the most valuable coverage available inside `cargo test`: it exercises
 the builder, DuckDB's planner, your `extern "C"` callback, and the vector
-accessors' pointer arithmetic in one go. `tests/ffi_roundtrip.rs` in the quack-rs
+accessors' pointer arithmetic in one go. `crates/quack-rs-tools/tests/ffi_roundtrip.rs` in the quack-rs
 repository does this for every vector type.
 
 The mocks are still the right tool for unit-testing callback *logic* without a

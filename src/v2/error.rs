@@ -17,6 +17,15 @@ use super::str::{v2_str_from_rust, v2_str_to_string};
 use crate::error::ExtensionError;
 
 /// Structured error returned by `DuckDB` C API v2 wrappers.
+///
+/// # Warning: Database-Invalidating Error Codes
+///
+/// Returning a `V2Error` with [`DUCKDB_V2_ERROR::DUCKDB_V2_ERROR_RUNTIME_INTERNAL`]
+/// (`8001`) or [`DUCKDB_V2_ERROR::DUCKDB_V2_ERROR_RUNTIME_FATAL`] (`8002`) from
+/// a v2 entry point causes `DuckDB` to throw `InternalException` /
+/// `FatalException`, **permanently invalidating the host database instance**
+/// until restart. Use [`V2Error::api`] or [`DUCKDB_V2_ERROR::DUCKDB_V2_ERROR_INPUT_INVALID`]
+/// for recoverable extension errors.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct V2Error {
     /// Numeric `DUCKDB_V2_ERROR` status code.
@@ -47,11 +56,7 @@ impl V2Error {
 impl fmt::Display for V2Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         if self.message.is_empty() {
-            write!(
-                f,
-                "DuckDB v2 error ({:?}, code {})",
-                self.code, self.code as i64
-            )
+            write!(f, "DuckDB v2 error ({:?}, code {})", self.code, self.code.0)
         } else {
             f.write_str(&self.message)
         }
@@ -114,10 +119,10 @@ impl ErrorInfo {
         if self.handle.is_null() {
             return None;
         }
-        let mut out: DUCKDB_V2_ERROR = DUCKDB_V2_ERROR::DUCKDB_V2_ERROR_NONE;
+        let mut out: u32 = DUCKDB_V2_ERROR::DUCKDB_V2_ERROR_NONE.0;
         // SAFETY: `self.handle` is non-null and valid until drop.
         let rc = unsafe { duckdb_v2_error_info_get_code(self.handle, &raw mut out) };
-        (rc == DUCKDB_V2_ERROR::DUCKDB_V2_ERROR_NONE).then_some(out)
+        (rc == DUCKDB_V2_ERROR::DUCKDB_V2_ERROR_NONE).then_some(DUCKDB_V2_ERROR(out))
     }
 
     /// Reads the formatted error text (including `"<Type> Error: "` prefix),
@@ -165,9 +170,9 @@ impl ErrorInfo {
     #[must_use]
     pub fn into_v2_error(self, fallback_code: DUCKDB_V2_ERROR) -> V2Error {
         let code = self.code().unwrap_or(fallback_code);
-        let message = self.text().unwrap_or_else(|| {
-            format!("DuckDB v2 call failed with {code:?} (code {})", code as i64)
-        });
+        let message = self
+            .text()
+            .unwrap_or_else(|| format!("DuckDB v2 call failed with {code:?} (code {})", code.0));
         V2Error { code, message }
     }
 }
@@ -269,33 +274,31 @@ mod tests {
         static DESTROYED: Cell<usize> = const { Cell::new(0) };
         static RETURN_ERR: Cell<bool> = const { Cell::new(false) };
         static RETURN_NULL_TEXT: Cell<bool> = const { Cell::new(false) };
+        static MOCK_CODE: Cell<u32> = const { Cell::new(DUCKDB_V2_ERROR::DUCKDB_V2_ERROR_QUERY_BINDER.0) };
         static SET_CODE_SEEN: Cell<Option<DUCKDB_V2_ERROR>> = const { Cell::new(None) };
         static SET_TEXT_SEEN: RefCell<Option<String>> = const { RefCell::new(None) };
     }
 
-    unsafe extern "C" fn mock_destroy(info: *mut duckdb_v2_error_info_handle) -> DUCKDB_V2_ERROR {
+    unsafe extern "C" fn mock_destroy(info: *mut duckdb_v2_error_info_handle) -> u32 {
         DESTROYED.with(|c| c.set(c.get() + 1));
         unsafe { *info = std::ptr::null_mut() };
-        DUCKDB_V2_ERROR::DUCKDB_V2_ERROR_NONE
+        DUCKDB_V2_ERROR::DUCKDB_V2_ERROR_NONE.0
     }
 
-    unsafe extern "C" fn mock_get_code(
-        _info: duckdb_v2_error_info_handle,
-        out: *mut DUCKDB_V2_ERROR,
-    ) -> DUCKDB_V2_ERROR {
+    unsafe extern "C" fn mock_get_code(_info: duckdb_v2_error_info_handle, out: *mut u32) -> u32 {
         if RETURN_ERR.with(Cell::get) {
-            return DUCKDB_V2_ERROR::DUCKDB_V2_ERROR_API;
+            return DUCKDB_V2_ERROR::DUCKDB_V2_ERROR_API.0;
         }
-        unsafe { *out = DUCKDB_V2_ERROR::DUCKDB_V2_ERROR_QUERY_BINDER };
-        DUCKDB_V2_ERROR::DUCKDB_V2_ERROR_NONE
+        unsafe { *out = MOCK_CODE.with(Cell::get) };
+        DUCKDB_V2_ERROR::DUCKDB_V2_ERROR_NONE.0
     }
 
     unsafe extern "C" fn mock_get_text(
         _info: duckdb_v2_error_info_handle,
         out: *mut duckdb_v2_str,
-    ) -> DUCKDB_V2_ERROR {
+    ) -> u32 {
         if RETURN_ERR.with(Cell::get) {
-            return DUCKDB_V2_ERROR::DUCKDB_V2_ERROR_API;
+            return DUCKDB_V2_ERROR::DUCKDB_V2_ERROR_API.0;
         }
         if RETURN_NULL_TEXT.with(Cell::get) {
             unsafe {
@@ -304,18 +307,18 @@ mod tests {
                     len: 0,
                 };
             }
-            return DUCKDB_V2_ERROR::DUCKDB_V2_ERROR_NONE;
+            return DUCKDB_V2_ERROR::DUCKDB_V2_ERROR_NONE.0;
         }
         unsafe { *out = v2_str_from_rust("Binder Error: bad col") };
-        DUCKDB_V2_ERROR::DUCKDB_V2_ERROR_NONE
+        DUCKDB_V2_ERROR::DUCKDB_V2_ERROR_NONE.0
     }
 
     unsafe extern "C" fn mock_get_raw_text(
         _info: duckdb_v2_error_info_handle,
         out: *mut duckdb_v2_str,
-    ) -> DUCKDB_V2_ERROR {
+    ) -> u32 {
         if RETURN_ERR.with(Cell::get) {
-            return DUCKDB_V2_ERROR::DUCKDB_V2_ERROR_API;
+            return DUCKDB_V2_ERROR::DUCKDB_V2_ERROR_API.0;
         }
         if RETURN_NULL_TEXT.with(Cell::get) {
             unsafe {
@@ -324,53 +327,46 @@ mod tests {
                     len: 0,
                 };
             }
-            return DUCKDB_V2_ERROR::DUCKDB_V2_ERROR_NONE;
+            return DUCKDB_V2_ERROR::DUCKDB_V2_ERROR_NONE.0;
         }
         unsafe { *out = v2_str_from_rust("bad col") };
-        DUCKDB_V2_ERROR::DUCKDB_V2_ERROR_NONE
+        DUCKDB_V2_ERROR::DUCKDB_V2_ERROR_NONE.0
     }
 
-    unsafe extern "C" fn mock_set_code(
-        _info: duckdb_v2_error_info_handle,
-        code: DUCKDB_V2_ERROR,
-    ) -> DUCKDB_V2_ERROR {
-        SET_CODE_SEEN.with(|c| c.set(Some(code)));
-        DUCKDB_V2_ERROR::DUCKDB_V2_ERROR_NONE
+    unsafe extern "C" fn mock_set_code(_info: duckdb_v2_error_info_handle, code: u32) -> u32 {
+        SET_CODE_SEEN.with(|c| c.set(Some(DUCKDB_V2_ERROR(code))));
+        DUCKDB_V2_ERROR::DUCKDB_V2_ERROR_NONE.0
     }
 
     unsafe extern "C" fn mock_set_text(
         _info: duckdb_v2_error_info_handle,
         text: *const duckdb_v2_str,
-    ) -> DUCKDB_V2_ERROR {
+    ) -> u32 {
         let s = unsafe { v2_str_to_string(*text) };
         SET_TEXT_SEEN.with(|t| *t.borrow_mut() = Some(s));
-        DUCKDB_V2_ERROR::DUCKDB_V2_ERROR_NONE
+        DUCKDB_V2_ERROR::DUCKDB_V2_ERROR_NONE.0
     }
 
     fn mock_error_table() -> [*const (); 552] {
         let mut table = [std::ptr::null::<()>(); 552];
-        let fn_destroy: unsafe extern "C" fn(*mut duckdb_v2_error_info_handle) -> DUCKDB_V2_ERROR =
+        let fn_destroy: unsafe extern "C" fn(*mut duckdb_v2_error_info_handle) -> u32 =
             mock_destroy;
-        let fn_read_code: unsafe extern "C" fn(
-            duckdb_v2_error_info_handle,
-            *mut DUCKDB_V2_ERROR,
-        ) -> DUCKDB_V2_ERROR = mock_get_code;
+        let fn_read_code: unsafe extern "C" fn(duckdb_v2_error_info_handle, *mut u32) -> u32 =
+            mock_get_code;
         let fn_read_text: unsafe extern "C" fn(
             duckdb_v2_error_info_handle,
             *mut duckdb_v2_str,
-        ) -> DUCKDB_V2_ERROR = mock_get_text;
+        ) -> u32 = mock_get_text;
         let fn_read_raw: unsafe extern "C" fn(
             duckdb_v2_error_info_handle,
             *mut duckdb_v2_str,
-        ) -> DUCKDB_V2_ERROR = mock_get_raw_text;
-        let fn_write_code: unsafe extern "C" fn(
-            duckdb_v2_error_info_handle,
-            DUCKDB_V2_ERROR,
-        ) -> DUCKDB_V2_ERROR = mock_set_code;
+        ) -> u32 = mock_get_raw_text;
+        let fn_write_code: unsafe extern "C" fn(duckdb_v2_error_info_handle, u32) -> u32 =
+            mock_set_code;
         let fn_write_text: unsafe extern "C" fn(
             duckdb_v2_error_info_handle,
             *const duckdb_v2_str,
-        ) -> DUCKDB_V2_ERROR = mock_set_text;
+        ) -> u32 = mock_set_text;
         table[SLOT_ERROR_INFO_DESTROY] = fn_destroy as *const ();
         table[SLOT_ERROR_INFO_GET_CODE] = fn_read_code as *const ();
         table[SLOT_ERROR_INFO_GET_TEXT] = fn_read_text as *const ();
@@ -378,6 +374,25 @@ mod tests {
         table[SLOT_ERROR_INFO_SET_CODE] = fn_write_code as *const ();
         table[SLOT_ERROR_INFO_SET_TEXT] = fn_write_text as *const ();
         table
+    }
+
+    #[test]
+    fn error_info_handles_future_unknown_c_error_code_without_ub() {
+        let table = mock_error_table();
+        let _guard = DispatchTestGuard::lock_and_install(&table);
+        let mut backing = ffi::_duckdb_v2_error_info {
+            internal_ptr: std::ptr::null_mut(),
+        };
+        RETURN_ERR.with(|c| c.set(false));
+        RETURN_NULL_TEXT.with(|c| c.set(true));
+        MOCK_CODE.with(|c| c.set(8005));
+        let info = unsafe { ErrorInfo::from_raw(&raw mut backing) };
+        assert_eq!(info.code(), Some(DUCKDB_V2_ERROR::from_raw(8005)));
+        let err = info.into_v2_error(DUCKDB_V2_ERROR::DUCKDB_V2_ERROR_API);
+        assert_eq!(err.code, DUCKDB_V2_ERROR::from_raw(8005));
+        assert!(err.message.contains("8005"));
+        MOCK_CODE.with(|c| c.set(DUCKDB_V2_ERROR::DUCKDB_V2_ERROR_QUERY_BINDER.0));
+        RETURN_NULL_TEXT.with(|c| c.set(false));
     }
 
     #[test]

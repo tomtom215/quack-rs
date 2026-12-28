@@ -661,6 +661,21 @@ fn overlapping_list_views_are_refused() {
         imports(&con, schema(), view(&[2, 0], &[1, 2]), 2, "INTEGER[]"),
         ["[3]", "[1, 2]"]
     );
+    // LOW-01: valid ListView whose row 0 is empty (`size == 0`) with a non-zero
+    // offset on row 1 must not falsely seed `lowest` from row 0's offset.
+    let view4 = |offsets: &[i32], sizes: &[i32]| {
+        arr(
+            2,
+            0,
+            0,
+            vec![vec![], bytes(offsets), bytes(sizes)],
+            vec![ints(&[10, 20, 30, 40], 0)],
+        )
+    };
+    assert_eq!(
+        imports(&con, schema(), view4(&[0, 2], &[0, 2]), 2, "INTEGER[]"),
+        ["[]", "[30, 40]"]
+    );
 }
 
 /// A dictionary of more than 2048 rows under a struct with NULL rows: the

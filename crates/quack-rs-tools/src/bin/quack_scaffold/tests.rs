@@ -193,3 +193,27 @@ fn next_steps_name_the_submodule_branch_and_the_stamp() {
         "{text}"
     );
 }
+
+#[test]
+fn med14_cli_supports_double_dash_and_duckdb_2_0_and_capi_v2_flags() {
+    let args = parse_ok(&format!("{REQUIRED} -- demo"));
+    assert_eq!(args.config.name, "demo");
+
+    let args_2_0 = parse_ok(&format!("demo {REQUIRED} --duckdb-2-0"));
+    assert!(args_2_0.config.use_duckdb_2_0);
+    assert_eq!(
+        args_2_0.config.target_duckdb_version,
+        quack_rs::DUCKDB_API_VERSION_1_5_6
+    );
+    assert!(generate_scaffold_with_warnings(&args_2_0.config).is_ok());
+
+    let args_v2 = parse_ok(&format!("demo {REQUIRED} --capi-v2-unstable"));
+    assert!(args_v2.config.use_c_api_v2);
+    assert_eq!(
+        args_v2.config.target_duckdb_version,
+        quack_rs_tools::scaffold::DISTRIBUTION_DUCKDB_VERSION
+    );
+    let scaffold = generate_scaffold_with_warnings(&args_v2.config).unwrap();
+    let text = next_steps(&args_v2.config, &args_v2.dir, &scaffold.files);
+    assert!(text.contains("--abi-type C_STRUCT_UNSTABLE"), "{text}");
+}

@@ -127,15 +127,45 @@ impl ReplacementScanInfo {
     ///
     /// This is the most common use case: passing the original file path/name
     /// to the underlying table function.
+    ///
+    /// If `value` exceeds [`crate::vector::string::MAX_STRING_LEN`] or
+    /// `duckdb_create_varchar_length` returns null, this method records the
+    /// error via [`set_error`][Self::set_error] instead of passing a null
+    /// `duckdb_value` to `DuckDB`. Use
+    /// [`try_add_varchar_parameter`][Self::try_add_varchar_parameter] to handle
+    /// errors explicitly.
     pub fn add_varchar_parameter(&self, value: &str) -> &Self {
-        // SAFETY: creates a DuckDB VARCHAR value.
+        if let Err(err) = self.try_add_varchar_parameter(value) {
+            self.set_error(err.as_str());
+        }
+        self
+    }
+
+    /// Fallible version of [`add_varchar_parameter`][Self::add_varchar_parameter].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::error::ExtensionError`] if `value.len()` exceeds
+    /// [`crate::vector::string::MAX_STRING_LEN`] or if
+    /// `duckdb_create_varchar_length` returns null.
+    pub fn try_add_varchar_parameter(
+        &self,
+        value: &str,
+    ) -> Result<&Self, crate::error::ExtensionError> {
+        crate::vector::string::check_string_len(value.len())?;
+        // SAFETY: creates a DuckDB VARCHAR value with verified length <= u32::MAX.
         let duckdb_val = unsafe {
             duckdb_create_varchar_length(
                 value.as_ptr().cast::<std::os::raw::c_char>(),
                 value.len() as u64,
             )
         };
-        // SAFETY: self.info is valid; duckdb_val is a valid newly created value.
+        if duckdb_val.is_null() {
+            return Err(crate::error::ExtensionError::new(
+                "duckdb_create_varchar_length returned null",
+            ));
+        }
+        // SAFETY: self.info is valid; duckdb_val is non-null and newly created.
         unsafe {
             duckdb_replacement_scan_add_parameter(self.info, duckdb_val);
         }
@@ -146,7 +176,7 @@ impl ReplacementScanInfo {
         unsafe {
             duckdb_destroy_value(&raw mut val);
         }
-        self
+        Ok(self)
     }
 
     /// Adds a raw `duckdb_value` parameter to the redirected function call.
@@ -173,10 +203,14 @@ impl ReplacementScanInfo {
     /// Convenience method that creates a `DuckDB` BIGINT value, adds it as a
     /// parameter, and destroys the temporary value.
     pub fn add_i64_parameter(&self, value: i64) -> &Self {
-        // SAFETY: duckdb_create_int64 always returns a valid value.
+        // SAFETY: creates a DuckDB BIGINT value.
         let duckdb_val = unsafe { libduckdb_sys::duckdb_create_int64(value) };
+        if duckdb_val.is_null() {
+            self.set_error("duckdb_create_int64 returned null");
+            return self;
+        }
         // SAFETY: `self.info` is the handle DuckDB passed to the callback, and
-        // `duckdb_val` was just created.
+        // `duckdb_val` is non-null and newly created.
         unsafe {
             duckdb_replacement_scan_add_parameter(self.info, duckdb_val);
         }
@@ -195,10 +229,14 @@ impl ReplacementScanInfo {
     /// Convenience method that creates a `DuckDB` BOOLEAN value, adds it as a
     /// parameter, and destroys the temporary value.
     pub fn add_bool_parameter(&self, value: bool) -> &Self {
-        // SAFETY: duckdb_create_bool always returns a valid value.
+        // SAFETY: creates a DuckDB BOOLEAN value.
         let duckdb_val = unsafe { libduckdb_sys::duckdb_create_bool(value) };
+        if duckdb_val.is_null() {
+            self.set_error("duckdb_create_bool returned null");
+            return self;
+        }
         // SAFETY: `self.info` is the handle DuckDB passed to the callback, and
-        // `duckdb_val` was just created.
+        // `duckdb_val` is non-null and newly created.
         unsafe {
             duckdb_replacement_scan_add_parameter(self.info, duckdb_val);
         }

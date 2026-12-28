@@ -482,6 +482,7 @@ impl TableFunctionBuilder {
         con: duckdb_connection,
         snapshot: Option<&core::cell::RefCell<Option<super::collision::ExistingTableFunctions>>>,
     ) -> Result<(), ExtensionError> {
+        self.validate_offline()?;
         let name = self.name().to_owned();
         // SAFETY: forwarded from this method's own contract.
         unsafe { super::collision::refuse_taken_table_function_name(con, snapshot, &name) }?;

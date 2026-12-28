@@ -86,10 +86,9 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 SITE_URL = "https://quack-rs.com"
 DOCS_RS_LATEST = tuple(f"https://docs.rs/{crate}/latest/" for crate in ("quack-rs", "quack-rs-tools"))
 
-# The oldest release line published: 0.19, the oldest line SECURITY.md still
-# lists as supported (0.18 is end-of-life there since 0.20.0). Raise this when a
-# line reaches end of life; scripts/check-release-metadata.py fails while the
-# two disagree.
+# The oldest release line published: 0.21, the oldest line SECURITY.md still
+# lists as supported. Raise this when a line reaches end of life;
+# scripts/check-release-metadata.py fails while the two disagree.
 MIN_RELEASE = (0, 21, 0)
 
 # Every tag up to and including v0.18.0 was built by docs.yml with this
@@ -106,8 +105,9 @@ MDBOOK_SHA256 = {
 }
 
 TAG_RE = re.compile(r"^v(\d+)\.(\d+)\.(\d+)$")
-# What git archive / the working-tree copy needs to build a book.
-BOOK_PATHS = ["book.toml", "book", "scripts"]
+# What git archive / the working-tree copy needs to build a book (including
+# root CHANGELOG.md referenced by `{{#include ../../../CHANGELOG.md}}`).
+BOOK_PATHS = ["book.toml", "book", "scripts", "CHANGELOG.md"]
 SWITCHER_SRC = REPO_ROOT / "book" / "versioning"
 VERSIONS_PLACEHOLDER = "/*@@VERSIONS@@*/ null"
 INJECT_MARK = "<!-- versioned-site -->"
@@ -194,17 +194,39 @@ def export_tree(ref: str | None, dest: Path) -> None:
             src = REPO_ROOT / name
             if src.is_dir():
                 shutil.copytree(src, dest / name, ignore=shutil.ignore_patterns("book", "target"))
-            else:
+            elif src.exists():
                 shutil.copy2(src, dest / name)
         return
+    present = [
+        p
+        for p in run(["git", "ls-tree", "--name-only", ref, "--", *BOOK_PATHS], cwd=REPO_ROOT).splitlines()
+        if p
+    ]
     archive = subprocess.run(
-        ["git", "archive", "--format=tar", ref, *BOOK_PATHS],
+        ["git", "archive", "--format=tar", ref, *present],
         cwd=REPO_ROOT,
         capture_output=True,
         check=True,
     ).stdout
     with tarfile.open(fileobj=io.BytesIO(archive)) as tar:
         tar.extractall(dest, filter="data")
+
+
+UNRESOLVED_INCLUDE_RE = re.compile(r"\{\{#include\s+[^}<\s]+\}\}|Could not read file for link")
+
+
+def assert_no_unresolved_includes(out: Path, slug: str) -> None:
+    """Fail loudly if mdBook left any unresolved `{{#include ...}}` directive in HTML (HIGH-09)."""
+    broken = [
+        p.relative_to(out).as_posix()
+        for p in sorted(out.rglob("*.html"))
+        if UNRESOLVED_INCLUDE_RE.search(p.read_text(encoding="utf-8", errors="replace"))
+    ]
+    if broken:
+        raise SystemExit(
+            f"error: {slug} rendered unresolved mdBook include directive(s) in: "
+            + ", ".join(broken)
+        )
 
 
 def build_book(build: Build, work: Path, tools: Path) -> Path:
@@ -220,6 +242,7 @@ def build_book(build: Build, work: Path, tools: Path) -> Path:
     # was excluded by export_tree.
     run([str(mdbook), "build"], cwd=tree)
     out = tree / "book" / "book"
+    assert_no_unresolved_includes(out, build.slug)
     if (tree / "scripts" / "seo-postbuild.py").is_file():
         run([sys.executable, "scripts/seo-postbuild.py", str(out)], cwd=tree)
     return out

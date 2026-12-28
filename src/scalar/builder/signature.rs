@@ -211,19 +211,30 @@ pub unsafe fn reject_duplicate_overloads(
     name: &str,
     signatures: &[Vec<ParamRef<'_>>],
 ) -> Result<(), ExtensionError> {
-    let render = |how| -> Vec<(Vec<String>, Option<String>)> {
-        signatures
-            .iter()
-            // SAFETY: forwarded from this function's own contract.
-            .map(|params| unsafe { signature_parts(params, how) })
-            .collect()
-    };
-    let (keys, exact) = (render(Render::Overload), render(Render::Exact));
-    let (key_shapes, shapes) = (as_shapes(&keys), as_shapes(&exact));
+    let keys: Vec<(Vec<String>, Option<String>)> = signatures
+        .iter()
+        // SAFETY: forwarded from this function's own contract.
+        .map(|params| unsafe { signature_parts(params, Render::Overload) })
+        .collect();
+    let key_shapes = as_shapes(&keys);
     match first_overlap(&key_shapes) {
         None => Ok(()),
         Some((first, second)) => {
-            let why = if shapes_overlap(shapes[first], shapes[second]) {
+            // Render exact parameter types only for the two colliding overloads
+            // on the error path, halving FFI/allocation work on valid sets (`PERF-08`).
+            // SAFETY: forwarded from this function's own contract.
+            let exact_first = unsafe { signature_parts(&signatures[first], Render::Exact) };
+            // SAFETY: as above.
+            let exact_second = unsafe { signature_parts(&signatures[second], Render::Exact) };
+            let shape_first = Shape {
+                fixed: &exact_first.0,
+                varargs: exact_first.1.as_deref(),
+            };
+            let shape_second = Shape {
+                fixed: &exact_second.0,
+                varargs: exact_second.1.as_deref(),
+            };
+            let why = if shapes_overlap(shape_first, shape_second) {
                 String::new()
             } else {
                 format!(" ({OVERLOAD_RULE})")
@@ -232,8 +243,8 @@ pub unsafe fn reject_duplicate_overloads(
                 "function set '{name}': overload {first} ({a}) and overload {second} ({b}) \
                  accept the same arguments{why}; DuckDB would accept the set but fail every \
                  such call with \"Could not choose a best candidate function\"",
-                a = display_shape(shapes[first]),
-                b = display_shape(shapes[second]),
+                a = display_shape(shape_first),
+                b = display_shape(shape_second),
             )))
         }
     }
@@ -250,14 +261,41 @@ fn as_shapes(parts: &[(Vec<String>, Option<String>)]) -> Vec<Shape<'_>> {
         .collect()
 }
 
-/// The indices of the first pair of overlapping shapes, lowest first.
+/// The indices of the first pair of overlapping shapes, lowest `(second, first)`
+/// first. Uses an `O(1)` hash map for fixed-arity overloads so non-varargs sets
+/// scale linearly (`PERF-08`), falling back to pairwise comparison only against
+/// varargs overloads.
 fn first_overlap(shapes: &[Shape<'_>]) -> Option<(usize, usize)> {
-    shapes.iter().enumerate().find_map(|(j, shape)| {
-        shapes[..j]
-            .iter()
-            .position(|earlier| shapes_overlap(*earlier, *shape))
-            .map(|i| (i, j))
-    })
+    let mut fixed_seen: std::collections::HashMap<&[String], usize> =
+        std::collections::HashMap::with_capacity(shapes.len());
+    let mut varargs_seen: Vec<usize> = Vec::new();
+    for (j, &shape) in shapes.iter().enumerate() {
+        if shape.varargs.is_none() {
+            let mut earliest = fixed_seen.get(shape.fixed).copied();
+            for &i in &varargs_seen {
+                if earliest.is_some_and(|e| i >= e) {
+                    break;
+                }
+                if shapes_overlap(shapes[i], shape) {
+                    earliest = Some(i);
+                    break;
+                }
+            }
+            if let Some(i) = earliest {
+                return Some((i, j));
+            }
+            fixed_seen.insert(shape.fixed, j);
+        } else {
+            if let Some(i) = shapes[..j]
+                .iter()
+                .position(|&earlier| shapes_overlap(earlier, shape))
+            {
+                return Some((i, j));
+            }
+            varargs_seen.push(j);
+        }
+    }
+    None
 }
 
 /// Renders a shape for an error message: `BIGINT, VARCHAR...`, or `()` for

@@ -152,7 +152,7 @@ pub fn parse_description_yml(content: &str) -> Result<DescriptionYml, ExtensionE
         }
         _ => extension.scalar("license")?,
     };
-    if license.is_empty() {
+    if license.trim().is_empty() {
         return Err(missing("extension.license"));
     }
     if let Err(e) = validate_spdx_license(&license) {
@@ -174,7 +174,7 @@ pub fn parse_description_yml(content: &str) -> Result<DescriptionYml, ExtensionE
     }
 
     let github = repo.scalar("github")?;
-    if github.is_empty() {
+    if github.trim().is_empty() {
         return Err(missing("repo.github"));
     }
     if !crate::validate::is_github_repo(&github) {
@@ -186,7 +186,7 @@ pub fn parse_description_yml(content: &str) -> Result<DescriptionYml, ExtensionE
     }
 
     let git_ref = repo.scalar("ref")?;
-    if git_ref.is_empty() {
+    if git_ref.trim().is_empty() {
         return Err(missing("repo.ref"));
     }
     warn_unless_commit_hash("repo.ref", &git_ref, &mut warnings);
@@ -295,7 +295,7 @@ fn warn_about_ignored_opt_ins(list: &str, warnings: &mut Vec<String>) {
 /// `0.10` the float 0.1. Fields this parser does not read
 /// (`custom_toolchain_script: true`, a real boolean) are left alone.
 fn warn_about_yaml_1_1_retyping(sections: &[&Fields<'_>], warnings: &mut Vec<String>) {
-    const READ_AS_TEXT: [&str; 15] = [
+    const READ_AS_TEXT: [&str; 16] = [
         "name",
         "description",
         "version",
@@ -306,6 +306,7 @@ fn warn_about_yaml_1_1_retyping(sections: &[&Fields<'_>], warnings: &mut Vec<Str
         "requires_toolchains",
         "excluded_platforms",
         "opt_in_platforms",
+        "maintainers",
         "github",
         "ref",
         "ref_next",
@@ -314,19 +315,33 @@ fn warn_about_yaml_1_1_retyping(sections: &[&Fields<'_>], warnings: &mut Vec<Str
     ];
     for fields in sections {
         for entry in fields.entries {
-            let Value::Scalar(ref text) = entry.value else {
-                continue;
-            };
-            if !entry.plain || !READ_AS_TEXT.contains(&entry.key.as_str()) {
+            if !READ_AS_TEXT.contains(&entry.key.as_str()) {
                 continue;
             }
-            if let Some(kind) = yaml11::implicit_type(text) {
-                warnings.push(format!(
-                    "{}.{}: the unquoted value '{text}' is {kind}, not text, to YAML 1.1 \
-                     readers such as PyYAML, which the community-extensions build uses; quote \
-                     it",
-                    fields.section, entry.key
-                ));
+            match &entry.value {
+                Value::Scalar(text) if entry.plain => {
+                    if let Some(kind) = yaml11::implicit_type(text) {
+                        warnings.push(format!(
+                            "{}.{}: the unquoted value '{text}' is {kind}, not text, to YAML 1.1 \
+                             readers such as PyYAML, which the community-extensions build uses; quote \
+                             it",
+                            fields.section, entry.key
+                        ));
+                    }
+                }
+                Value::Seq(_) => {
+                    for text in &entry.plain_items {
+                        if let Some(kind) = yaml11::implicit_type(text) {
+                            warnings.push(format!(
+                                "{}.{}: the unquoted list entry '{text}' is {kind}, not text, to \
+                                 YAML 1.1 readers such as PyYAML, which the community-extensions \
+                                 build uses; quote it",
+                                fields.section, entry.key
+                            ));
+                        }
+                    }
+                }
+                _ => {}
             }
         }
     }
@@ -387,7 +402,7 @@ impl<'a> Fields<'a> {
             return Ok(String::new());
         };
         let value = self.scalar(key)?;
-        if value.is_empty() {
+        if value.trim().is_empty() {
             return Err(ExtensionError::new(format!(
                 "description.yml: line {}: 'repo.{key}' is present but empty: the community \
                  build then checks out no revision when it builds for DuckDB {release}; give \
@@ -399,10 +414,11 @@ impl<'a> Fields<'a> {
         Ok(value)
     }
 
-    /// A single-valued field that must be present and non-empty.
+    /// A single-valued field that must be present and non-empty (not blank
+    /// whitespace, `MED-13`).
     fn required(&self, key: &str) -> Result<String, ExtensionError> {
         let value = self.scalar(key)?;
-        if value.is_empty() {
+        if value.trim().is_empty() {
             return Err(missing(&format!("{}.{key}", self.section)));
         }
         Ok(value)
@@ -482,10 +498,14 @@ impl<'a> Fields<'a> {
         match &entry.value {
             Value::Null => Ok(Vec::new()),
             Value::Scalar(name) => {
+                let trimmed = name.trim();
+                if trimmed.is_empty() {
+                    return Ok(Vec::new());
+                }
                 warnings.push(format!(
                     "extension.maintainers should be a list; read '{name}' as its only entry"
                 ));
-                Ok(vec![name.trim().to_string()])
+                Ok(vec![trimmed.to_string()])
             }
             Value::Seq(items) => {
                 let mut names = Vec::with_capacity(items.len());

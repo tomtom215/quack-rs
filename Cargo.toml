@@ -118,6 +118,13 @@ duckdb-1-5-4 = ["duckdb-1-5-3"]
 ##   `AbiPolicy::Strict`)
 ##
 ## Requires `libduckdb-sys >= 1.20000.0`. Implies `duckdb-1-5-4`.
+##
+## **Workspace feature unification note:** Cargo unifies enabled features across
+## all members of a workspace. Enabling `duckdb-1-5*` or `duckdb-2-0` in one
+## member lifts `abi::uses_unstable_api()`, `abi::default_api_version()`, and
+## `abi::min_required_slots()` for sibling v1 crates in the same workspace
+## (pass `EntryPointOptions::api_version("v1.2.0")` per entry point or separate
+## workspaces if sibling crates target older DuckDB hosts).
 duckdb-2-0 = ["duckdb-1-5-4"]
 
 ## Enables the opt-in DuckDB 2.0 C Extension API **v2** entry-point and core
@@ -127,12 +134,13 @@ duckdb-2-0 = ["duckdb-1-5-4"]
 ## **Unstable ABI**: DuckDB 2.0.1 LTS marks C API v2 as `C_STRUCT_UNSTABLE`
 ## (pinned to the exact DuckDB release version). Extensions using `quack_rs::v2`
 ## must stamp `--abi-type C_STRUCT_UNSTABLE --duckdb-version v2.0.1` and export
-## `<name>_init_c_api_v2`. Additive with all v1 features (`--all-features`).
+## `<name>_init_c_api_v2`.
 ##
-## Self-contained ABI definitions (does not require `libduckdb-sys`'s
-## `loadable-extension-v2` feature, preserving compatibility with older
-## `libduckdb-sys` 1.4.4–1.5.6 lockfiles). Implies `duckdb-2-0`.
-capi-v2-unstable = ["duckdb-2-0"]
+## Truly additive with all v1 features (`--all-features`) and self-contained:
+## does not imply `duckdb-2-0` or `libduckdb-sys/loadable-extension-v2`, so
+## enabling `capi-v2-unstable` in one workspace member never alters sibling v1
+## crates' ABI defaults or `libduckdb-sys` floor (`1.4.4–2.0.x`).
+capi-v2-unstable = []
 
 [dependencies]
 # `libduckdb-sys` numbers DuckDB vX.Y.Z as 1.(10000*X + 100*Y + Z).N, so `<1.20100`

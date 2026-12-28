@@ -13,6 +13,8 @@ use std::{env, fs};
 const SKIPPED: &[&str] = &["changelog.md"];
 
 fn collect(dir: &Path, out: &mut Vec<PathBuf>) {
+    // Re-run when a page or subdirectory is added or removed anywhere under `book/src`.
+    println!("cargo:rerun-if-changed={}", dir.display());
     let entries =
         fs::read_dir(dir).unwrap_or_else(|e| panic!("cannot read {}: {e}", dir.display()));
     let mut paths: Vec<PathBuf> = entries
@@ -70,8 +72,6 @@ fn main() {
         .expect("writing to a String cannot fail");
         println!("cargo:rerun-if-changed={abs}");
     }
-    // Re-run when a page is added or removed.
-    println!("cargo:rerun-if-changed={}", book_src.display());
 
     let out = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR is set by cargo")).join("pages.rs");
     fs::write(&out, code).unwrap_or_else(|e| panic!("cannot write {}: {e}", out.display()));

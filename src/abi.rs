@@ -600,9 +600,27 @@ pub unsafe fn engine_version() -> Option<String> {
 }
 
 /// Cached parsed engine version `(major, minor, patch)` packed into a single
-/// `AtomicU64` (`0` = not yet recorded).
+/// `AtomicU64`:
+/// - `0` = not yet probed
+/// - tag byte `1` = parsed `(major, minor, patch)`
+/// - tag byte `2` = probed an engine version string that could not be parsed
 #[cfg(not(test))]
 static CACHED_ENGINE_VERSION: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// Sentinel word stored in `CACHED_ENGINE_VERSION` when `engine_version()`
+/// succeeded but returned a string without a parseable `vX.Y.Z` prefix,
+/// preventing repeated `catch_unwind` + FFI probes on every temporal check
+/// (`MED-10`).
+#[cfg(not(test))]
+const UNPARSEABLE_VERSION_SENTINEL: u64 = 2_u64 << 56;
+
+/// Parses a `vX.Y.Z` prefix, stripping optional `-dev...` / `+build...`
+/// suffixes (used only for runtime capability detection in
+/// [`cached_engine_version`], never for exact ABI layout table lookup).
+pub(crate) fn parse_engine_version_prefix(version: &str) -> Option<(u64, u64, u64)> {
+    let prefix = version.split(['-', '+']).next()?;
+    parse_version(prefix)
+}
 
 /// Packs `(major, minor, patch)` into a non-zero `u64` tag word for
 /// `CACHED_ENGINE_VERSION` (`0` means unknown).
@@ -616,7 +634,7 @@ fn pack_engine_version(major: u64, minor: u64, patch: u64) -> u64 {
 /// Unpacks a previously stored engine-version word from [`pack_engine_version`].
 fn unpack_engine_version(bits: u64) -> Option<(u64, u64, u64)> {
     let [tag, _, ma0, ma1, mi0, mi1, pa0, pa1] = bits.to_be_bytes();
-    if tag == 0 {
+    if tag != 1 {
         return None;
     }
     Some((
@@ -630,9 +648,14 @@ fn unpack_engine_version(bits: u64) -> Option<(u64, u64, u64)> {
 /// accepted in `init_dispatch_table`.
 #[cfg(not(test))]
 pub(crate) fn record_cached_engine_version(version: Option<&str>) {
-    if let Some((ma, mi, pa)) = version.and_then(parse_version) {
+    if let Some((ma, mi, pa)) = version.and_then(parse_engine_version_prefix) {
         CACHED_ENGINE_VERSION.store(
             pack_engine_version(ma, mi, pa),
+            core::sync::atomic::Ordering::Relaxed,
+        );
+    } else if version.is_some() {
+        CACHED_ENGINE_VERSION.store(
+            UNPARSEABLE_VERSION_SENTINEL,
             core::sync::atomic::Ordering::Relaxed,
         );
     }
@@ -667,20 +690,27 @@ pub(crate) fn cached_engine_version() -> Option<(u64, u64, u64)> {
             return unpack_engine_version(cached);
         }
         // Probe once via `catch_unwind` so calling before `duckdb_rs_extension_api_init`
-        // never panics, and only cache once a real version is observed.
+        // never panics, and cache both parsed versions (including `-dev` prefixes)
+        // and an explicit unparseable sentinel so probes never repeat on hot paths.
         let probed = std::panic::catch_unwind(|| {
             // SAFETY: guarded by `catch_unwind`; if initialised, slot 7 is safe to read.
             unsafe { engine_version() }
         })
         .ok()
         .flatten();
-        if let Some((ma, mi, pa)) = probed.as_deref().and_then(parse_version) {
+        if let Some((ma, mi, pa)) = probed.as_deref().and_then(parse_engine_version_prefix) {
             CACHED_ENGINE_VERSION.store(
                 pack_engine_version(ma, mi, pa),
                 core::sync::atomic::Ordering::Relaxed,
             );
             Some((ma, mi, pa))
         } else {
+            if probed.is_some() {
+                CACHED_ENGINE_VERSION.store(
+                    UNPARSEABLE_VERSION_SENTINEL,
+                    core::sync::atomic::Ordering::Relaxed,
+                );
+            }
             None
         }
     }
@@ -689,10 +719,10 @@ pub(crate) fn cached_engine_version() -> Option<(u64, u64, u64)> {
 /// The `DuckDB` release this extension declares it was built against, if any.
 ///
 /// Set `QUACK_RS_TARGET_DUCKDB_VERSION` when building — to the exact release
-/// whose headers `libduckdb-sys` resolved to, e.g. `v1.5.5`. [`check`] then
-/// short-circuits to [`AbiCheck::Compatible`] whenever it equals the running
-/// engine's version, without needing that release in [`expected_slot_count`]'s
-/// table.
+/// whose headers `libduckdb-sys` resolved to, e.g. `v1.5.5` or `v2.0.2`.
+/// [`check`] then short-circuits to [`AbiCheck::Compatible`] whenever it
+/// equals the running engine's version, without needing that release in
+/// [`expected_slot_count`]'s table.
 ///
 /// **This is what keeps an extension working across a `DuckDB` release.** When
 /// `DuckDB` ships a new version, the community-extensions repository rebuilds
@@ -704,13 +734,13 @@ pub(crate) fn cached_engine_version() -> Option<(u64, u64, u64)> {
 ///
 /// The value is an assertion by the build, not a proof. [`check`] cross-checks it
 /// against [`expected_slot_count`] when the declared release is a known one and
-/// reports [`AbiCheck::DeclaredVersionMismatch`] if they disagree. For a release
-/// the table does not list it lets [`AbiPolicy::Strict`] load, but it does not
-/// widen what the entry point reads from the engine's table: that stays what
-/// `DuckDB` guarantees for the C API version the extension asked for (546 slots
-/// for C API v1.5.6 or later), so a wrong declaration cannot make the bindings
-/// read past the table, and a slot past the guarantee is NULL (QRS-007 in
-/// `AUDIT.md` section 16).
+/// reports [`AbiCheck::DeclaredVersionMismatch`] if they disagree. For an
+/// unlisted 1.x release it lets [`AbiPolicy::Strict`] load while bounding table
+/// reads to what `DuckDB` guarantees for the requested C API version (546 slots
+/// for C API v1.5.6+, `QRS-007`). For a matching unlisted `DuckDB` 2.x release
+/// (`>= v2.0.0`) with C API `>= v1.5.6`, `DuckDB` 2.0.0+ guarantees at least
+/// 548 slots, allowing `duckdb-2-0` builds to load cleanly under
+/// [`AbiPolicy::Strict`].
 #[must_use]
 pub fn built_against_version() -> Option<&'static str> {
     parse_declared_version(option_env!("QUACK_RS_BUILT_AGAINST_DUCKDB"))
@@ -1675,5 +1705,21 @@ mod tests {
             unpack_engine_version(saturated),
             Some((u64::from(u16::MAX), 2, 3))
         );
+    }
+
+    #[test]
+    fn parse_engine_version_prefix_accepts_dev_and_build_suffixes() {
+        assert_eq!(parse_engine_version_prefix("v2.0.1"), Some((2, 0, 1)));
+        assert_eq!(
+            parse_engine_version_prefix("v2.0.1-dev123"),
+            Some((2, 0, 1))
+        );
+        assert_eq!(parse_engine_version_prefix("v2.0.0+gabc"), Some((2, 0, 0)));
+        assert_eq!(
+            parse_engine_version_prefix("v1.5.6-rc1+meta"),
+            Some((1, 5, 6))
+        );
+        assert_eq!(parse_engine_version_prefix("unknown"), None);
+        assert_eq!(parse_engine_version_prefix(""), None);
     }
 }

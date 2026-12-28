@@ -155,7 +155,7 @@ impl<'a> Cursor<'_, 'a, '_> {
                             "line {line}: an anchored node cannot be another anchor or an alias"
                         ))
                     }
-                    Some(_) => self.node(depth)?,
+                    Some(_) => self.node(depth + 1)?,
                 };
                 self.doc.resolve(name, &value);
                 Ok(value)
@@ -190,24 +190,28 @@ impl<'a> Cursor<'_, 'a, '_> {
     }
 
     /// After a key or item that began at `key_start`: an optional `: value`.
-    /// Returns whether one was there.
+    /// Returns `Some(value)` when a `:` was present (with `Value::Null` when
+    /// omitted after `:`), or `None` when no `:` followed.
     fn optional_value(
         &mut self,
         key_start: (usize, usize),
         depth: usize,
         closing: char,
-    ) -> Result<bool, String> {
+    ) -> Result<Option<Value>, String> {
         if self.peek() != Some(':') {
-            return Ok(false);
+            return Ok(None);
         }
         self.check_key_extent(key_start)?;
         self.pos += 1;
         self.skip()?;
-        if !matches!(self.peek(), Some(',') | None) && self.peek() != Some(closing) {
-            self.node(depth)?;
+        let val = if !matches!(self.peek(), Some(',') | None) && self.peek() != Some(closing) {
+            let v = self.node(depth)?;
             self.skip()?;
-        }
-        Ok(true)
+            v
+        } else {
+            Value::Null
+        };
+        Ok(Some(val))
     }
 
     /// `PyYAML` takes a node for a mapping key only if the `:` after it is on
@@ -254,6 +258,8 @@ impl<'a> Cursor<'_, 'a, '_> {
                 Some(_) => {}
             }
             let key_start = (self.seg, self.pos);
+            let key_line = self.line();
+            let key_is_plain = !matches!(self.peek(), Some('"' | '\'' | '&' | '*'));
             let item = self.node(depth + 1)?;
             self.skip()?;
             // `[key: value]` is a one-entry mapping.
@@ -261,7 +267,17 @@ impl<'a> Cursor<'_, 'a, '_> {
             if pair && matches!(item, Value::Seq(_) | Value::Mapping) {
                 return Err(collection_key(self.line()));
             }
-            self.optional_value(key_start, depth + 1, ']')?;
+            if let Some(val) = self.optional_value(key_start, depth + 1, ']')? {
+                if key_is_plain
+                    && matches!(&item, Value::Scalar(s) if s == "<<")
+                    && !super::is_mergeable(&val)
+                {
+                    return Err(format!(
+                        "line {key_line}: a `<<` merge key needs a mapping (or a list of them); \
+                         PyYAML refuses this value"
+                    ));
+                }
+            }
             let item = if pair { Value::Mapping } else { item };
             if self.read && matches!(item, Value::Seq(_) | Value::Mapping) {
                 return Err(format!(
@@ -318,12 +334,25 @@ impl<'a> Cursor<'_, 'a, '_> {
                 Some(_) => {}
             }
             let key_start = (self.seg, self.pos);
+            let key_line = self.line();
+            let key_is_plain = !matches!(self.peek(), Some('"' | '\'' | '&' | '*'));
             let key = self.node(depth + 1)?;
             if matches!(key, Value::Seq(_) | Value::Mapping) {
                 return Err(collection_key(self.line()));
             }
             self.skip()?;
-            self.optional_value(key_start, depth + 1, '}')?;
+            let val = self
+                .optional_value(key_start, depth + 1, '}')?
+                .unwrap_or(Value::Null);
+            if key_is_plain
+                && matches!(&key, Value::Scalar(s) if s == "<<")
+                && !super::is_mergeable(&val)
+            {
+                return Err(format!(
+                    "line {key_line}: a `<<` merge key needs a mapping (or a list of them); \
+                     PyYAML refuses this value"
+                ));
+            }
             match self.peek() {
                 Some(',') => self.pos += 1,
                 Some('}') => {
@@ -410,6 +439,9 @@ impl<'a> Cursor<'_, 'a, '_> {
             );
         }
         check_timestamp(&value, line)?;
+        if self.read {
+            self.doc.read_plain_items.push(value.clone());
+        }
         Ok(match value.as_str() {
             "~" | "null" | "Null" | "NULL" => Value::Null,
             _ => Value::Scalar(value),

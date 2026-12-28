@@ -165,14 +165,26 @@ fn the_extension_version_fits_the_footer_field() {
         git(dir, &["tag", "-d", tag]);
     }
 
-    for size in [32, 33, 40] {
-        let tag = "v".repeat(size + 1);
-        git(dir, &["tag", &tag]);
-        let out = run(dir, "make", &["-s", "-f", "version.mk", "show"], &[]);
-        assert!(!out.status.success());
-        assert!(String::from_utf8_lossy(&out.stderr).contains("32 bytes"));
-        git(dir, &["tag", "-d", &tag]);
+    // Tags over 32 bytes fall back to the short commit hash (never aborting
+    // `make configure`), while explicit EXTENSION_VERSION overrides over 32
+    // bytes still fail validation (`MED-14`).
+    for tag in [
+        "release-candidate-2026-12-28-rc01",
+        &"v".repeat(33),
+        &"v".repeat(41),
+    ] {
+        git(dir, &["tag", tag]);
+        assert_eq!(extension_version(dir, &block, &[]), hash, "{tag}");
+        git(dir, &["tag", "-d", tag]);
     }
+    let out = run(
+        dir,
+        "make",
+        &["-s", "-f", "version.mk", "show"],
+        &[("EXTENSION_VERSION", "release-candidate-2026-12-28-rc01")],
+    );
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("32 bytes"));
 
     // Exactly 32 bytes fits; of two tags, the first git lists.
     let tag32 = "v1.2.3-abcdefghijklmnopqrstuvwxy";
@@ -186,6 +198,70 @@ fn the_extension_version_fits_the_footer_field() {
     assert_eq!(
         extension_version(dir, &block, &[("EXTENSION_VERSION", "v9")]),
         "v9"
+    );
+}
+
+/// Regression (`MED-14`): `cargo tree` can append `(*)` or a local path after
+/// the crate version; `check_duckdb_pin` must strip those annotations before
+/// decoding the `DuckDB` release.
+#[test]
+#[cfg(unix)]
+#[cfg_attr(miri, ignore = "spawns make")]
+fn check_duckdb_pin_strips_cargo_tree_annotations() {
+    if !have("make") {
+        return;
+    }
+    let config = ScaffoldConfig {
+        name: "demo".to_string(),
+        description: "Demo".to_string(),
+        maintainer: "Jane Doe".to_string(),
+        github_repo: "janedoe/demo".to_string(),
+        use_duckdb_2_0: true,
+        target_duckdb_version: quack_rs::DUCKDB_API_VERSION_1_5_6.to_string(),
+        ..ScaffoldConfig::default()
+    };
+    let files = generate_scaffold(&config).unwrap();
+    let mk = files
+        .into_iter()
+        .find(|f| f.path == "Makefile")
+        .unwrap()
+        .content;
+    let pin = fragment(&mk, "check_duckdb_pin:", "\tfi");
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let bin = dir.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let fake_cargo = bin.join("cargo");
+    std::fs::write(
+        &fake_cargo,
+        "#!/bin/sh\nprintf 'libduckdb-sys v1.20001.0 (*)\\n'\n",
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&fake_cargo, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    std::fs::write(
+        dir.join("pin.mk"),
+        format!("QUACK_RS_TARGET_DUCKDB_VERSION = v2.0.1\n{pin}\n"),
+    )
+    .unwrap();
+    let path = format!(
+        "{}:{}",
+        bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let out = run(
+        dir,
+        "make",
+        &["-s", "-f", "pin.mk", "check_duckdb_pin"],
+        &[("PATH", &path)],
+    );
+    assert!(
+        out.status.success(),
+        "check_duckdb_pin failed on annotated cargo tree output: {}",
+        String::from_utf8_lossy(&out.stderr)
     );
 }
 

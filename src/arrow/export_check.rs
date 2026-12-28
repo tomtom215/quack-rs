@@ -73,6 +73,7 @@ pub(super) struct Rules {
 
 impl Rules {
     /// Whether a value of type `id` is checked under these rules.
+    #[cfg(test)]
     pub(super) const fn applies(self, id: Option<TypeId>) -> bool {
         match id {
             Some(TypeId::Interval) => self.interval,
@@ -122,6 +123,7 @@ unsafe fn is_valid(validity: *mut u64, row: usize) -> bool {
 }
 
 /// The child rows of the valid `rows` of a `LIST` or `MAP` with `entries`.
+#[cfg(test)]
 pub(super) fn list_child_rows(
     entries: &[duckdb_list_entry],
     rows: &[usize],
@@ -141,6 +143,7 @@ pub(super) fn list_child_rows(
 }
 
 /// The child rows of the valid `rows` of an `ARRAY` of `size` elements.
+#[cfg(test)]
 pub(super) fn array_child_rows(
     size: usize,
     rows: &[usize],
@@ -152,86 +155,281 @@ pub(super) fn array_child_rows(
         .collect()
 }
 
-/// Whether `ty` contains, at any depth, a type `rules` check.
+/// Pre-computed traversal plan for a column containing at least one checked
+/// leaf (`INTERVAL`, `HUGEINT`, or `UHUGEINT`), built in a single `O(nodes)`
+/// pass over the column's `LogicalType` with strict nesting bound
+/// [`crate::table::type_check::MAX_TYPE_NESTING`] (`MED-09`, `PERF-07`).
+///
+/// Storing the plan up front eliminates per-level `duckdb_vector_get_column_type`
+/// and `contains_checked` FFI amplification (`O(D^2)` -> `O(D)`) and skips
+/// unchecked sibling fields inside `STRUCT`/`UNION` columns completely.
+enum CheckPlan {
+    Interval,
+    HugeInt,
+    UHugeInt,
+    List { is_map: bool, child: Box<Self> },
+    Array { size: usize, child: Box<Self> },
+    Struct { children: Vec<(usize, Self)> },
+}
+
+/// Wraps an optional owned child `duckdb_logical_type` in RAII [`LogicalType`]
+/// and builds its [`CheckPlan`].
+///
+/// # Safety
+///
+/// `raw_child` must be null or an owned `duckdb_logical_type` handle.
+unsafe fn build_owned_plan(
+    raw_child: duckdb_logical_type,
+    rules: Rules,
+    depth: usize,
+) -> Result<Option<CheckPlan>, ErrorData> {
+    if raw_child.is_null() {
+        return Ok(None);
+    }
+    // SAFETY: `raw_child` is a non-null owned handle per the caller's contract.
+    let owned = unsafe { LogicalType::from_raw(raw_child) };
+    // SAFETY: `owned` is live.
+    unsafe { build_plan(owned.as_raw(), rules, depth) }
+}
+
+/// Builds `(physical_field_idx, CheckPlan)` entries for `STRUCT` or `UNION`
+/// children (`field_offset` is `0` for `STRUCT`, `1` for `UNION` after the tag).
+///
+/// # Safety
+///
+/// `ty` must be a live composite logical type with at least `count` children.
+unsafe fn build_composite_children(
+    ty: duckdb_logical_type,
+    count: usize,
+    field_offset: usize,
+    get_child: unsafe fn(duckdb_logical_type, libduckdb_sys::idx_t) -> duckdb_logical_type,
+    rules: Rules,
+    depth: usize,
+) -> Result<Option<CheckPlan>, ErrorData> {
+    let mut children = Vec::new();
+    for i in 0..count {
+        // SAFETY: `i < count`; returned handle is wrapped immediately in `build_owned_plan`.
+        let raw_child = unsafe { get_child(ty, i as libduckdb_sys::idx_t) };
+        // SAFETY: `raw_child` is null or owned.
+        if let Some(sub) = unsafe { build_owned_plan(raw_child, rules, depth) }? {
+            children.push((i + field_offset, sub));
+        }
+    }
+    Ok((!children.is_empty()).then_some(CheckPlan::Struct { children }))
+}
+
+/// Builds a [`CheckPlan`] for `ty` under `rules` at nesting level `depth`.
+///
+/// Returns `Ok(None)` when no checked leaf exists anywhere under `ty`,
+/// `Ok(Some(plan))` when at least one checked leaf must be inspected, and
+/// `Err` if nesting exceeds [`crate::table::type_check::MAX_TYPE_NESTING`].
 ///
 /// # Safety
 ///
 /// `ty` must be a live logical type.
-unsafe fn contains_checked(ty: duckdb_logical_type, rules: Rules) -> bool {
+unsafe fn build_plan(
+    ty: duckdb_logical_type,
+    rules: Rules,
+    depth: usize,
+) -> Result<Option<CheckPlan>, ErrorData> {
+    use libduckdb_sys::{
+        duckdb_array_type_child_type, duckdb_get_type_id, duckdb_list_type_child_type,
+        duckdb_map_type_key_type, duckdb_map_type_value_type, duckdb_struct_type_child_count,
+        duckdb_struct_type_child_type, duckdb_union_type_member_count,
+        duckdb_union_type_member_type, DUCKDB_TYPE_DUCKDB_TYPE_ARRAY as ARRAY,
+        DUCKDB_TYPE_DUCKDB_TYPE_LIST as LIST, DUCKDB_TYPE_DUCKDB_TYPE_MAP as MAP,
+        DUCKDB_TYPE_DUCKDB_TYPE_STRUCT as STRUCT, DUCKDB_TYPE_DUCKDB_TYPE_UNION as UNION,
+    };
+    if depth > crate::table::type_check::MAX_TYPE_NESTING {
+        return Err(ErrorData::new(
+            DuckDbErrorType::InvalidInput,
+            &format!(
+                "data_chunk_to_arrow: column type nesting exceeds maximum depth of {}",
+                crate::table::type_check::MAX_TYPE_NESTING
+            ),
+        ));
+    }
     // SAFETY: `ty` is live per this function's contract.
+    let raw_id = unsafe { duckdb_get_type_id(ty) };
+    // SAFETY: each child type accessor matches `raw_id` and returns an owned
+    // handle wrapped immediately via `build_owned_plan`.
     unsafe {
-        crate::table::type_check::contains_type(ty, &|raw| {
-            rules.applies(TypeId::try_from_duckdb_type(raw))
-        })
+        match raw_id {
+            LIST => Ok(
+                build_owned_plan(duckdb_list_type_child_type(ty), rules, depth + 1)?.map(|child| {
+                    CheckPlan::List {
+                        is_map: false,
+                        child: Box::new(child),
+                    }
+                }),
+            ),
+            MAP => {
+                let mut children = Vec::new();
+                if let Some(sub) = build_owned_plan(duckdb_map_type_key_type(ty), rules, depth + 1)?
+                {
+                    children.push((0, sub));
+                }
+                if let Some(sub) =
+                    build_owned_plan(duckdb_map_type_value_type(ty), rules, depth + 1)?
+                {
+                    children.push((1, sub));
+                }
+                Ok((!children.is_empty()).then(|| CheckPlan::List {
+                    is_map: true,
+                    child: Box::new(CheckPlan::Struct { children }),
+                }))
+            }
+            ARRAY => {
+                let size = usize::try_from(duckdb_array_type_array_size(ty)).unwrap_or(0);
+                Ok(
+                    build_owned_plan(duckdb_array_type_child_type(ty), rules, depth + 1)?.map(
+                        |child| CheckPlan::Array {
+                            size,
+                            child: Box::new(child),
+                        },
+                    ),
+                )
+            }
+            STRUCT => {
+                let count = usize::try_from(duckdb_struct_type_child_count(ty)).unwrap_or(0);
+                build_composite_children(
+                    ty,
+                    count,
+                    0,
+                    duckdb_struct_type_child_type,
+                    rules,
+                    depth + 1,
+                )
+            }
+            UNION => {
+                // Physical layout of a UNION is a STRUCT with tag at child 0
+                // and member `m` at child `m + 1`.
+                let count = usize::try_from(duckdb_union_type_member_count(ty)).unwrap_or(0);
+                build_composite_children(
+                    ty,
+                    count,
+                    1,
+                    duckdb_union_type_member_type,
+                    rules,
+                    depth + 1,
+                )
+            }
+            _ => match TypeId::try_from_duckdb_type(raw_id) {
+                Some(TypeId::Interval) if rules.interval => Ok(Some(CheckPlan::Interval)),
+                Some(TypeId::HugeInt) if rules.hugeint => Ok(Some(CheckPlan::HugeInt)),
+                Some(TypeId::UHugeInt) if rules.uhugeint => Ok(Some(CheckPlan::UHugeInt)),
+                _ => Ok(None),
+            },
+        }
     }
 }
 
-/// The first value in `rows` of the flat `vector` that `rules` refuse, as a
-/// description.
+/// Calls `f` on every maximal contiguous run of valid rows within `range`
+/// without allocating a temporary `Vec<usize>` (`PERF-07`).
 ///
 /// # Safety
 ///
-/// `vector` must be a live flat vector (with flat children) whose rows
-/// include every index in `rows`.
-unsafe fn check_vector(vector: duckdb_vector, rows: &[usize], rules: Rules) -> Option<String> {
-    use libduckdb_sys::{
-        DUCKDB_TYPE_DUCKDB_TYPE_ARRAY as ARRAY, DUCKDB_TYPE_DUCKDB_TYPE_LIST as LIST,
-        DUCKDB_TYPE_DUCKDB_TYPE_MAP as MAP, DUCKDB_TYPE_DUCKDB_TYPE_STRUCT as STRUCT,
-        DUCKDB_TYPE_DUCKDB_TYPE_UNION as UNION,
-    };
-    if rows.is_empty() {
+/// `validity` must be null or cover every row index in `range`.
+unsafe fn find_in_valid_runs(
+    validity: *mut u64,
+    range: core::ops::Range<usize>,
+    mut f: impl FnMut(core::ops::Range<usize>) -> Option<String>,
+) -> Option<String> {
+    if range.is_empty() {
         return None;
     }
-    // SAFETY: `vector` is live; the returned type is owned by `ty`.
-    let ty = unsafe { LogicalType::from_raw(duckdb_vector_get_column_type(vector)) };
-    // SAFETY: `ty` is live.
-    if !unsafe { contains_checked(ty.as_raw(), rules) } {
+    if validity.is_null() {
+        return f(range);
+    }
+    let mut run_start: Option<usize> = None;
+    for row in range.clone() {
+        // SAFETY: `row` is inside `range`, which `validity` covers per contract.
+        if unsafe { is_valid(validity, row) } {
+            if run_start.is_none() {
+                run_start = Some(row);
+            }
+        } else if let Some(start) = run_start.take() {
+            if let Some(found) = f(start..row) {
+                return Some(found);
+            }
+        }
+    }
+    if let Some(start) = run_start {
+        return f(start..range.end);
+    }
+    None
+}
+
+/// Streams through `range` of flat `vector` according to `plan` with zero
+/// intermediate `Vec<usize>` allocations (`PERF-07`, `MED-09`).
+///
+/// # Safety
+///
+/// `vector` must be a live flat vector (with flat children) matching `plan`
+/// whose capacity covers every index in `range`.
+unsafe fn check_vector_range(
+    vector: duckdb_vector,
+    range: core::ops::Range<usize>,
+    plan: &CheckPlan,
+) -> Option<String> {
+    if range.is_empty() {
         return None;
     }
-    // SAFETY: `vector` is live.
+    // SAFETY: `vector` is live per caller's contract.
     let validity = unsafe { duckdb_vector_get_validity(vector) };
-    // SAFETY: every row checked is one of `rows`, which the vector has.
-    let valid = |row: usize| unsafe { is_valid(validity, row) };
-    // SAFETY: `ty` is live.
-    let raw_id = unsafe { libduckdb_sys::duckdb_get_type_id(ty.as_raw()) };
-    // SAFETY: in every arm, `vector` is a live flat vector of type `ty` holding
-    // every row in `rows`, and each child handle and child row index comes
-    // from `DuckDB`'s own layout of that vector.
+    // SAFETY: in every arm, `vector` is a live flat vector matching `plan`,
+    // and each child handle and index range comes from `DuckDB`'s layout.
     unsafe {
-        match raw_id {
-            LIST | MAP => {
-                let entries = std::slice::from_raw_parts(
-                    duckdb_vector_get_data(vector).cast::<duckdb_list_entry>(),
-                    rows.iter().max().map_or(0, |&m| m + 1),
-                );
-                let child_rows = list_child_rows(entries, rows, valid);
-                let child = if raw_id == MAP {
+        match plan {
+            CheckPlan::List { is_map, child } => {
+                let entries = duckdb_vector_get_data(vector).cast::<duckdb_list_entry>();
+                let child_vec = if *is_map {
                     MapVector::struct_child(vector)
                 } else {
                     ListVector::get_child(vector)
                 };
-                check_vector(child, &child_rows, rules)
+                for row in range {
+                    if !is_valid(validity, row) {
+                        continue;
+                    }
+                    let entry = *entries.add(row);
+                    if entry.length == 0 {
+                        continue;
+                    }
+                    #[allow(
+                        clippy::cast_possible_truncation,
+                        reason = "a list entry indexes a child vector in memory, so it fits a usize"
+                    )]
+                    let child_range =
+                        (entry.offset as usize)..((entry.offset + entry.length) as usize);
+                    if let Some(found) = check_vector_range(child_vec, child_range, child) {
+                        return Some(found);
+                    }
+                }
+                None
             }
-            STRUCT | UNION => {
-                let valid_rows: Vec<usize> = rows.iter().copied().filter(|&r| valid(r)).collect();
-                let count =
-                    usize::try_from(libduckdb_sys::duckdb_struct_type_child_count(ty.as_raw()))
-                        .unwrap_or(0);
-                (0..count).find_map(|i| {
-                    check_vector(StructVector::get_child(vector, i), &valid_rows, rules)
+            CheckPlan::Array { size, child } => {
+                if *size == 0 {
+                    return None;
+                }
+                let child_vec = ArrayVector::get_child(vector);
+                find_in_valid_runs(validity, range, |run| {
+                    let child_range = (run.start * size)..(run.end * size);
+                    check_vector_range(child_vec, child_range, child)
                 })
             }
-            ARRAY => {
-                let size = usize::try_from(duckdb_array_type_array_size(ty.as_raw())).unwrap_or(0);
-                let child_rows = array_child_rows(size, rows, valid);
-                check_vector(ArrayVector::get_child(vector), &child_rows, rules)
-            }
-            _ => {
-                let id = TypeId::try_from_duckdb_type(raw_id);
-                let data = duckdb_vector_get_data(vector);
-                rows.iter().copied().filter(|&r| valid(r)).find_map(|row| match id {
-                    Some(TypeId::Interval) => {
-                        let v = *data.cast::<duckdb_interval>().add(row);
+            CheckPlan::Struct { children } => children.iter().find_map(|(field_idx, subplan)| {
+                let child_vec = StructVector::get_child(vector, *field_idx);
+                find_in_valid_runs(validity, range.clone(), |run| {
+                    check_vector_range(child_vec, run, subplan)
+                })
+            }),
+            CheckPlan::Interval => {
+                let data = duckdb_vector_get_data(vector).cast::<duckdb_interval>();
+                range
+                    .filter(|&row| is_valid(validity, row))
+                    .find_map(|row| {
+                        let v = *data.add(row);
                         (!interval_exports_exactly(v.micros)).then(|| {
                             format!(
                                 "an INTERVAL of {} microseconds, whose nanoseconds overflow \
@@ -239,23 +437,33 @@ unsafe fn check_vector(vector: duckdb_vector, rows: &[usize], rules: Rules) -> O
                                 v.micros
                             )
                         })
-                    }
-                    Some(TypeId::HugeInt) => {
+                    })
+            }
+            CheckPlan::HugeInt => {
+                let data = duckdb_vector_get_data(vector);
+                range
+                    .filter(|&row| is_valid(validity, row))
+                    .find_map(|row| {
                         let v = hugeint_at(data, row);
                         (!hugeint_fits_decimal38(v)).then(|| {
-                            format!("the HUGEINT {v}, which has more digits than decimal128(38, 0) holds")
+                            format!(
+                                "the HUGEINT {v}, which has more digits than decimal128(38, 0) holds"
+                            )
                         })
-                    }
-                    Some(TypeId::UHugeInt) => {
+                    })
+            }
+            CheckPlan::UHugeInt => {
+                let data = duckdb_vector_get_data(vector);
+                range
+                    .filter(|&row| is_valid(validity, row))
+                    .find_map(|row| {
                         let v = uhugeint_at(data, row);
                         (!uhugeint_fits_decimal38(v)).then(|| {
                             format!(
                                 "the UHUGEINT {v}, which has more digits than decimal128(38, 0) holds"
                             )
                         })
-                    }
-                    _ => None,
-                })
+                    })
             }
         }
     }
@@ -312,15 +520,18 @@ pub(super) fn check_chunk(options: &ArrowOptions<'_>, chunk: &DataChunk) -> Resu
     if size == 0 {
         return Ok(());
     }
+    // Reuse a single identity SelectionVector across all checked columns in
+    // this chunk (`PERF-07`).
+    let mut identity: Option<SelectionVector> = None;
     for column in 0..chunk.column_count() {
         // SAFETY: `column` is in range for the chunk.
         let source = unsafe { chunk.vector(column) };
         // SAFETY: `source` is a live vector; the type is owned by `ty`.
         let ty = unsafe { LogicalType::from_raw(duckdb_vector_get_column_type(source)) };
         // SAFETY: `ty` is live.
-        if !unsafe { contains_checked(ty.as_raw(), rules) } {
+        let Some(plan) = (unsafe { build_plan(ty.as_raw(), rules, 0) })? else {
             continue;
-        }
+        };
         let failed = |e: crate::error::ExtensionError| {
             ErrorData::new(
                 DuckDbErrorType::InvalidInput,
@@ -328,19 +539,23 @@ pub(super) fn check_chunk(options: &ArrowOptions<'_>, chunk: &DataChunk) -> Resu
             )
         };
         let flat = OwnedVector::new(&ty, size).map_err(failed)?;
-        let mut identity = SelectionVector::new(size).map_err(failed)?;
-        for (i, slot) in identity.as_mut_slice().iter_mut().enumerate() {
-            // `size` is at most a vector's capacity, far below `u32::MAX`.
-            *slot = u32::try_from(i).unwrap_or(u32::MAX);
-        }
-        let rows: Vec<usize> = (0..size).collect();
+        let sel = if let Some(sel) = identity.as_ref() {
+            sel
+        } else {
+            let mut created = SelectionVector::new(size).map_err(failed)?;
+            for (i, slot) in created.as_mut_slice().iter_mut().enumerate() {
+                // `size` is at most a vector's capacity, far below `u32::MAX`.
+                *slot = u32::try_from(i).unwrap_or(u32::MAX);
+            }
+            identity.insert(created)
+        };
         // SAFETY: `source` and `flat` have the same type, `flat` has room for
         // `size` rows, and the identity selection names rows `0..size` of the
         // chunk. The copy is flat, children included, so the walk may index
         // it directly.
         let found = unsafe {
-            copy_selected(source, flat.as_raw(), &identity, size, 0, 0);
-            check_vector(flat.as_raw(), &rows, rules)
+            copy_selected(source, flat.as_raw(), sel, size, 0, 0);
+            check_vector_range(flat.as_raw(), 0..size, &plan)
         };
         if let Some(what) = found {
             return Err(ErrorData::new(
@@ -371,6 +586,26 @@ fn expected_buffers(format: &str) -> Option<i64> {
 /// `array` must be a valid Arrow array whose tree mirrors `schema`'s (the
 /// same node counts, child for child), as `DuckDB` exports them.
 unsafe fn layout_mismatch(schema: &ArrowSchema, array: &RawArrowArray) -> Option<String> {
+    // SAFETY: forwarded from this function's contract.
+    unsafe { layout_mismatch_at(schema, array, 0) }
+}
+
+/// Depth-bounded worker for [`layout_mismatch`] (`MED-09`).
+///
+/// # Safety
+///
+/// As [`layout_mismatch`].
+unsafe fn layout_mismatch_at(
+    schema: &ArrowSchema,
+    array: &RawArrowArray,
+    depth: usize,
+) -> Option<String> {
+    if depth > crate::table::type_check::MAX_TYPE_NESTING {
+        return Some(format!(
+            "Arrow schema nesting exceeds maximum depth of {}",
+            crate::table::type_check::MAX_TYPE_NESTING
+        ));
+    }
     let format = schema.format().unwrap_or("");
     if let Some(want) = expected_buffers(format) {
         if array.n_buffers != want {
@@ -390,7 +625,7 @@ unsafe fn layout_mismatch(schema: &ArrowSchema, array: &RawArrowArray) -> Option
             continue;
         };
         // SAFETY: the child mirrors `child_schema` as its parent mirrors `schema`.
-        if let Some(found) = unsafe { layout_mismatch(child_schema, child) } {
+        if let Some(found) = unsafe { layout_mismatch_at(child_schema, child, depth + 1) } {
             return Some(format!("child {i}: {found}"));
         }
     }
@@ -399,7 +634,7 @@ unsafe fn layout_mismatch(schema: &ArrowSchema, array: &RawArrowArray) -> Option
     if let (Some(values), Some(dict)) = (schema.dictionary(), unsafe { array.dictionary.as_ref() })
     {
         // SAFETY: as above.
-        return unsafe { layout_mismatch(values, dict) }
+        return unsafe { layout_mismatch_at(values, dict, depth + 1) }
             .map(|found| format!("dictionary: {found}"));
     }
     None

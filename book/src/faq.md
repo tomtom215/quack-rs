@@ -26,15 +26,16 @@ documents all 38 known pitfalls, and its API prevents most of them. See the
 
 quack-rs requires `libduckdb-sys = ">=1.4.4, <1.20100"` and, with the default features,
 supports DuckDB 1.4.4 through 2.0.x. An extension that uses a `duckdb-1-5*` feature loads into
-1.5.6 and 2.0.0 only, and refuses a release quack-rs has not listed (see
+1.5.6, 2.0.0 and 2.0.1 (while `duckdb-2-0` requires 2.0.0 or 2.0.1), and refuses a release
+quack-rs has not listed (see
 [ABI Compatibility](concepts/abi.md#unknown-duckdb-versions)). Releases before 1.4.4 are not
 supported. The upper bound keeps out the
 DuckDB 2.1 bindings until a quack-rs release has been tested against them; see
 [Installation](getting-started/installation.md#adding-quack-rs-to-an-existing-extension).
 CI runs the test
-suite against DuckDB v1.4.4, v1.4.5, v1.5.0, v1.5.3, v1.5.4, v1.5.5, v1.5.6 and
-v2.0.0 (the last with the DuckDB 2.0 bindings, `libduckdb-sys` 1.20000.x), and loads a built
-extension into v1.4.4, v1.5.0, v1.5.5, v1.5.6, v2.0.0 and the latest release.
+suite against DuckDB v1.4.4, v1.4.5, v1.5.0, v1.5.3, v1.5.4, v1.5.5, v1.5.6,
+v2.0.0 and v2.0.1 (the 2.0 releases with the DuckDB 2.0 bindings, `libduckdb-sys` 1.20000.x–1.20001.x), and loads a built
+extension into v1.4.4, v1.5.0, v1.5.5, v1.5.6, v2.0.0, v2.0.1 and the latest release.
 DuckDB supports 2.0 (a long-term support release) until at least October 2027,
 1.5 until March 2027 and 1.4 until late November 2026.
 

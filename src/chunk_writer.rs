@@ -259,12 +259,14 @@ impl ChunkWriter {
     /// }
     /// ```
     #[inline]
-    pub fn begin_row(&mut self) -> Option<PendingRow<'_>> {
-        let index = self.next_row()?;
+    pub const fn begin_row(&mut self) -> Option<PendingRow<'_>> {
+        if self.is_full() {
+            return None;
+        }
+        let index = self.row_count;
         Some(PendingRow {
             writer: self,
             index,
-            committed: false,
         })
     }
 
@@ -384,17 +386,17 @@ impl Drop for ChunkWriter {
     }
 }
 
-/// A row claimed by [`ChunkWriter::begin_row`]: published only once
-/// [`commit`][Self::commit] is called, given back when dropped otherwise.
+/// A row reserved by [`ChunkWriter::begin_row`]: published only once
+/// [`commit`][Self::commit] is called, and never published if dropped or
+/// forgotten (`std::mem::forget`) beforehand.
 ///
-/// Holds the writer mutably, so nothing else can claim or give back a row
-/// while it lives, and the row it gives back is always the last one claimed.
-#[must_use = "a pending row is given back when dropped; call `commit` once it is written"]
+/// Holds the writer mutably, so nothing else can reserve or commit a row
+/// while it lives.
+#[must_use = "a pending row is not published unless `commit` is called once it is written"]
 #[derive(Debug)]
 pub struct PendingRow<'w> {
     writer: &'w mut ChunkWriter,
     index: usize,
-    committed: bool,
 }
 
 impl PendingRow<'_> {
@@ -405,24 +407,14 @@ impl PendingRow<'_> {
         self.index
     }
 
-    /// Keeps the row: the writer's drop publishes it.
+    /// Publishes the row: increments the writer's committed row count so the
+    /// writer's drop includes it.
     ///
     /// Call it once every column of the row has been written; the writer
     /// cannot check that (see [`ChunkWriter::begin_row`]).
     #[inline]
-    pub fn commit(mut self) {
-        self.committed = true;
-    }
-}
-
-impl Drop for PendingRow<'_> {
-    fn drop(&mut self) {
-        if !self.committed {
-            // The guard holds the writer mutably from the claim on, so this is
-            // still its most recently claimed row and `release_row` cannot
-            // panic.
-            self.writer.release_row(self.index);
-        }
+    pub const fn commit(self) {
+        self.writer.row_count += 1;
     }
 }
 
@@ -536,6 +528,16 @@ mod tests {
             panic!("user code panicked mid-row");
         }));
         assert!(unwound.is_err());
+        assert_eq!(cw.row_count(), 2);
+
+        // Leaking a PendingRow via `std::mem::forget` must NOT publish the row (HIGH-04).
+        let leaked = cw.begin_row().expect("room");
+        assert_eq!(leaked.index(), 2);
+        #[allow(
+            clippy::forget_non_drop,
+            reason = "regression test explicitly verifies mem::forget(PendingRow) does not advance row_count"
+        )]
+        std::mem::forget(leaked);
         assert_eq!(cw.row_count(), 2);
 
         // Full: no row to begin.

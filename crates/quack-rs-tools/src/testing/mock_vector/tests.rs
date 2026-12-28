@@ -522,13 +522,31 @@ fn new_duckdb_types_round_trip_through_mock_vectors() {
     w.write_timestamp_tz_ns(2, -987_654_321);
     w.write_decimal(3, 18, -42_000);
     w.write_bit(4, &[0x03, 0xFF]);
-    w.write_bignum(5, &[0x80, 0x01]);
+    w.write_bignum(5, &[0x80, 0x00, 0x01, 0x01]);
     assert_eq!(w.try_get_u128(0), Some(u128::MAX));
     assert_eq!(w.try_get_time_ns(1), Some(123_456_789));
     assert_eq!(w.try_get_timestamp_tz_ns(2), Some(-987_654_321));
     assert_eq!(w.try_get_decimal(3), Some(-42_000));
     assert_eq!(w.try_get_bit(4), Some(&[0x03, 0xFF][..]));
-    assert_eq!(w.try_get_bignum(5), Some(&[0x80, 0x01][..]));
+    assert_eq!(w.try_get_bignum(5), Some(&[0x80, 0x00, 0x01, 0x01][..]));
+}
+
+#[test]
+fn med14_mock_vector_validates_decimal_bit_and_bignum() {
+    let mut w = MockVectorWriter::new(3);
+    assert!(w.try_write_decimal(0, 4, 70_000).is_err());
+    assert!(w.try_write_decimal(0, 0, 0).is_err());
+    assert!(w.try_write_decimal(0, 39, 0).is_err());
+    assert!(w.try_write_decimal(0, 4, 9_999).is_ok());
+
+    assert!(w.try_write_bit(1, &[]).is_err());
+    assert!(w.try_write_bit(1, &[8, 0xFF]).is_err());
+    assert!(w.try_write_bit(1, &[5, 0x07]).is_err());
+    assert!(w.try_write_bit(1, &[5, 0xFF]).is_ok());
+
+    assert!(w.try_write_bignum(2, &[]).is_err());
+    assert!(w.try_write_bignum(2, &[0x80, 0x01]).is_err());
+    assert!(w.try_write_bignum(2, &[0x80, 0x00, 0x01, 0x00]).is_ok());
 }
 
 #[test]

@@ -38,10 +38,13 @@ pub const MAX_UNION_MEMBERS: usize = 255;
 /// `duckdb_create_struct_type` / `duckdb_create_union_type` check nothing
 /// (`src/main/capi/logical_types-c.cpp`), so without this a type the binder
 /// would reject — "Duplicate STRUCT type argument name", "UNION type supports
-/// at most 256 type modifiers" — is built successfully, registers, and fails
-/// on first use. Names are compared ASCII-case-insensitively, as `DuckDB`
-/// does (`a` and `A` collide). Empty names are allowed and exempt from the
-/// duplicate check: an unnamed `STRUCT` has an empty name for every field.
+/// at most 256 type modifiers", or an empty `UNION` member name colliding with
+/// `DuckDB`'s hidden `""` tag field — is built successfully, registers, and
+/// fails on first use. Names are compared ASCII-case-insensitively, as
+/// `DuckDB` does (`a` and `A` collide). When `allow_empty_duplicates` is
+/// `true` (`STRUCT`), empty names are allowed and exempt from the duplicate
+/// check (an unnamed `STRUCT` has an empty name for every field). When `false`
+/// (`UNION`), empty names are rejected outright.
 fn checked_names<'a>(
     kind: &str,
     api_func: &'static str,
@@ -63,6 +66,15 @@ fn checked_names<'a>(
     let mut seen = std::collections::HashSet::new();
     names
         .map(|name| {
+            if !allow_empty_duplicates && name.is_empty() {
+                return Err(LogicalTypeError::with_detail(
+                    api_func,
+                    format!(
+                        "empty {kind} name: DuckDB reserves the empty name for the hidden \
+                         UNION tag field and rejects zero-length UNION member identifiers in SQL"
+                    ),
+                ));
+            }
             let check_dup = !allow_empty_duplicates || !name.is_empty();
             if check_dup && !seen.insert(name.to_ascii_lowercase()) {
                 return Err(LogicalTypeError::with_detail(
@@ -185,8 +197,9 @@ impl LogicalType {
     /// `duckdb-1-5-3`, since bare-id support depends on the host and use site), when the `DuckDB` C API returns a null
     /// pointer, or when the running `DuckDB` does not support the type
     /// (`TIME_NS` before 1.5.0, whose C API returns an `INVALID` type for it;
-    /// `TIMESTAMPTZ_NS` before 2.0.0, refused without sending the id: a
-    /// `DuckDB` built with assertions aborts on a type id it does not know).
+    /// `GEOMETRY` before 1.5.2 and `TIMESTAMPTZ_NS` before 2.0.0, refused
+    /// without sending the id: a `DuckDB` built with assertions aborts on a
+    /// type id it does not know).
     pub fn try_new(type_id: TypeId) -> Result<Self, LogicalTypeError> {
         Self::precheck(type_id)?;
         Self::refuse_where_the_engine_lacks(type_id)?;
@@ -212,23 +225,28 @@ impl LogicalType {
     }
 
     /// The engine-dependent refusal [`try_new`][Self::try_new] makes before it
-    /// sends an id: `TIMESTAMPTZ_NS` on an engine older than 2.0.0. Kept out of
-    /// [`precheck`][Self::precheck], which `check_slot_offline` (and so
-    /// `MockRegistrar`) runs with no `DuckDB` behind the dispatch table.
+    /// sends an id: `TIMESTAMPTZ_NS` on an engine older than 2.0.0, and
+    /// `GEOMETRY` (`duckdb-1-5-3`) on an engine older than 1.5.2. Uses
+    /// [`crate::abi::cached_engine_version`] (zero FFI after the first probe)
+    /// and is kept out of [`precheck`][Self::precheck], which
+    /// `check_slot_offline` (and so `MockRegistrar`) runs with no `DuckDB`
+    /// behind the dispatch table.
     fn refuse_where_the_engine_lacks(type_id: TypeId) -> Result<(), LogicalTypeError> {
-        if type_id == TypeId::TimestampTzNs {
-            // SAFETY: only `try_new` calls this, right before it creates the type
-            // with `duckdb_create_logical_type`, which needs the dispatch table
-            // initialised too.
-            let engine = unsafe { crate::abi::engine_version() };
-            if let Some(engine) = engine.filter(|v| predates_timestamp_tz_ns(v)) {
+        let Some((min_ver, raw_id)) = min_engine_version_for_type(type_id) else {
+            return Ok(());
+        };
+        if let Some((major, minor, patch)) = crate::abi::cached_engine_version() {
+            if (major, minor, patch) < min_ver {
+                let (min_major, min_minor, min_patch) = min_ver;
                 return Err(LogicalTypeError::with_detail(
                     "duckdb_create_logical_type",
                     format!(
-                        "{type_id} (type id 42) was added in DuckDB 2.0.0 and this is DuckDB \
-                         {engine}. The id is not sent: a DuckDB built with assertions aborts \
-                         the process on a type id it does not know, and one built without \
-                         them answers with an INVALID type"
+                        "{type_id} (type id {raw_id}) was added in DuckDB \
+                         {min_major}.{min_minor}.{min_patch} and this is DuckDB \
+                         v{major}.{minor}.{patch}. \
+                         The id is not sent: a DuckDB built with assertions aborts the \
+                         process on a type id it does not know, and one built without them \
+                         answers with an INVALID type"
                     ),
                 ));
             }
@@ -641,12 +659,14 @@ impl LogicalType {
     /// # Errors
     ///
     /// Returns an error if there are no members or more than
-    /// [`MAX_UNION_MEMBERS`], if two member names are equal ignoring ASCII
-    /// case, if a name contains a null byte, or if `duckdb_create_union_type`
-    /// returns null. `DuckDB`'s constructor checks none of these; its binder
-    /// rejects all but the empty union the first time the type is used. SQL
-    /// cannot write a `UNION` without members, and a `DuckDB` built with
-    /// assertions refuses one, so it is refused here too.
+    /// [`MAX_UNION_MEMBERS`], if any member name is empty (empty names collide
+    /// with `DuckDB`'s hidden `""` tag field and cannot be parsed in SQL), if
+    /// two member names are equal ignoring ASCII case, if a name contains a
+    /// null byte, or if `duckdb_create_union_type` returns null. `DuckDB`'s
+    /// constructor checks none of these; its binder rejects all but the empty
+    /// union the first time the type is used. SQL cannot write a `UNION`
+    /// without members, and a `DuckDB` built with assertions refuses one, so it
+    /// is refused here too.
     pub fn try_union_type_from_logical(members: &[(&str, Self)]) -> Result<Self, LogicalTypeError> {
         const API: &str = "duckdb_create_union_type";
         if members.is_empty() {
@@ -748,26 +768,34 @@ fn check_array_size(size: u64) -> Result<(), LogicalTypeError> {
     Ok(())
 }
 
-/// Whether `engine`, a `duckdb_library_version()` string, names a release older
-/// than 2.0.0, which has no `TIMESTAMPTZ_NS`. A development build is judged by
-/// the release it names (`v1.5.7-dev12` predates it, `v2.0.0-dev88614` does
-/// not); anything else `parse_version` cannot read is not known to predate it.
-fn predates_timestamp_tz_ns(engine: &str) -> bool {
-    let release = engine
-        .split_once('-')
-        .map_or(engine, |(release, _)| release);
-    crate::abi::parse_version(release).is_some_and(|version| version < (2, 0, 0))
+/// Minimum `(major, minor, patch)` `DuckDB` release and raw `DUCKDB_TYPE` id
+/// required before sending `type_id` to `duckdb_create_logical_type` (for type
+/// ids introduced after `v1.4.4` that can abort assertion-enabled older hosts).
+const fn min_engine_version_for_type(type_id: TypeId) -> Option<((u64, u64, u64), u32)> {
+    match type_id {
+        TypeId::TimestampTzNs => Some(((2, 0, 0), 42)),
+        #[cfg(feature = "duckdb-1-5-3")]
+        TypeId::Geometry => Some(((1, 5, 2), 38)),
+        _ => None,
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        check_array_size, check_decimal, checked_names, predates_timestamp_tz_ns, LogicalType,
+        check_array_size, check_decimal, checked_names, min_engine_version_for_type, LogicalType,
         TypeId, MAX_UNION_MEMBERS,
     };
 
-    /// 2.0.0 is the first release with the type: the comparison is exactly
-    /// "less than", on each of major, minor and patch.
+    fn predates_type(engine: &str, type_id: TypeId) -> bool {
+        let Some((min_ver, _)) = min_engine_version_for_type(type_id) else {
+            return false;
+        };
+        crate::abi::parse_engine_version_prefix(engine).is_some_and(|version| version < min_ver)
+    }
+
+    /// 2.0.0 is the first release with `TIMESTAMPTZ_NS`: the comparison is
+    /// strictly less than on each of major, minor and patch.
     #[test]
     fn only_a_release_before_2_0_0_predates_timestamp_tz_ns() {
         for older in [
@@ -780,14 +808,28 @@ mod tests {
             "v1.5.6-dev1",
             "v1.5.7-dev12",
         ] {
-            assert!(predates_timestamp_tz_ns(older), "{older}");
+            assert!(predates_type(older, TypeId::TimestampTzNs), "{older}");
         }
         for newer in ["v2.0.0", "v2.0.1", "v2.1.0", "v3.0.0", "2.0.0"] {
-            assert!(!predates_timestamp_tz_ns(newer), "{newer}");
+            assert!(!predates_type(newer, TypeId::TimestampTzNs), "{newer}");
         }
         // Unreadable versions are let through: the version is not known.
         for unknown in ["", "v2.0.0-dev88614", "garbage", "v1.5"] {
-            assert!(!predates_timestamp_tz_ns(unknown), "{unknown:?}");
+            assert!(
+                !predates_type(unknown, TypeId::TimestampTzNs),
+                "{unknown:?}"
+            );
+        }
+    }
+
+    #[cfg(feature = "duckdb-1-5-3")]
+    #[test]
+    fn only_a_release_before_1_5_2_predates_geometry() {
+        for older in ["v1.4.4", "v1.5.0", "v1.5.1", "v1.5.1-dev1"] {
+            assert!(predates_type(older, TypeId::Geometry), "{older}");
+        }
+        for newer in ["v1.5.2", "v1.5.3", "v1.5.6", "v2.0.0", "v2.0.1"] {
+            assert!(!predates_type(newer, TypeId::Geometry), "{newer}");
         }
     }
 
@@ -823,18 +865,29 @@ mod tests {
     }
 
     #[test]
-    fn union_rejects_duplicate_empty_names() {
-        let err = checked_names(
+    fn union_rejects_empty_and_duplicate_names() {
+        for empty_case in [vec![""], vec!["a", ""], vec!["", ""]] {
+            let err = checked_names(
+                "UNION member",
+                "duckdb_create_union_type",
+                empty_case.into_iter(),
+                Some(MAX_UNION_MEMBERS),
+                false,
+            )
+            .expect_err("empty UNION member name must be rejected");
+            assert!(err.to_string().contains("empty UNION member name"), "{err}");
+        }
+        let dup = checked_names(
             "UNION member",
             "duckdb_create_union_type",
-            ["", ""].into_iter(),
+            ["a", "A"].into_iter(),
             Some(MAX_UNION_MEMBERS),
             false,
         )
-        .expect_err("duplicate empty UNION member names must be rejected");
+        .expect_err("case-insensitive duplicate UNION member name must be rejected");
         assert!(
-            err.to_string().contains("duplicate UNION member name"),
-            "{err}"
+            dup.to_string().contains("duplicate UNION member name"),
+            "{dup}"
         );
     }
 

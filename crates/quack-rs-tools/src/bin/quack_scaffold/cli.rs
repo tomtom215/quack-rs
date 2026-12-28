@@ -10,7 +10,9 @@
 use std::ffi::{OsStr, OsString};
 use std::path::PathBuf;
 
-use quack_rs_tools::scaffold::{ScaffoldConfig, DEFAULT_EXCLUDED_PLATFORMS, REF_PLACEHOLDER};
+use quack_rs_tools::scaffold::{
+    ScaffoldConfig, DEFAULT_EXCLUDED_PLATFORMS, DISTRIBUTION_DUCKDB_VERSION, REF_PLACEHOLDER,
+};
 
 /// What to generate, and where.
 #[derive(Debug)]
@@ -48,7 +50,7 @@ Arguments:
            cannot be a name DuckDB itself uses (an alias such as s3, or a core
            extension such as json).
 
-Options (each value can also be given as --option=VALUE):
+Options (each value can also be given as --option=VALUE; `--` ends option parsing):
   --description <TEXT>            What the extension does  [required]
   --maintainer <NAME>             Primary maintainer, one line  [required]
   --github-repo <OWNER/REPO>      The extension's repository  [required]
@@ -61,15 +63,20 @@ Options (each value can also be given as --option=VALUE):
   --excluded-platforms <LIST>     Platforms the community build skips, separated by ';'
                                   or ',' (an empty value excludes none)
                                   [default: {excluded}]
-  --target-duckdb-version <VER>   TARGET_DUCKDB_VERSION. Without --unstable-c-api, the C
-                                  extension API version (NOT a DuckDB release): {api} for
-                                  the stable API, which every DuckDB since v1.2.0 loads,
-                                  or {api156} to use quack-rs's duckdb-1-5 features, which
-                                  DuckDB v1.5.6 and v2.0.0 load. With --unstable-c-api,
-                                  the exact DuckDB 1.x release the binary is for
-                                  (e.g. v1.5.5)  [default: {api}]
+  --target-duckdb-version <VER>   TARGET_DUCKDB_VERSION. Without --unstable-c-api or
+                                  --capi-v2-unstable, the C extension API version (NOT a
+                                  DuckDB release): {api} for the stable API, which every
+                                  DuckDB since v1.2.0 loads, or {api156} to use quack-rs's
+                                  duckdb-1-5 / duckdb-2-0 features. With --unstable-c-api
+                                  or --capi-v2-unstable, the exact DuckDB release to pin
+                                  to (e.g. v1.5.5 or {dist})  [default: {api}]
   --unstable-c-api                Stamp the binary C_STRUCT_UNSTABLE: it loads into
                                   exactly --target-duckdb-version and no other release
+  --duckdb-2-0                    Enable quack-rs's `duckdb-2-0` feature (C API v1
+                                  C_STRUCT, defaults --target-duckdb-version to {api156})
+  --capi-v2-unstable              Generate an opt-in DuckDB 2.0+ C API v2 project
+                                  (`v2_entry_point!`, C_STRUCT_UNSTABLE, defaults
+                                  --target-duckdb-version to {dist})
   --git-ref <REV>                 repo.ref in description.yml. Use a full commit hash
                                   or tag. Replace the starter value before submission.
                                   [default: {placeholder}]
@@ -81,6 +88,7 @@ Options (each value can also be given as --option=VALUE):
         excluded = DEFAULT_EXCLUDED_PLATFORMS.join(";"),
         api = quack_rs::DUCKDB_API_VERSION,
         api156 = quack_rs::DUCKDB_API_VERSION_1_5_6,
+        dist = DISTRIBUTION_DUCKDB_VERSION,
         placeholder = REF_PLACEHOLDER,
     )
 }
@@ -110,23 +118,47 @@ pub fn parse(raw: &[OsString]) -> Result<Command, String> {
     let mut values = Values::default();
     let mut name: Option<String> = None;
     let mut dir: Option<PathBuf> = None;
-    let (mut unstable, mut force) = (false, false);
+    let (mut unstable, mut duckdb_2_0, mut capi_v2, mut force) = (false, false, false, false);
+    let mut after_double_dash = false;
 
     let mut iter = raw.iter();
     while let Some(raw_arg) = iter.next() {
         let arg = utf8(raw_arg)?;
+        if after_double_dash {
+            if let Some(first) = name.replace(arg.to_string()) {
+                return Err(format!("expected one <name>, got {first:?} and {arg:?}"));
+            }
+            continue;
+        }
+        if arg == "--" {
+            after_double_dash = true;
+            continue;
+        }
         // `--flag=value` is the same as `--flag value`.
         let (flag, inline) = match arg.split_once('=') {
             Some((flag, value)) if flag.starts_with("--") => (flag, Some(value)),
             _ => (arg, None),
         };
-        if inline.is_some() && matches!(flag, "--help" | "--unstable-c-api" | "--force") {
+        if inline.is_some()
+            && matches!(
+                flag,
+                "--help" | "--unstable-c-api" | "--duckdb-2-0" | "--capi-v2-unstable" | "--force"
+            )
+        {
             return Err(format!("{flag} takes no value"));
         }
         let slot = match flag {
             "-h" | "--help" => return Ok(Command::Help),
             "--unstable-c-api" => {
                 unstable = true;
+                continue;
+            }
+            "--duckdb-2-0" => {
+                duckdb_2_0 = true;
+                continue;
+            }
+            "--capi-v2-unstable" => {
+                capi_v2 = true;
                 continue;
             }
             "--force" => {
@@ -179,10 +211,28 @@ pub fn parse(raw: &[OsString]) -> Result<Command, String> {
         }
     }
 
+    build_args(values, name, dir, (unstable, duckdb_2_0, capi_v2, force))
+}
+
+fn build_args(
+    values: Values,
+    name: Option<String>,
+    dir: Option<PathBuf>,
+    (unstable, duckdb_2_0, capi_v2, force): (bool, bool, bool, bool),
+) -> Result<Command, String> {
     let name = name.ok_or("expected the extension <name>")?;
     let required =
         |value: Option<String>, flag: &str| value.ok_or_else(|| format!("{flag} is required"));
     let defaults = ScaffoldConfig::default();
+    let target_duckdb_version = values.target_duckdb_version.unwrap_or_else(|| {
+        if capi_v2 {
+            String::from(DISTRIBUTION_DUCKDB_VERSION)
+        } else if duckdb_2_0 {
+            String::from(quack_rs::DUCKDB_API_VERSION_1_5_6)
+        } else {
+            defaults.target_duckdb_version
+        }
+    });
     let config = ScaffoldConfig {
         description: required(values.description, "--description")?,
         maintainer: required(values.maintainer, "--maintainer")?,
@@ -192,10 +242,10 @@ pub fn parse(raw: &[OsString]) -> Result<Command, String> {
         excluded_platforms: values
             .excluded_platforms
             .map_or(defaults.excluded_platforms, |list| platform_list(&list)),
-        target_duckdb_version: values
-            .target_duckdb_version
-            .unwrap_or(defaults.target_duckdb_version),
+        target_duckdb_version,
         use_unstable_c_api: unstable,
+        use_duckdb_2_0: duckdb_2_0,
+        use_c_api_v2: capi_v2,
         git_ref: values.git_ref.unwrap_or(defaults.git_ref),
         name: name.clone(),
     };

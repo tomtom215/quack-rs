@@ -38,6 +38,17 @@
 //! [`init_extension`][entry_point::init_extension] directly; the
 //! [`entry_point`](mod@entry_point) module documentation shows how.
 //!
+//! ### Entry-point naming: C API v1 vs C API v2
+//!
+//! Two pairs of entry-point items carry `v2` for different reasons — do not
+//! confuse them:
+//!
+//! | Item | `DuckDB` ABI | Exported symbol |
+//! |------|--------------|-----------------|
+//! | [`entry_point!`] / [`entry_point::init_extension`] | C API **v1** (`C_STRUCT`, raw `duckdb_connection`) | `<name>_init_c_api` |
+//! | [`entry_point_v2!`] / [`entry_point::init_extension_v2`] | C API **v1** (`C_STRUCT`, ergonomic `&Connection` facade — quack-rs's 2nd-gen v1 macro) | `<name>_init_c_api` |
+//! | `v2_entry_point!` / `v2::init_extension_v2` (`capi-v2-unstable`) | `DuckDB` 2.0 C API **v2** (`C_STRUCT_UNSTABLE`, `ExtensionHandle` + `ContextHandle`) | `<name>_init_c_api_v2` |
+//!
 //! ## Architecture
 //!
 //! The SDK is organized into focused modules:

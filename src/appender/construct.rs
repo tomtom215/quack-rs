@@ -241,11 +241,11 @@ impl Appender {
         // the wrapper, so that its error is readable and it is destroyed.
         let mut appender = Self::wrap(raw);
         appender.query_batch = true;
-        if state == DuckDBSuccess {
+        if state == DuckDBSuccess && !appender.handle.is_null() {
             Ok(appender)
         } else if appender.handle.is_null() {
             Err(super::append_error(
-                "duckdb_appender_create_query refused its arguments",
+                "duckdb_appender_create_query refused its arguments or returned a null handle",
             ))
         } else {
             Err(appender.last_error())
@@ -316,10 +316,12 @@ impl Appender {
     ///
     /// # Errors
     ///
-    /// Returns an [`AppendError`] if a row is currently in progress, if the
-    /// implicit flush fails, or if the column does not exist.
+    /// Returns an [`AppendError`] if a row is currently in progress, if called
+    /// inside [`Appender::row`], if the implicit flush fails, or if the column
+    /// does not exist.
     pub fn add_column(&self, name: &CStr) -> Result<(), AppendError> {
         self.usable()?;
+        self.not_in_row("add_column")?;
         if self.column.get() != 0 {
             return Err(super::append_error(&format!(
                 "add_column: a row is in progress ({} value(s) without end_row); finish it first",
@@ -342,10 +344,11 @@ impl Appender {
     ///
     /// # Errors
     ///
-    /// Returns an [`AppendError`] if a row is currently in progress or if the
-    /// implicit flush fails.
+    /// Returns an [`AppendError`] if a row is currently in progress, if called
+    /// inside [`Appender::row`], or if the implicit flush fails.
     pub fn clear_columns(&self) -> Result<(), AppendError> {
         self.usable()?;
+        self.not_in_row("clear_columns")?;
         if self.column.get() != 0 {
             return Err(super::append_error(&format!(
                 "clear_columns: a row is in progress ({} value(s) without end_row); finish it first",

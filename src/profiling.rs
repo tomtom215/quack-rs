@@ -50,6 +50,10 @@ use crate::value::Value;
 /// ```
 pub struct ProfilingInfo<'con> {
     info: duckdb_profiling_info,
+    /// Cached metric key list for the `DuckDB` 1.x presence guard (`PERF-08`),
+    /// populated at most once per `ProfilingInfo` node when `value()` runs on
+    /// `DuckDB` 1.x (untouched on `DuckDB` 2.0+).
+    keys_v1: std::cell::OnceCell<Option<Box<[Box<str>]>>>,
     _con: PhantomData<&'con mut OwnedConnection>,
 }
 
@@ -99,6 +103,7 @@ impl<'con> ProfilingInfo<'con> {
         } else {
             Some(Self {
                 info,
+                keys_v1: std::cell::OnceCell::new(),
                 _con: PhantomData,
             })
         }
@@ -120,19 +125,27 @@ impl<'con> ProfilingInfo<'con> {
     /// On `DuckDB` 1.x (`profiling_info-c.cpp`), `duckdb_profiling_info_get_value`
     /// converts `key` via `EnumUtil::FromString<MetricType>` without a `try/catch`
     /// block and throws a C++ exception across `extern "C"` (aborting the process)
-    /// for any unknown key. Before `DuckDB` 2.0, this wrapper first checks whether
-    /// `key` appears (case-insensitively) in [`Self::metrics`] and returns `None`
-    /// without invoking the throwing lookup if it does not.
+    /// for any unknown key. Before `DuckDB` 2.0, this wrapper caches the metric
+    /// keys from [`Self::metrics`] once per node and returns `None` without
+    /// invoking the throwing lookup if `key` is absent (`PERF-08`).
     #[must_use]
     pub fn value(&self, key: &CStr) -> Option<Value> {
         if !crate::value::temporal_checks::engine_is_2_0_or_later() {
-            let metrics = self.metrics()?;
-            let present = (0..metrics.map_len()).any(|i| {
-                metrics
-                    .map_key(i)
-                    .and_then(|k| k.as_str().ok())
-                    .is_some_and(|k| metric_key_matches(&k, key))
-            });
+            let keys = self
+                .keys_v1
+                .get_or_init(|| {
+                    let metrics = self.metrics()?;
+                    let len = metrics.map_len();
+                    let mut list = Vec::with_capacity(len);
+                    for i in 0..len {
+                        if let Some(k) = metrics.map_key(i).and_then(|v| v.as_str().ok()) {
+                            list.push(k.into_boxed_str());
+                        }
+                    }
+                    Some(list.into_boxed_slice())
+                })
+                .as_deref()?;
+            let present = keys.iter().any(|k| metric_key_matches(k, key));
             if !present {
                 return None;
             }

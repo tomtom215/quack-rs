@@ -94,7 +94,9 @@ pub(super) unsafe fn has_dictionary(raw: &RawArrowArray) -> bool {
 
 /// Calls `visit` on `raw` and on every array reachable from it through
 /// `children` and `dictionary`, depth first, stopping at the first error.
-/// Null child and dictionary pointers are skipped.
+/// Null child and dictionary pointers are skipped. Uses an explicit heap stack
+/// bounded by [`crate::table::type_check::MAX_TYPE_NESTING`] so arbitrarily
+/// deep Arrow trees cannot overflow the call stack (`MED-09`).
 ///
 /// # Safety
 ///
@@ -104,21 +106,32 @@ unsafe fn walk(
     raw: &RawArrowArray,
     visit: &mut dyn FnMut(&RawArrowArray) -> Result<(), String>,
 ) -> Result<(), String> {
-    visit(raw)?;
-    let children = usize::try_from(raw.n_children).unwrap_or(0);
-    if !raw.children.is_null() {
-        for index in 0..children {
-            // SAFETY: `children` holds `n_children` pointers per the contract.
-            let child = unsafe { *raw.children.add(index) };
-            if !child.is_null() {
-                // SAFETY: a non-null child of a valid array is a live record.
-                unsafe { walk(&*child, visit)? };
+    let mut stack: Vec<(*const RawArrowArray, usize)> = vec![(core::ptr::from_ref(raw), 0)];
+    while let Some((node_ptr, depth)) = stack.pop() {
+        if depth > crate::table::type_check::MAX_TYPE_NESTING {
+            return Err(format!(
+                "Arrow array nesting exceeds maximum depth of {}",
+                crate::table::type_check::MAX_TYPE_NESTING
+            ));
+        }
+        // SAFETY: `raw` and every non-null child/dictionary pointer pushed onto
+        // `stack` points to a live ArrowArray record per this function's contract.
+        let node = unsafe { &*node_ptr };
+        visit(node)?;
+        if !node.dictionary.is_null() {
+            stack.push((node.dictionary, depth + 1));
+        }
+        let children = usize::try_from(node.n_children).unwrap_or(0);
+        if !node.children.is_null() {
+            // Push in reverse so children are visited in index order 0..children.
+            for index in (0..children).rev() {
+                // SAFETY: `children` holds `n_children` pointers per the contract.
+                let child = unsafe { *node.children.add(index) };
+                if !child.is_null() {
+                    stack.push((child, depth + 1));
+                }
             }
         }
-    }
-    if !raw.dictionary.is_null() {
-        // SAFETY: a non-null dictionary of a valid array is a live record.
-        unsafe { walk(&*raw.dictionary, visit)? };
     }
     Ok(())
 }

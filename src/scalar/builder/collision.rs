@@ -172,21 +172,24 @@ impl Rendered {
     }
 }
 
-/// `rendered` with every `DECIMAL(w,s)` reduced to `DECIMAL` and every
-/// `MAP(k, v)` to `MAP`, at any depth (`DECIMAL(4,1)[]` becomes `DECIMAL[]`).
+/// `rendered` with every `DECIMAL(w,s)` reduced to `DECIMAL`, every
+/// `MAP(k, v)` to `MAP`, and every `GEOMETRY(...)` to `GEOMETRY`, at any
+/// depth (`DECIMAL(4,1)[]` becomes `DECIMAL[]`,
+/// `GEOMETRY('OGC:CRS84')[]` becomes `GEOMETRY[]`).
 ///
 /// `DuckDB` resolves an overload of those types by type id alone
 /// (`CastRules::ImplicitCast`): a call with a `DECIMAL(4,1)` argument
 /// matches `f(DECIMAL(18,3))` at the same zero cost as `f(DECIMAL(4,1))`, and
-/// the generic `DECIMAL` of a built-in, so adding one beside the other makes
-/// every such call ambiguous. (`ENUM` would be a third, but signatures with
-/// one are not rendered at all.)
+/// the generic `DECIMAL` of a built-in, and a CRS-qualified
+/// `GEOMETRY('OGC:CRS84')` matches bare `GEOMETRY` with the same cost, so
+/// adding one beside the other makes every such call ambiguous. (`ENUM` would
+/// be another, but signatures with one are not rendered at all.)
 fn overload_key(rendered: &str) -> String {
     let mut out = String::with_capacity(rendered.len());
     let mut rest = rendered;
     loop {
         let at_word_start = !out.ends_with(|c: char| c.is_alphanumeric() || c == '_');
-        let head = ["DECIMAL", "MAP"].into_iter().find(|head| {
+        let head = ["DECIMAL", "MAP", "GEOMETRY"].into_iter().find(|head| {
             at_word_start && rest.strip_prefix(head).is_some_and(|r| r.starts_with('('))
         });
         if let Some(head) = head {
@@ -207,10 +210,28 @@ fn overload_key(rendered: &str) -> String {
 
 /// What follows the parenthesised group `text` starts with, or `""` if the
 /// group is not closed.
+///
+/// Single-quoted SQL string literals inside the group (such as WKT2 CRS
+/// strings in `GEOMETRY('PROJCS["WGS 84 (test)", ...]')`, where `''` escapes
+/// a literal quote) are skipped so parentheses inside them do not corrupt
+/// parenthesis nesting depth.
 fn after_parentheses(text: &str) -> &str {
     let mut depth = 0_usize;
-    for (i, c) in text.char_indices() {
+    let mut in_single_quote = false;
+    let mut chars = text.char_indices().peekable();
+    while let Some((i, c)) = chars.next() {
+        if in_single_quote {
+            if c == '\'' {
+                if chars.peek().is_some_and(|&(_, next)| next == '\'') {
+                    let _ = chars.next();
+                } else {
+                    in_single_quote = false;
+                }
+            }
+            continue;
+        }
         match c {
+            '\'' => in_single_quote = true,
             '(' => depth += 1,
             ')' => {
                 depth = depth.saturating_sub(1);
@@ -611,6 +632,24 @@ mod tests {
             .expect_err("identical");
         assert!(err.as_str().contains("already exists"), "{err}");
         assert!(!err.as_str().contains("ignores a DECIMAL"), "{err}");
+
+        // GEOMETRY('...') collapses to GEOMETRY even when the CRS literal
+        // contains WKT2 parentheses or escaped single quotes (`MED-02`).
+        assert_eq!(super::overload_key("GEOMETRY('OGC:CRS84')"), "GEOMETRY");
+        assert_eq!(super::overload_key("GEOMETRY('OGC:CRS84')[]"), "GEOMETRY[]");
+        assert_eq!(
+            super::overload_key(r#"GEOMETRY('PROJCS["WGS 84 (test)''s", GEOGCS["a (b)"]]')[3]"#),
+            "GEOMETRY[3]"
+        );
+        existing.record("g_ov", sig(&["GEOMETRY('OGC:CRS84')"], None));
+        let err = existing
+            .check("g_ov", "scalar function", &sig(&["GEOMETRY"], None))
+            .expect_err("bare GEOMETRY collides with CRS-qualified GEOMETRY");
+        assert!(
+            err.as_str()
+                .contains("accepts the same arguments as the existing"),
+            "{err}"
+        );
     }
 
     /// A varargs-only signature renders without a leading separator.

@@ -62,6 +62,36 @@ impl NullTarget {
         unsafe { bitmap_clear_range(self.validity, start, end) };
     }
 
+    /// Clears a 64-row validity bitmask word (`0` bits become NULL; `1` bits
+    /// remain untouched) at `word_idx` (`PERF-08`).
+    ///
+    /// When `rows_per_row == 1` (all `STRUCT` and `UNION` children), applies
+    /// the entire 64-row word in a single bitwise `&=` instead of a 64-step
+    /// bit loop.
+    ///
+    /// # Safety
+    ///
+    /// `word_idx` must be within the top-level vector's validity mask and every
+    /// `0` bit in `valid_mask` must correspond to a row within capacity.
+    #[inline]
+    pub unsafe fn clear_word(&self, word_idx: usize, valid_mask: u64) {
+        if self.rows_per_row == 1 {
+            // SAFETY: `rows_per_row == 1` means this child has identical row
+            // indexing to the parent, so `word_idx` is in bounds per contract.
+            unsafe { *self.validity.add(word_idx) &= valid_mask };
+            return;
+        }
+        let mut null_bits = !valid_mask;
+        let base = word_idx * 64;
+        while null_bits != 0 {
+            let bit = null_bits.trailing_zeros() as usize;
+            let row = base + bit;
+            // SAFETY: every cleared bit lies within capacity per contract.
+            unsafe { self.clear(row..row + 1) };
+            null_bits &= null_bits - 1;
+        }
+    }
+
     /// Marks valid the rows of this mask that `rows` of the top-level vector
     /// cover: the inverse of [`clear`][Self::clear].
     ///
@@ -98,62 +128,62 @@ impl NullTarget {
 /// `vector` must be a valid, flat, writable vector.
 pub unsafe fn resolve(vector: duckdb_vector) -> Vec<NullTarget> {
     let mut targets = Vec::new();
-    // SAFETY: forwarded from this function's contract.
-    unsafe { collect(vector, 1, &mut targets) };
+    let mut stack: Vec<(duckdb_vector, u64, usize)> = vec![(vector, 1, 0)];
+    while let Some((current, rows_per_row, depth)) = stack.pop() {
+        if current.is_null() || depth >= crate::table::type_check::MAX_TYPE_NESTING {
+            continue;
+        }
+        // SAFETY: `current` is a valid flat writable vector; the returned
+        // logical type is owned and destroyed below.
+        let mut ty = unsafe { duckdb_vector_get_column_type(current) };
+        if ty.is_null() {
+            continue;
+        }
+        // SAFETY: `ty` is a live logical type. Both calls return 0 for a type
+        // of the wrong kind rather than throwing: `duckdb_struct_type_child_count`
+        // checks for physical type STRUCT, matching `FlatVector::SetNull`.
+        let (struct_children, is_array, array_size) = unsafe {
+            (
+                duckdb_struct_type_child_count(ty),
+                duckdb_get_type_id(ty) == DUCKDB_TYPE_DUCKDB_TYPE_ARRAY,
+                duckdb_array_type_array_size(ty),
+            )
+        };
+        // SAFETY: `ty` was created above and is destroyed exactly once.
+        unsafe { duckdb_destroy_logical_type(&raw mut ty) };
+
+        if struct_children > 0 {
+            for idx in 0..struct_children {
+                // SAFETY: `idx` is below the STRUCT's child count.
+                let child = unsafe { duckdb_struct_vector_get_child(current, idx) };
+                // SAFETY: a STRUCT child of a flat, writable vector is one too.
+                unsafe { push_child(child, rows_per_row, depth + 1, &mut targets, &mut stack) };
+            }
+        } else if is_array {
+            let Some(child_rows) = rows_per_row.checked_mul(array_size) else {
+                continue;
+            };
+            // SAFETY: `current` is an ARRAY vector.
+            let child = unsafe { duckdb_array_vector_get_child(current) };
+            // SAFETY: an ARRAY child of a flat, writable vector is one too.
+            unsafe { push_child(child, child_rows, depth + 1, &mut targets, &mut stack) };
+        }
+    }
     targets
 }
 
-/// Appends the masks below `vector`, each of whose top-level rows covers
-/// `rows_per_row` of `vector`'s rows.
-///
-/// # Safety
-///
-/// `vector` must be a valid, flat, writable vector.
-unsafe fn collect(vector: duckdb_vector, rows_per_row: u64, out: &mut Vec<NullTarget>) {
-    // SAFETY: `vector` is valid; the call returns an owned copy of its type
-    // (or null), destroyed below.
-    let mut ty = unsafe { duckdb_vector_get_column_type(vector) };
-    if ty.is_null() {
-        return;
-    }
-    // SAFETY: `ty` is a live logical type. Both calls return 0 for a type of
-    // the wrong kind rather than throwing: `duckdb_struct_type_child_count`
-    // checks for physical type STRUCT, which is exactly the condition
-    // `FlatVector::SetNull` recurses on.
-    let (struct_children, is_array, array_size) = unsafe {
-        (
-            duckdb_struct_type_child_count(ty),
-            duckdb_get_type_id(ty) == DUCKDB_TYPE_DUCKDB_TYPE_ARRAY,
-            duckdb_array_type_array_size(ty),
-        )
-    };
-    // SAFETY: `ty` was created above and is destroyed exactly once.
-    unsafe { duckdb_destroy_logical_type(&raw mut ty) };
-
-    if struct_children > 0 {
-        for idx in 0..struct_children {
-            // SAFETY: `idx` is below the STRUCT's child count.
-            let child = unsafe { duckdb_struct_vector_get_child(vector, idx) };
-            // SAFETY: a STRUCT child of a flat, writable vector is one too.
-            unsafe { push_and_descend(child, rows_per_row, out) };
-        }
-    } else if is_array {
-        let Some(child_rows) = rows_per_row.checked_mul(array_size) else {
-            return;
-        };
-        // SAFETY: `vector` is an ARRAY vector.
-        let child = unsafe { duckdb_array_vector_get_child(vector) };
-        // SAFETY: an ARRAY child of a flat, writable vector is one too.
-        unsafe { push_and_descend(child, child_rows, out) };
-    }
-}
-
-/// Records `child`'s mask and then everything below it.
+/// Records `child`'s validity mask and queues it for iterative descent.
 ///
 /// # Safety
 ///
 /// `child` must be null or a valid, flat, writable vector.
-unsafe fn push_and_descend(child: duckdb_vector, rows_per_row: u64, out: &mut Vec<NullTarget>) {
+unsafe fn push_child(
+    child: duckdb_vector,
+    rows_per_row: u64,
+    next_depth: usize,
+    out: &mut Vec<NullTarget>,
+    stack: &mut Vec<(duckdb_vector, u64, usize)>,
+) {
     if child.is_null() {
         return;
     }
@@ -169,6 +199,5 @@ unsafe fn push_and_descend(child: duckdb_vector, rows_per_row: u64, out: &mut Ve
             rows_per_row,
         });
     }
-    // SAFETY: forwarded from this function's contract.
-    unsafe { collect(child, rows_per_row, out) };
+    stack.push((child, rows_per_row, next_depth));
 }

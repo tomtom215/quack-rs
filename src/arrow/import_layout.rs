@@ -87,6 +87,9 @@ pub(super) enum Kind {
     /// (`ColumnArrowToDuckDB`'s `arrow_to_duckdb` path): `geoarrow.wkb` from
     /// 1.5.0. More rows than that are written past the vector.
     CopiedIntoOneVector,
+    /// Schema nesting exceeded [`crate::table::type_check::MAX_TYPE_NESTING`]
+    /// (`MED-09`); refused by [`check_node`].
+    TooDeep,
 }
 
 /// `kind`, read from a format string whose schema has `children` children and
@@ -166,10 +169,25 @@ pub(super) struct Shape {
 }
 
 impl Shape {
-    /// The shape of `schema` and everything below it.
+    /// The shape of `schema` and everything below it, bounded to
+    /// [`crate::table::type_check::MAX_TYPE_NESTING`] levels (`MED-09`).
     pub(super) fn of(schema: &ArrowSchema) -> Self {
+        Self::of_at(schema, 0)
+    }
+
+    fn of_at(schema: &ArrowSchema, depth: usize) -> Self {
+        if depth > crate::table::type_check::MAX_TYPE_NESTING {
+            return Self {
+                kind: Kind::TooDeep,
+                children: Vec::new(),
+                dictionary: None,
+                indices: None,
+            };
+        }
         let count = schema.child_count();
-        let dictionary = schema.dictionary().map(|d| Box::new(Self::of(d)));
+        let dictionary = schema
+            .dictionary()
+            .map(|d| Box::new(Self::of_at(d, depth + 1)));
         let kind = kind_of(
             schema.format().unwrap_or(""),
             count,
@@ -191,7 +209,7 @@ impl Shape {
             indices,
             kind,
             children: (0..count)
-                .filter_map(|i| schema.child(i).map(Self::of))
+                .filter_map(|i| schema.child(i).map(|c| Self::of_at(c, depth + 1)))
                 .collect(),
             dictionary,
         }
@@ -397,7 +415,7 @@ unsafe fn list_view_range(
         // SAFETY: as above, for the sizes buffer.
         unsafe { read_index(node, 2, row(i)?, wide) }.ok_or("no sizes buffer")
     };
-    let mut lowest = if size > 0 { offset(0)? } else { 0 };
+    let mut lowest: Option<i64> = None;
     let mut total: i64 = 0;
     let mut furthest: i64 = 0;
     for i in 0..size {
@@ -405,10 +423,11 @@ unsafe fn list_view_range(
         bounds::list_view_entry(row(i)?, o, l)?;
         total = total.saturating_add(l);
         if l != 0 {
-            lowest = lowest.min(o);
+            lowest = Some(lowest.map_or(o, |cur| cur.min(o)));
             furthest = furthest.max(o.saturating_add(l));
         }
     }
+    let lowest = lowest.unwrap_or(0);
     if furthest > lowest.saturating_add(total) {
         return Err(format!(
             "a list view whose views overlap or leave gaps (child elements {lowest} to \
@@ -475,7 +494,7 @@ pub(super) unsafe fn check(
         // SAFETY: `child_ptr` is non-null and conforms to `shape`.
         let child = unsafe { &*child_ptr };
         // SAFETY: as above; the child conforms to `shape`.
-        unsafe { check_node(child, shape, Ctx::column(rows), limit) }
+        unsafe { check_node(child, shape, Ctx::column(rows), limit, 0) }
             .map_err(|e| format!("column {column}: {e}"))?;
     }
     Ok(())
@@ -501,7 +520,8 @@ const fn max_rows(max: u64) -> u64 {
     1 << max.ilog2()
 }
 
-/// Checks `node`, reached with `ctx`, and everything below it.
+/// Checks `node`, reached with `ctx`, and everything below it, bounded to
+/// [`crate::table::type_check::MAX_TYPE_NESTING`] levels (`MED-09`).
 ///
 /// # Safety
 ///
@@ -515,7 +535,14 @@ unsafe fn check_node(
     shape: &Shape,
     ctx: Ctx,
     limit: Limit,
+    depth: usize,
 ) -> Result<(), String> {
+    if shape.kind == Kind::TooDeep || depth > crate::table::type_check::MAX_TYPE_NESTING {
+        return Err(format!(
+            "Arrow schema/array nesting exceeds maximum depth of {}",
+            crate::table::type_check::MAX_TYPE_NESTING
+        ));
+    }
     if node.length < 0 || node.offset < 0 {
         return Err(format!(
             "the array has a negative length ({}) or offset ({})",
@@ -677,7 +704,7 @@ unsafe fn check_node(
             ..Ctx::column(0)
         };
         // SAFETY: the dictionary conforms to `values`.
-        return unsafe { check_node(dict, values, dict_ctx, limit) }
+        return unsafe { check_node(dict, values, dict_ctx, limit, depth + 1) }
             .map_err(|e| format!("dictionary: {e}"));
     }
 
@@ -737,6 +764,10 @@ unsafe fn check_node(
             ctx.size
         )),
         Kind::Leaf | Kind::Null | Kind::CopiedIntoOneVector => Ok(()),
+        Kind::TooDeep => Err(format!(
+            "Arrow schema/array nesting exceeds maximum depth of {}",
+            crate::table::type_check::MAX_TYPE_NESTING
+        )),
         Kind::Struct => {
             let mask = ctx.struct_nulls || ctx.broadcast_nulls || has_validity;
             for (i, s) in shape.children.iter().enumerate() {
@@ -752,7 +783,7 @@ unsafe fn check_node(
                     route: Route::Physical,
                 };
                 // SAFETY: the child conforms to `s`.
-                unsafe { check_node(child(i)?, s, c, limit) }
+                unsafe { check_node(child(i)?, s, c, limit, depth + 1) }
                     .map_err(|e| format!("field {i}: {e}"))?;
             }
             Ok(())
@@ -799,7 +830,7 @@ unsafe fn check_node(
                 route: if empty { Route::Plain } else { Route::Physical },
             };
             // SAFETY: the child conforms to the list's child shape.
-            unsafe { check_node(item, &shape.children[0], c, limit) }
+            unsafe { check_node(item, &shape.children[0], c, limit, depth + 1) }
                 .map_err(|e| format!("list child: {e}"))
         }
         Kind::FixedList(n) => {
@@ -827,7 +858,7 @@ unsafe fn check_node(
                 },
             };
             // SAFETY: the child conforms to the array's child shape.
-            unsafe { check_node(child(0)?, &shape.children[0], c, limit) }
+            unsafe { check_node(child(0)?, &shape.children[0], c, limit, depth + 1) }
                 .map_err(|e| format!("array child: {e}"))
         }
         Kind::SparseUnion => {
@@ -851,7 +882,7 @@ unsafe fn check_node(
                     route: Route::UnionMember,
                 };
                 // SAFETY: the member conforms to `s`.
-                unsafe { check_node(child(i)?, s, c, limit) }
+                unsafe { check_node(child(i)?, s, c, limit, depth + 1) }
                     .map_err(|e| format!("member {i}: {e}"))?;
             }
             Ok(())
@@ -890,7 +921,7 @@ unsafe fn check_node(
                 ..Ctx::column(0)
             };
             // SAFETY: the run ends conform to their shape.
-            unsafe { check_node(run_ends_node, &shape.children[0], runs, limit) }
+            unsafe { check_node(run_ends_node, &shape.children[0], runs, limit, depth + 1) }
                 .map_err(|e| format!("run ends: {e}"))?;
             let vals = Ctx {
                 size: u64::try_from(values.length).unwrap_or(0),
@@ -898,7 +929,7 @@ unsafe fn check_node(
                 ..Ctx::column(0)
             };
             // SAFETY: the values conform to their shape.
-            unsafe { check_node(values, &shape.children[1], vals, limit) }
+            unsafe { check_node(values, &shape.children[1], vals, limit, depth + 1) }
                 .map_err(|e| format!("values: {e}"))?;
             if values.length < run_ends_node.length {
                 return Err(format!(

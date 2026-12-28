@@ -181,10 +181,7 @@ pub fn parse<S: AsRef<OsStr>>(raw: &[S]) -> Result<Command, String> {
     let extension_version = extension_version.unwrap_or("v0.1.0");
     check_extension_version(extension_version)?;
     let mut warnings = Vec::new();
-    let duckdb_version = duckdb_version.unwrap_or(quack_rs::DUCKDB_API_VERSION);
-    super::footer::make_field(duckdb_version).map_err(|e| format!("--duckdb-version: {e}"))?;
-    check_duckdb_version(abi_type, duckdb_version, &mut warnings)?;
-
+    let duckdb_version = resolve_duckdb_version(abi_type, duckdb_version, &mut warnings)?;
     let platform = resolve_platform(platform, &mut warnings)?;
     check_wasm(platform, wasm, &mut warnings)?;
 
@@ -200,6 +197,26 @@ pub fn parse<S: AsRef<OsStr>>(raw: &[S]) -> Result<Command, String> {
         wasm,
         warnings,
     }))
+}
+
+fn resolve_duckdb_version<'a>(
+    abi_type: &str,
+    duckdb_version: Option<&'a str>,
+    warnings: &mut Vec<String>,
+) -> Result<&'a str, String> {
+    let duckdb_version = match duckdb_version {
+        Some(v) => v,
+        None if abi_type == "C_STRUCT" => quack_rs::DUCKDB_API_VERSION,
+        None => {
+            return Err(format!(
+                "--duckdb-version is required for --abi-type {abi_type}: pass the exact DuckDB \
+                 release (e.g. v2.0.1) or a 7 to 32 character lowercase hex commit hash"
+            ));
+        }
+    };
+    super::footer::make_field(duckdb_version).map_err(|e| format!("--duckdb-version: {e}"))?;
+    check_duckdb_version(abi_type, duckdb_version, warnings)?;
+    Ok(duckdb_version)
 }
 
 fn check_extension_version(extension_version: &str) -> Result<(), String> {
@@ -274,6 +291,7 @@ fn resolve_platform<'a>(
             "--platform must be lowercase letters, digits and '_' (e.g. linux_amd64), got {platform:?}"
         ));
     }
+    super::footer::make_field(platform).map_err(|e| format!("--platform: {e}"))?;
     // `linux`, `osx`, `wasm` and `windows` are legal in `excluded_platforms`,
     // where they mean "the whole group", but no DuckDB reports one as its
     // platform, so a file stamped with one never loads.
@@ -314,6 +332,15 @@ fn parse_release(version: &str) -> Option<(u64, u64, u64)> {
 #[must_use]
 pub fn uses_v2_entry_point(abi_type: &str, duckdb_version: &str) -> bool {
     abi_type == "C_STRUCT_UNSTABLE" && parse_release(duckdb_version).is_some_and(|v| v.0 >= 2)
+}
+
+/// Returns `true` for `C_STRUCT_UNSTABLE` targeting a dev commit hash.
+///
+/// Unlike a `vMAJOR.MINOR.PATCH` release tag, a commit hash may target either
+/// `DuckDB` 1.x (`_init_c_api`) or `DuckDB` 2.x (`_init_c_api_v2`) (`MED-12`).
+#[must_use]
+pub fn is_commit_hash_unstable(abi_type: &str, duckdb_version: &str) -> bool {
+    abi_type == "C_STRUCT_UNSTABLE" && parse_release(duckdb_version).is_none()
 }
 
 /// Checks `--duckdb-version` against what `DuckDB`'s loader does with it.

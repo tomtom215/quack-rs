@@ -75,8 +75,8 @@ provides. This means:
 - **In a plain `cargo test`, you cannot call any `duckdb_*` function** — no DuckDB host
   process ever initializes the table
 
-This is why `quack-rs` offers `AggregateTestHarness` for testing: it simulates the aggregate
-lifecycle in pure Rust, without calling the DuckDB API. For SQL-level tests, the
+This is why `quack-rs-tools` offers `AggregateTestHarness` for testing: it simulates the aggregate
+lifecycle in pure Rust, without calling the DuckDB API. For SQL-level tests, `quack-rs-tools`'s
 `bundled-test` / `bundled-test-prebuilt` features link a real DuckDB and fill the table
 when `InMemoryDb::open()` runs (see [Testing Guide](../testing.md)).
 

@@ -112,11 +112,28 @@ const fn max_capacity_within(allocation_bytes: u64) -> u64 {
 ///
 /// `ty` must be a valid logical type handle.
 unsafe fn max_elements_per_vector(ty: duckdb_logical_type, rows: u64) -> Option<u64> {
+    // SAFETY: forwarded from this function's contract.
+    unsafe { max_elements_per_vector_at(ty, rows, 0) }
+}
+
+/// Depth-bounded worker for [`max_elements_per_vector`] (`MED-09`).
+///
+/// # Safety
+///
+/// `ty` must be a valid logical type handle.
+unsafe fn max_elements_per_vector_at(
+    ty: duckdb_logical_type,
+    rows: u64,
+    depth: usize,
+) -> Option<u64> {
     use libduckdb_sys::{
         DUCKDB_TYPE_DUCKDB_TYPE_ARRAY as ARRAY, DUCKDB_TYPE_DUCKDB_TYPE_LIST as LIST,
         DUCKDB_TYPE_DUCKDB_TYPE_MAP as MAP, DUCKDB_TYPE_DUCKDB_TYPE_STRUCT as STRUCT,
         DUCKDB_TYPE_DUCKDB_TYPE_UNION as UNION,
     };
+    if depth > crate::table::type_check::MAX_TYPE_NESTING {
+        return None;
+    }
     // SAFETY: `ty` is valid per this function's contract. Each child handle
     // returned below is owned, and `LogicalType::from_raw` destroys it.
     unsafe {
@@ -125,7 +142,7 @@ unsafe fn max_elements_per_vector(ty: duckdb_logical_type, rows: u64) -> Option<
                 return None;
             }
             let owned = LogicalType::from_raw(raw);
-            max_elements_per_vector(owned.as_raw(), child_rows)
+            max_elements_per_vector_at(owned.as_raw(), child_rows, depth + 1)
         };
         let mut most = rows;
         match libduckdb_sys::duckdb_get_type_id(ty) {

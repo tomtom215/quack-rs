@@ -134,6 +134,11 @@ def main() -> int:
                 problem = check_relative(md, url)
             if problem:
                 broken.append(f"{md.relative_to(REPO_ROOT)}:{line}: {url}: {problem}")
+    for html in sorted(BOOK_OUT.rglob("*.html")):
+        if "{{#include" in html.read_text(encoding="utf-8", errors="replace"):
+            broken.append(
+                f"{html.relative_to(REPO_ROOT)}: unresolved mdBook `{{{{#include` directive"
+            )
     print(f"checked {counts['relative']} relative and {counts['docs.rs']} docs.rs links")
     for b in broken:
         print(f"BROKEN {b}")

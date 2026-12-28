@@ -294,7 +294,7 @@ in companion crate **`quack-rs-tools`** (`[dev-dependencies]`).
 - [`docs/architecture.md`](./docs/architecture.md): module layout, design
   principles and the architecture decision records.
 - [`CHANGELOG.md`](./CHANGELOG.md): every release, with breaking changes and
-  migration notes. The latest is 0.22.0 (2026-12-24).
+  migration notes. The latest is 0.22.0 (2026-12-28).
 - [`CONTRIBUTING.md`](./CONTRIBUTING.md): development setup, quality gates and
   the test strategy.
 - [`SECURITY.md`](./SECURITY.md): supported versions and how to report a

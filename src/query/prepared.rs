@@ -9,7 +9,7 @@ use std::ffi::CString;
 
 use libduckdb_sys::{
     duckdb_bind_parameter_index, duckdb_clear_bindings, duckdb_destroy_prepare,
-    duckdb_destroy_result, duckdb_execute_prepared, duckdb_nparams, duckdb_parameter_name,
+    duckdb_destroy_result, duckdb_execute_prepared, duckdb_parameter_name,
     duckdb_prepared_statement, duckdb_result, duckdb_result_error, idx_t, DuckDBSuccess,
 };
 
@@ -18,11 +18,21 @@ use super::{no_error_message, PreparedStatement, QueryResult};
 use crate::error::ExtensionError;
 
 impl<'con> PreparedStatement<'con> {
-    /// Number of `?` / `$name` parameters in the statement.
+    /// Number of `?` / `$name` parameters in the statement (cached at prepare
+    /// time, `PERF-06`).
+    #[inline]
     #[must_use]
     pub fn parameter_count(&self) -> usize {
+        let cached = self.param_count.get();
+        if cached != usize::MAX {
+            return cached;
+        }
+        // Only reached for statements constructed via `const unsafe fn from_raw`.
         // SAFETY: `self.statement` is valid for this value's lifetime.
-        usize::try_from(unsafe { duckdb_nparams(self.statement) }).unwrap_or(0)
+        let count =
+            usize::try_from(unsafe { libduckdb_sys::duckdb_nparams(self.statement) }).unwrap_or(0);
+        self.param_count.set(count);
+        count
     }
 
     /// Name of the parameter at 1-based `index`, or `None` when `index` is out
@@ -218,6 +228,7 @@ impl PreparedStatement<'static> {
     pub const unsafe fn from_raw(statement: duckdb_prepared_statement) -> Self {
         Self {
             statement,
+            param_count: core::cell::Cell::new(usize::MAX),
             _con: core::marker::PhantomData,
         }
     }

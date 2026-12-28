@@ -114,15 +114,28 @@ impl DataChunk {
     /// # Safety
     ///
     /// - `row` must be less than [`size`][Self::size].
-    /// - The chunk must be a valid input chunk for the current callback.
+    /// - The chunk must be a valid input chunk for the current callback, and
+    ///   every column vector must be a **flat** vector covering at least
+    ///   [`size`][Self::size] rows. (Callbacks receive flattened chunks, but an
+    ///   [`OwnedDataChunk`](crate::query::OwnedDataChunk) populated with
+    ///   `reference_value` (`CONSTANT_VECTOR`, 1-word validity mask) or `slice`
+    ///   (`DICTIONARY_VECTOR`, null validity pointer) is **not** flat; calling
+    ///   this on a constant vector with `row >= 64` reads past its 8-byte mask.)
     #[must_use]
     pub unsafe fn any_null(&self, row: usize) -> bool {
+        let word = row >> 6;
+        let bit = 1u64 << (row & 63);
         for col in 0..self.column_count() {
-            // SAFETY: `col` is in range by construction, and `row` by contract.
-            let reader = unsafe { self.reader(col) };
-            // SAFETY: `row` is in range per this function's contract.
-            if !unsafe { reader.is_valid(row) } {
-                return true;
+            // SAFETY: `col` is in range by construction and `self.raw` is valid.
+            let vec = unsafe { self.vector(col) };
+            // SAFETY: `vec` is a valid flat vector from `self` per contract.
+            let mask = unsafe { libduckdb_sys::duckdb_vector_get_validity(vec) };
+            if !mask.is_null() {
+                // SAFETY: `row < self.size()` and `vec` is a flat vector, so
+                // `mask.add(word)` is within the validity bitmap allocation.
+                if (unsafe { *mask.add(word) } & bit) == 0 {
+                    return true;
+                }
             }
         }
         false
@@ -190,7 +203,12 @@ impl DataChunk {
     ///
     /// - `output` must write to a vector with at least [`size`][Self::size]
     ///   rows — the output vector of the callback this chunk was passed to.
-    /// - The chunk must be a valid input chunk for the current callback.
+    /// - The chunk must be a valid input chunk for the current callback, and
+    ///   every column vector must be a **flat** vector covering at least
+    ///   [`size`][Self::size] rows. (`CONSTANT_VECTOR` has only a 1-word
+    ///   validity mask, so calling `propagate_nulls` on one with `size() > 64`
+    ///   reads out of bounds; `DICTIONARY_VECTOR` returns a null validity
+    ///   pointer.)
     pub unsafe fn propagate_nulls(&self, output: &mut VectorWriter) {
         const STACK_COLS: usize = 16;
         let rows = self.size();
@@ -308,6 +326,9 @@ impl DataChunk {
     /// # Safety
     ///
     /// - `col_idx` must be less than [`column_count`][DataChunk::column_count].
+    /// - The column at `col_idx` must be a **flat** vector covering at least
+    ///   [`size`][Self::size] rows (not a `CONSTANT_VECTOR` created by
+    ///   `reference_value` or a `DICTIONARY_VECTOR` created by `slice`).
     /// - The returned value borrows nothing: it must not be used after the
     ///   underlying `duckdb_data_chunk` is destroyed — for an
     ///   [`OwnedDataChunk`](crate::query::OwnedDataChunk), after it is dropped
@@ -332,7 +353,9 @@ impl DataChunk {
     /// # Safety
     ///
     /// - `col_idx` must be less than [`column_count`][Self::column_count].
-    /// - The column at `col_idx` must have a STRUCT type with `field_count` fields.
+    /// - The column at `col_idx` must be a **flat** STRUCT vector with
+    ///   `field_count` fields covering at least [`size`][Self::size] rows (not
+    ///   a `CONSTANT_VECTOR` or `DICTIONARY_VECTOR`).
     /// - The returned value borrows nothing: it must not be used after the
     ///   underlying `duckdb_data_chunk` is destroyed — for an
     ///   [`OwnedDataChunk`](crate::query::OwnedDataChunk), after it is dropped
@@ -355,7 +378,9 @@ impl DataChunk {
     /// # Safety
     ///
     /// - `col_idx` must be less than [`column_count`][Self::column_count].
-    /// - The column at `col_idx` must have a STRUCT type.
+    /// - The column at `col_idx` must be a **flat** STRUCT vector covering at
+    ///   least [`size`][Self::size] rows (not a `CONSTANT_VECTOR` or
+    ///   `DICTIONARY_VECTOR`).
     /// - `field_idx` must be a valid field index within the STRUCT.
     /// - The returned value borrows nothing: it must not be used after the
     ///   underlying `duckdb_data_chunk` is destroyed — for an

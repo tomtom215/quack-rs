@@ -203,11 +203,15 @@ impl MockRegistrar {
         self.copy_function_names.borrow().clone()
     }
 
-    /// Returns `true` if a copy function with the given name was registered.
+    /// Returns `true` if a copy function with the given name was registered
+    /// (case-insensitive, matching `DuckDB`'s catalog).
     #[cfg(feature = "duckdb-1-5")]
     #[must_use]
     pub fn has_copy_function(&self, name: &str) -> bool {
-        self.copy_function_names.borrow().iter().any(|n| n == name)
+        self.copy_function_names
+            .borrow()
+            .iter()
+            .any(|n| n.eq_ignore_ascii_case(name))
     }
 
     /// Returns the names of all config options registered so far.
@@ -217,11 +221,15 @@ impl MockRegistrar {
         self.config_option_names.borrow().clone()
     }
 
-    /// Returns `true` if a config option with the given name was registered.
+    /// Returns `true` if a config option with the given name was registered
+    /// (case-insensitive, matching `DuckDB`'s catalog).
     #[cfg(feature = "duckdb-1-5")]
     #[must_use]
     pub fn has_config_option(&self, name: &str) -> bool {
-        self.config_option_names.borrow().iter().any(|n| n == name)
+        self.config_option_names
+            .borrow()
+            .iter()
+            .any(|n| n.eq_ignore_ascii_case(name))
     }
 
     /// Returns the total number of registrations across all types.
@@ -246,34 +254,54 @@ impl MockRegistrar {
 
     // ── Convenience predicates ──────────────────────────────────────────────
 
-    /// Returns `true` if a scalar function with the given name was registered.
+    /// Returns `true` if a scalar function with the given name was registered
+    /// (case-insensitive, matching `DuckDB`'s catalog).
     #[must_use]
     pub fn has_scalar(&self, name: &str) -> bool {
-        self.scalar_names.borrow().iter().any(|n| n == name)
+        self.scalar_names
+            .borrow()
+            .iter()
+            .any(|n| n.eq_ignore_ascii_case(name))
     }
 
-    /// Returns `true` if a scalar function set with the given name was registered.
+    /// Returns `true` if a scalar function set with the given name was registered
+    /// (case-insensitive, matching `DuckDB`'s catalog).
     #[must_use]
     pub fn has_scalar_set(&self, name: &str) -> bool {
-        self.scalar_set_names.borrow().iter().any(|n| n == name)
+        self.scalar_set_names
+            .borrow()
+            .iter()
+            .any(|n| n.eq_ignore_ascii_case(name))
     }
 
-    /// Returns `true` if an aggregate function with the given name was registered.
+    /// Returns `true` if an aggregate function with the given name was registered
+    /// (case-insensitive, matching `DuckDB`'s catalog).
     #[must_use]
     pub fn has_aggregate(&self, name: &str) -> bool {
-        self.aggregate_names.borrow().iter().any(|n| n == name)
+        self.aggregate_names
+            .borrow()
+            .iter()
+            .any(|n| n.eq_ignore_ascii_case(name))
     }
 
-    /// Returns `true` if an aggregate function set with the given name was registered.
+    /// Returns `true` if an aggregate function set with the given name was registered
+    /// (case-insensitive, matching `DuckDB`'s catalog).
     #[must_use]
     pub fn has_aggregate_set(&self, name: &str) -> bool {
-        self.aggregate_set_names.borrow().iter().any(|n| n == name)
+        self.aggregate_set_names
+            .borrow()
+            .iter()
+            .any(|n| n.eq_ignore_ascii_case(name))
     }
 
-    /// Returns `true` if a table function with the given name was registered.
+    /// Returns `true` if a table function with the given name was registered
+    /// (case-insensitive, matching `DuckDB`'s catalog).
     #[must_use]
     pub fn has_table(&self, name: &str) -> bool {
-        self.table_names.borrow().iter().any(|n| n == name)
+        self.table_names
+            .borrow()
+            .iter()
+            .any(|n| n.eq_ignore_ascii_case(name))
     }
 
     /// Returns all recorded scalar function (and scalar set) signatures.
@@ -332,10 +360,14 @@ impl MockRegistrar {
         )
     }
 
-    /// Returns `true` if a SQL macro with the given name was registered.
+    /// Returns `true` if a SQL macro with the given name was registered
+    /// (case-insensitive, matching `DuckDB`'s catalog).
     #[must_use]
     pub fn has_sql_macro(&self, name: &str) -> bool {
-        self.sql_macro_names.borrow().iter().any(|n| n == name)
+        self.sql_macro_names
+            .borrow()
+            .iter()
+            .any(|n| n.eq_ignore_ascii_case(name))
     }
 }
 
@@ -347,6 +379,7 @@ impl Registrar for MockRegistrar {
     /// This implementation is safe to call in any context — no `DuckDB`
     /// connection is required.
     unsafe fn register_scalar(&self, builder: ScalarFunctionBuilder) -> Result<(), ExtensionError> {
+        builder.validate_offline()?;
         self.check_aggregate_names("scalar function", builder.name())?;
         self.scalar_registry.borrow_mut().register(&builder)?;
         self.scalar_signatures.borrow_mut().push(ScalarSignature {
@@ -369,6 +402,7 @@ impl Registrar for MockRegistrar {
         &self,
         builder: ScalarFunctionSetBuilder,
     ) -> Result<(), ExtensionError> {
+        builder.validate_offline()?;
         self.check_aggregate_names("scalar function set", builder.name())?;
         self.scalar_registry.borrow_mut().register_set(&builder)?;
         self.scalar_signatures.borrow_mut().push(ScalarSignature {
@@ -466,17 +500,30 @@ impl Registrar for MockRegistrar {
 
     /// Records a cast function registration. Never calls `DuckDB` C API.
     ///
-    /// The source and target types are captured from the builder.
+    /// The source and target types are captured from the builder. Rejects
+    /// duplicate `(source, target)` pairs when both `TypeId`s are known,
+    /// matching `DuckDB`'s cast-registry behaviour (`MED-14`).
     ///
     /// # Safety
     ///
     /// This implementation is safe to call in any context.
     unsafe fn register_cast(&self, builder: CastFunctionBuilder) -> Result<(), ExtensionError> {
         builder.validate_offline()?;
-        self.casts.borrow_mut().push(CastRecord {
-            source: builder.source(),
-            target: builder.target(),
-        });
+        let source = builder.source();
+        let target = builder.target();
+        if let (Some(src), Some(dst)) = (source, target) {
+            if self
+                .casts
+                .borrow()
+                .iter()
+                .any(|c| c.source == Some(src) && c.target == Some(dst))
+            {
+                return Err(ExtensionError::new(format!(
+                    "cast function from {src:?} to {dst:?} is already registered"
+                )));
+            }
+        }
+        self.casts.borrow_mut().push(CastRecord { source, target });
         Ok(())
     }
 
@@ -1079,5 +1126,38 @@ mod tests {
                 .is_err());
         }
         assert_eq!(mock.total_registrations(), 2);
+    }
+
+    #[test]
+    fn med14_mock_registrar_case_insensitive_predicates_and_cast_dedup() {
+        let mock = MockRegistrar::new();
+        // SAFETY: the mock has no connection.
+        unsafe {
+            mock.register_scalar(scalar("MyFunc")).unwrap();
+            assert!(mock.has_scalar("myfunc"));
+            assert!(mock.has_scalar("MYFUNC"));
+            assert!(mock.has_scalar("MyFunc"));
+
+            mock.register_aggregate(aggregate("MyAgg")).unwrap();
+            assert!(mock.has_aggregate("myagg"));
+
+            mock.register_table(table("MyTbl")).unwrap();
+            assert!(mock.has_table("mytbl"));
+
+            // Offline validation runs before aggregate-name collision checks.
+            let invalid_scalar = ScalarFunctionBuilder::new("MyAgg");
+            let err = mock.register_scalar(invalid_scalar).unwrap_err();
+            assert!(
+                !err.as_str().contains("collides"),
+                "expected offline validation error before collision error, got: {err}"
+            );
+
+            // Duplicate (source, target) cast pair is rejected.
+            let cast =
+                || CastFunctionBuilder::new(TypeId::Varchar, TypeId::Integer).function(cast_fn);
+            mock.register_cast(cast()).unwrap();
+            let dup = mock.register_cast(cast()).unwrap_err();
+            assert!(dup.as_str().contains("already registered"), "{dup}");
+        }
     }
 }

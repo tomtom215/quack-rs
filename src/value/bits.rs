@@ -192,9 +192,21 @@ impl Value {
     /// # }
     /// ```
     pub fn bit(bits: &[bool]) -> Result<Self, ExtensionError> {
+        if bits.is_empty() {
+            return Err(ExtensionError::new(
+                "Value::bit: a BIT needs at least one bit",
+            ));
+        }
+        // Check the encoded byte length BEFORE allocating (`PERF-08`): 1 padding
+        // byte plus `ceil(bits.len() / 8)` data bytes.
+        let encoded_len = bits
+            .len()
+            .div_ceil(8)
+            .checked_add(1)
+            .ok_or_else(|| ExtensionError::new("Value::bit: too many bits"))?;
+        crate::vector::string::check_string_len(encoded_len)?;
         let bytes = encode_bits(bits)
             .ok_or_else(|| ExtensionError::new("Value::bit: a BIT needs at least one bit"))?;
-        crate::vector::string::check_string_len(bytes.len())?;
         let size = idx_t::try_from(bytes.len())
             .map_err(|_| ExtensionError::new("Value::bit: too many bits"))?;
         // SAFETY: `bytes` is a well-formed BIT payload of `size` bytes, live

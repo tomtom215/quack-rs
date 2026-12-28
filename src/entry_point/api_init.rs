@@ -109,6 +109,11 @@ const LIBRARY_VERSION_SLOT: usize = 7;
 /// `duckdb_extension.h`; v2.0.x appends two more under the same guard).
 const C_API_1_5_6_SLOT_COUNT: usize = 546;
 
+/// The minimum slots `DuckDB` 2.0.0+ provides when an extension requests C API
+/// v1.5.6 or later (`duckdb_ext_api_v1` appended `duckdb_create_timestamp_tz_ns`
+/// and `duckdb_get_timestamp_tz_ns` at slots 546–547 in v2.0.0).
+const C_API_2_0_0_SLOT_COUNT: usize = 548;
+
 /// What an engine whose release quack-rs does not know is guaranteed to hand an
 /// extension that asked for C API `api_version`, the fallback under
 /// [`AbiPolicy::Strict`]. An unparseable version falls back to the v1.2.0 prefix.
@@ -312,7 +317,11 @@ unsafe extern "C" fn bounded_get_api(
     // Decide before publishing: a null table makes the bindings return
     // `Ok(false)` without storing a pointer, so a refused engine leaves the
     // process's dispatch table as it was.
-    let engine_slots = engine_table_slots(version.as_deref(), context.unknown_slots);
+    let engine_slots = engine_table_slots_for(
+        version.as_deref(),
+        context.unknown_slots,
+        abi::built_against_version(),
+    );
     let compiled = abi::compiled_slot_count();
     let copied = engine_slots.min(compiled);
     let required = abi::min_required_slots(compiled);
@@ -409,11 +418,40 @@ unsafe fn engine_version_at(table: *const Slot) -> Option<String> {
 
 /// The slot count to take from an engine, from what is known about it. Pure, so
 /// every branch is testable without an engine.
+#[cfg(test)]
 fn engine_table_slots(engine_version: Option<&str>, unknown_slots: usize) -> usize {
+    engine_table_slots_for(engine_version, unknown_slots, None)
+}
+
+/// Pure form of `engine_table_slots` parameterized by the optional build-time
+/// `QUACK_RS_TARGET_DUCKDB_VERSION` declaration (`HIGH-08`).
+///
+/// - Known releases always use their verified table slot count.
+/// - Unknown releases stay bounded by `unknown_slots` (`QRS-007`), **except**
+///   when `unknown_slots >= C_API_1_5_6_SLOT_COUNT` (i.e., the extension asked
+///   for C API `>= v1.5.6`), the running engine itself reports a release
+///   `>= v2.0.0`, and `declared` matches that exact engine release: `DuckDB`
+///   2.0.0+ guarantees at least `C_API_2_0_0_SLOT_COUNT` (548) slots, so
+///   `QUACK_RS_TARGET_DUCKDB_VERSION=v2.0.2` works with `duckdb-2-0` under
+///   `AbiPolicy::Strict` without ever widening 1.x hosts past 546.
+fn engine_table_slots_for(
+    engine_version: Option<&str>,
+    unknown_slots: usize,
+    declared: Option<&str>,
+) -> usize {
     let Some(version) = engine_version else {
         return unknown_slots;
     };
-    abi::expected_slot_count(version).unwrap_or(unknown_slots)
+    if let Some(known) = abi::expected_slot_count(version) {
+        return known;
+    }
+    if unknown_slots >= C_API_1_5_6_SLOT_COUNT
+        && declared == Some(version)
+        && abi::parse_version(version).is_some_and(|v| v >= (2, 0, 0))
+    {
+        return unknown_slots.max(C_API_2_0_0_SLOT_COUNT);
+    }
+    unknown_slots
 }
 
 #[cfg(test)]
@@ -446,11 +484,9 @@ mod tests {
     }
 
     /// QRS-007 (`AUDIT.md` section 16): an unknown release gets its policy's
-    /// fallback even when the build declared it was made against that release.
-    /// The declaration used to lift `Strict`'s bound to the whole compiled
-    /// struct, so a wrong declaration brought back the over-read the bound
-    /// exists to prevent. `engine_table_slots` no longer takes the declaration
-    /// at all; this pins what it returns instead.
+    /// fallback when undeclared (or on 1.x even if declared). On `DuckDB` 2.x
+    /// (`>= v2.0.0`), a matching `QUACK_RS_TARGET_DUCKDB_VERSION` with C API
+    /// `>= v1.5.6` guarantees at least 548 slots (`HIGH-08`).
     #[test]
     fn an_unknown_release_gets_the_fallback_for_its_policy() {
         for engine in ["v9.9.9", "9.9.9", "v2.0.2", "v1.6.0-dev42"] {
@@ -462,6 +498,24 @@ mod tests {
                 );
             }
         }
+        // HIGH-08: matching declaration on an unlisted DuckDB 2.x release gets 548 slots.
+        assert_eq!(
+            engine_table_slots_for(Some("v2.0.2"), C_API_1_5_6_SLOT_COUNT, Some("v2.0.2")),
+            C_API_2_0_0_SLOT_COUNT
+        );
+        // Mismatched declaration, v1.2.0 API request, or 1.x release stay bounded.
+        assert_eq!(
+            engine_table_slots_for(Some("v2.0.2"), C_API_1_5_6_SLOT_COUNT, Some("v2.0.3")),
+            C_API_1_5_6_SLOT_COUNT
+        );
+        assert_eq!(
+            engine_table_slots_for(Some("v2.0.2"), STABLE_API_SLOT_COUNT, Some("v2.0.2")),
+            STABLE_API_SLOT_COUNT
+        );
+        assert_eq!(
+            engine_table_slots_for(Some("v1.5.7"), C_API_1_5_6_SLOT_COUNT, Some("v1.5.7")),
+            C_API_1_5_6_SLOT_COUNT
+        );
     }
 
     #[test]

@@ -123,7 +123,7 @@ fn csv_field(field: &str) -> String {
 
 /// `deny.toml` for `cargo deny check`.
 ///
-/// With MSRV 1.88.0 and `quack-rs` 0.21.0 (`libduckdb-sys >= 1.20001.0`), the
+/// With MSRV 1.88.0 and `quack-rs` 0.22.0 (`libduckdb-sys >= 1.20001.0`), the
 /// old `zip < 9` advisories no longer apply and `[advisories].ignore` starts
 /// empty. The allowed licenses cover the dependency graph of a generated
 /// extension project plus every license in the project's own SPDX expression.

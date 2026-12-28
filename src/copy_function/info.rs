@@ -384,7 +384,9 @@ impl CopyGlobalInitInfo {
     /// the statement ends, also after a sink or finalize error. `T` is
     /// `Send + Sync` because the sink can run on several threads at once:
     /// state they change needs a `Mutex` or atomics inside `T`. A
-    /// [`FileHandle`][crate::file_system::FileHandle] kept here belongs in a
+    /// [`FileHandle`][crate::file_system::FileHandle] is `!Send` because VFS
+    /// handles may borrow the connection's `!Send` `ClientContext`, so keeping
+    /// one here requires an explicit `unsafe impl Send` wrapper inside a
     /// `Mutex` (see its docs on keeping a file open across callbacks). Call
     /// this at most once per global init.
     pub fn set_global_state_typed<T: Send + Sync + 'static>(&self, state: T) {

@@ -158,8 +158,12 @@ impl LogicalType {
     ///
     /// `self` must wrap a valid `duckdb_logical_type`.
     pub unsafe fn try_set_alias(&self, alias: &str) -> Result<(), LogicalTypeError> {
-        let c_alias = std::ffi::CString::new(alias)
-            .map_err(|_| LogicalTypeError::null("CString::new (alias contains null byte)"))?;
+        let c_alias = std::ffi::CString::new(alias).map_err(|_| {
+            LogicalTypeError::with_detail(
+                "duckdb_logical_type_set_alias",
+                format!("logical type alias {alias:?} contains an interior null byte"),
+            )
+        })?;
         // SAFETY: self.inner is valid per the caller's contract; c_alias outlives the call.
         unsafe { duckdb_logical_type_set_alias(self.inner, c_alias.as_ptr()) };
         Ok(())

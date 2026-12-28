@@ -79,6 +79,9 @@ DESCRIPTION_OVERRIDES = {
     'getting-started/installation.md': (
         'The Cargo.toml dependencies, release profile and minimum Rust version a DuckDB extension built with quack-rs needs, and why panic must be unwind.'
     ),
+    'getting-started/upgrading-0-22.md': (
+        'Migrate a DuckDB Rust extension from quack-rs 0.20 or 0.21 to 0.22: quack-rs-tools split, MSRV 1.88, RAII lifetimes, FileHandle !Send and DuckDB 2.0.'
+    ),
     'getting-started/first-extension.md': (
         'A step-by-step walkthrough of a DuckDB extension in Rust: a scalar function, an aggregate with FfiState, registration and the entry point.'
     ),

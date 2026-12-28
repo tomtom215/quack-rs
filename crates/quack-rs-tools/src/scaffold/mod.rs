@@ -175,6 +175,29 @@ pub struct ScaffoldConfig {
     ///
     /// Defaults to `false`.
     pub use_unstable_c_api: bool,
+    /// Whether to enable quack-rs's `duckdb-2-0` feature (the 548-slot
+    /// `DuckDB` 2.0+ C API v1 table, stamped `C_STRUCT` with C API `v1.5.6`
+    /// and pinned to `libduckdb-sys` for [`DISTRIBUTION_DUCKDB_VERSION`]).
+    ///
+    /// Mutually exclusive with [`use_unstable_c_api`][Self::use_unstable_c_api]
+    /// and [`use_c_api_v2`][Self::use_c_api_v2]. Requires
+    /// [`target_duckdb_version`][Self::target_duckdb_version] to be
+    /// [`DUCKDB_API_VERSION_1_5_6`][quack_rs::DUCKDB_API_VERSION_1_5_6]
+    /// (`"v1.5.6"`).
+    ///
+    /// Defaults to `false`.
+    pub use_duckdb_2_0: bool,
+    /// Whether to generate an opt-in `DuckDB` 2.0+ C Extension API **v2**
+    /// project (`features = ["capi-v2-unstable"]`, `quack_rs::v2_entry_point!`,
+    /// `USE_UNSTABLE_C_API=1`, stamped `C_STRUCT_UNSTABLE` for an exact
+    /// `DuckDB` 2.x release such as `"v2.0.1"`).
+    ///
+    /// Mutually exclusive with [`use_duckdb_2_0`][Self::use_duckdb_2_0].
+    /// Requires [`target_duckdb_version`][Self::target_duckdb_version] to be a
+    /// `DuckDB` 2.x release (e.g., `"v2.0.1"`).
+    ///
+    /// Defaults to `false`.
+    pub use_c_api_v2: bool,
     /// Value written as `repo.ref` in the generated `description.yml`.
     ///
     /// Prefer a full commit hash. A tag such as `release/v2` is accepted.
@@ -234,10 +257,18 @@ pub const DISTRIBUTION_DUCKDB_VERSION: &str = "v2.0.1";
 /// this one.
 pub const DISTRIBUTION_CI_TOOLS_REF: &str = "v2.0-cyanoptera";
 
+/// Whether the generated binary is stamped `C_STRUCT_UNSTABLE` (`USE_UNSTABLE_C_API=1`).
+pub(super) const fn is_unstable_abi(config: &ScaffoldConfig) -> bool {
+    config.use_unstable_c_api || config.use_c_api_v2
+}
+
 /// The `extension-ci-tools` branch the generated project builds with: see
 /// [`DISTRIBUTION_CI_TOOLS_REF`].
 fn extension_ci_tools_ref(config: &ScaffoldConfig) -> &str {
-    if config.use_unstable_c_api {
+    if config.use_c_api_v2 {
+        // extension-ci-tools tracks DuckDB 2.0.x on the `v2.0-cyanoptera` branch.
+        DISTRIBUTION_CI_TOOLS_REF
+    } else if config.use_unstable_c_api {
         &config.target_duckdb_version
     } else {
         DISTRIBUTION_CI_TOOLS_REF
@@ -247,19 +278,31 @@ fn extension_ci_tools_ref(config: &ScaffoldConfig) -> &str {
 /// The `DuckDB` release the generated distribution workflow builds against:
 /// see [`DISTRIBUTION_DUCKDB_VERSION`].
 fn distribution_duckdb_version(config: &ScaffoldConfig) -> &str {
-    if config.use_unstable_c_api {
+    if is_unstable_abi(config) {
         &config.target_duckdb_version
     } else {
         DISTRIBUTION_DUCKDB_VERSION
     }
 }
 
-/// Whether the generated project pins `libduckdb-sys` to the bindings of
-/// [`target_duckdb_version`][ScaffoldConfig::target_duckdb_version]: every
-/// build that may use quack-rs's `duckdb-1-5*` features, i.e. one stamped
-/// `C_STRUCT_UNSTABLE`, or `C_STRUCT` with C API v1.5.6.
+/// Whether the generated project pins `libduckdb-sys` to a specific `DuckDB`
+/// release: every build that uses `duckdb-1-5*`, `duckdb-2-0`, or
+/// `capi-v2-unstable`.
 fn pins_bindings(config: &ScaffoldConfig) -> bool {
-    config.use_unstable_c_api || config.target_duckdb_version == quack_rs::DUCKDB_API_VERSION_1_5_6
+    config.use_unstable_c_api
+        || config.use_duckdb_2_0
+        || config.use_c_api_v2
+        || config.target_duckdb_version == quack_rs::DUCKDB_API_VERSION_1_5_6
+}
+
+/// The exact `DuckDB` release whose `libduckdb-sys` bindings this project pins
+/// when [`pins_bindings`] is true.
+pub(super) fn pinned_duckdb_version(config: &ScaffoldConfig) -> &str {
+    if config.use_duckdb_2_0 {
+        DISTRIBUTION_DUCKDB_VERSION
+    } else {
+        &config.target_duckdb_version
+    }
 }
 
 impl Default for ScaffoldConfig {
@@ -277,6 +320,8 @@ impl Default for ScaffoldConfig {
                 .collect(),
             target_duckdb_version: String::from(quack_rs::DUCKDB_API_VERSION),
             use_unstable_c_api: false,
+            use_duckdb_2_0: false,
+            use_c_api_v2: false,
             git_ref: String::from(REF_PLACEHOLDER),
         }
     }

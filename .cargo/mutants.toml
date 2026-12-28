@@ -151,7 +151,7 @@ exclude_globs = [
 #
 # The entries below are equivalent in the same sense, or (the last) FFI-bound:
 #
-# - `yaml_quoted`'s `'\r'` arm (src/scaffold/escape.rs). With the arm deleted a
+# - `yaml_quoted`'s `'\r'` arm (crates/quack-rs-tools/src/scaffold/escape.rs). With the arm deleted a
 #   carriage return falls through to the `\u000d` escape, which decodes to the
 #   same character. The only input that could show the difference in the
 #   output is a carriage return, and none reaches the function:

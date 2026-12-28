@@ -87,11 +87,14 @@ pub fn run() -> Result<(), String> {
         Ok(Command::Run(args)) => args,
         Err(e) => return Err(format!("{e}\n\nRun `{prog} --help` for usage.")),
     };
+    let so_data = output::read_input(&args.input)?;
+    let (stamped, metadata) = stamp(so_data, &args)?;
+    let footer_len = footer::METADATA_SIZE + usize::from(args.wasm) * WASM_SECTION_HEADER.len();
+    let payload = &stamped[..stamped.len() - footer_len];
+
     for warning in &args.warnings {
         eprintln!("warning: {warning}");
     }
-
-    let so_data = output::read_input(&args.input)?;
     if args
         .output
         .extension()
@@ -99,13 +102,16 @@ pub fn run() -> Result<(), String> {
     {
         eprintln!("warning: DuckDB expects a .duckdb_extension suffix for LOAD");
     }
-    if args.abi_type != "CPP" && !args.wasm && !so_data.is_empty() {
-        let is_v2 = cli::uses_v2_entry_point(&args.abi_type, &args.duckdb_version);
-        if let Some(note) = entry::entry_point_note_for_version(&so_data, &args.output, is_v2) {
+    if args.abi_type != "CPP" && !args.wasm && !payload.is_empty() {
+        if let Some(note) = entry::entry_point_note_for_abi(
+            payload,
+            &args.output,
+            &args.abi_type,
+            &args.duckdb_version,
+        ) {
             eprintln!("warning: {note}");
         }
     }
-    let (stamped, metadata) = stamp(so_data, &args)?;
 
     output::write_atomically(&args.output, &stamped)?;
 

@@ -525,3 +525,101 @@ fn text_after_a_comment_names_the_comments_line() {
         );
     }
 }
+
+#[test]
+fn crit05_multiline_anchors_cannot_stack_overflow_or_self_reference() {
+    // Adjacent / nested anchors across lines (duplicate anchor on same node
+    // or self-referencing alias on following line) must return Err, not crash.
+    let self_ref = "  name: &a\n    *a\n";
+    assert!(read(self_ref, "name").is_err(), "self-ref anchor must fail");
+
+    let mut deep = String::from("  name: &a0\n");
+    for i in 1..300 {
+        use std::fmt::Write;
+        let _ = writeln!(deep, "    &a{i}");
+    }
+    deep.push_str("    val\n");
+    let err = read(&deep, "name").expect_err("300 multiline anchors must hit nesting/anchor limit");
+    assert!(
+        err.contains("nested") || err.contains("anchor"),
+        "unexpected error: {err}"
+    );
+}
+
+#[test]
+fn med13_yaml_escaped_trailing_space_and_merge_key_parity() {
+    // Escaped trailing space in multiline double-quoted scalar matches PyYAML 6.0.5.
+    let yml = "  description: \"hello\\ \n    world\"\n";
+    let got = read(yml, "description").expect("valid multiline double-quoted scalar");
+    assert_eq!(got, yaml::Value::Scalar("hello  world".to_owned()));
+
+    // Quoted `"<<"` is an ordinary mapping key (PyYAML accepts `{'docs': {'<<': 1}}`).
+    let quoted_merge = "extension:\n  name: ext\n  description: d\n  language: Rust\n  \
+                        build: cargo\n  license: MIT\n  maintainers:\n    - alice\n\
+                        repo:\n  github: org/ext\n  ref: main\n\
+                        docs:\n  \"<<\": 1\n";
+    assert!(
+        super::parse_description_yml(quoted_merge).is_ok(),
+        "quoted \"<<\" key must be accepted"
+    );
+
+    // Unquoted merge keys with non-mapping values must fail in both block and flow forms.
+    for bad in [
+        "docs:\n  <<: 1\n",
+        "docs:\n  <<: [1, 2]\n",
+        "docs: {<<: 1}\n",
+        "docs: {<<}\n",
+        "docs: [<<: 1]\n",
+    ] {
+        let full = format!(
+            "extension:\n  name: ext\n  description: d\n  language: Rust\n  \
+             build: cargo\n  license: MIT\n  maintainers:\n    - alice\n\
+             repo:\n  github: org/ext\n  ref: main\n{bad}"
+        );
+        assert!(
+            super::parse_description_yml(&full).is_err(),
+            "expected merge-key error for {bad:?}"
+        );
+    }
+
+    // Whitespace-only required fields and scalar maintainer must be rejected.
+    for bad_field in [
+        "description: \"   \"",
+        "language: \"   \"",
+        "build: \"   \"",
+        "license: \"   \"",
+        "maintainers: \"   \"",
+    ] {
+        let base = "extension:\n  name: ext\n  description: d\n  language: Rust\n  \
+                    build: cargo\n  license: MIT\n  maintainers:\n    - alice\n\
+                    repo:\n  github: org/ext\n  ref: main\n";
+        let key = bad_field.split(':').next().unwrap();
+        let mutated = if key == "maintainers" {
+            base.replace("maintainers:\n    - alice", bad_field)
+        } else {
+            let line = base
+                .lines()
+                .find(|l| l.trim_start().starts_with(key))
+                .unwrap();
+            base.replace(line, &format!("  {bad_field}"))
+        };
+        assert!(
+            super::parse_description_yml(&mutated).is_err(),
+            "expected whitespace-only rejection for {bad_field}"
+        );
+    }
+
+    // Unquoted YAML 1.1 boolean/null words inside `maintainers` sequence emit a warning.
+    let retyped = "extension:\n  name: ext\n  description: d\n  language: Rust\n  \
+                   build: cargo\n  license: MIT\n  maintainers:\n    - Null\n    - True\n    - No\n\
+                   repo:\n  github: org/ext\n  ref: main\n";
+    let parsed = super::parse_description_yml(retyped).expect("parses with warnings");
+    assert!(
+        parsed
+            .warnings
+            .iter()
+            .any(|w| w.contains("maintainers") && w.contains("YAML 1.1")),
+        "expected YAML 1.1 retyping warning for maintainers sequence, got: {:?}",
+        parsed.warnings
+    );
+}

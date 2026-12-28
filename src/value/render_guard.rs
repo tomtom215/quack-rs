@@ -106,6 +106,15 @@ impl Value {
     /// Whether rendering this value to text cannot make `DuckDB` throw: see
     /// the [module docs](self).
     pub(super) fn renderable(&self) -> bool {
+        self.renderable_at(0)
+    }
+
+    /// Depth-bounded worker for [`renderable`][Self::renderable] (`MED-09`).
+    fn renderable_at(&self, depth: usize) -> bool {
+        const MAX_RENDER_DEPTH: usize = 256;
+        if depth >= MAX_RENDER_DEPTH {
+            return false;
+        }
         if self.raw.is_null() || self.is_sql_null() {
             return true;
         }
@@ -117,17 +126,37 @@ impl Value {
             TypeId::Decimal => self.as_decimal().is_some_and(|d| {
                 super::checks::validate_decimal(d.width, d.scale, d.value).is_ok()
             }),
-            TypeId::List => (0..self.list_len())
-                .all(|i| self.list_child(i).is_none_or(|child| child.renderable())),
-            TypeId::Struct => (0..self.struct_field_names().len())
-                .all(|i| self.struct_child(i).is_none_or(|child| child.renderable())),
-            TypeId::Map => (0..self.map_len()).all(|i| {
-                self.map_key(i).is_none_or(|key| key.renderable())
-                    && self.map_value(i).is_none_or(|value| value.renderable())
-            }),
+            TypeId::List => {
+                let len = self.list_len();
+                (0..len).all(|i| {
+                    self.list_child(i)
+                        .is_some_and(|child| child.renderable_at(depth + 1))
+                })
+            }
+            TypeId::Struct => {
+                let Some(count) = self.struct_child_count_raw() else {
+                    return false;
+                };
+                (0..count).all(|i| {
+                    self.struct_child(i)
+                        .is_some_and(|child| child.renderable_at(depth + 1))
+                })
+            }
+            TypeId::Map => {
+                let len = self.map_len();
+                (0..len).all(|i| {
+                    self.map_key(i)
+                        .is_some_and(|key| key.renderable_at(depth + 1))
+                        && self
+                            .map_value(i)
+                            .is_some_and(|value| value.renderable_at(depth + 1))
+                })
+            }
             TypeId::Array => {
                 !self.type_contains_unchecked_payload()
-                    || self.array_as_list().is_some_and(|list| list.renderable())
+                    || self
+                        .array_as_list()
+                        .is_some_and(|list| list.renderable_at(depth + 1))
             }
             TypeId::Union => !self.type_contains_unchecked_payload(),
             // `DuckDB`'s own `BIT` values are always well formed, but
@@ -150,6 +179,19 @@ impl Value {
                 .is_some(),
             _ => renders_at_any_payload(id),
         }
+    }
+
+    /// Returns the number of child fields of a `STRUCT` value without
+    /// allocating a `Vec<String>` of field names (`PERF-08`).
+    fn struct_child_count_raw(&self) -> Option<usize> {
+        // SAFETY: `self.raw` is a live non-null `STRUCT` value; the returned
+        // type is borrowed from `self` and not destroyed here.
+        let ty = unsafe { libduckdb_sys::duckdb_get_value_type(self.raw) };
+        if ty.is_null() {
+            return None;
+        }
+        // SAFETY: `ty` is a live `STRUCT` logical type.
+        usize::try_from(unsafe { libduckdb_sys::duckdb_struct_type_child_count(ty) }).ok()
     }
 
     /// Whether this temporal value's raw payload is one `DuckDB` renders.

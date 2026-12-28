@@ -32,13 +32,12 @@ final decision-making authority.
 
 **There is one maintainer, and no other committers.** The rules below that need a
 second person (a second approver, a majority vote, a tie-break) describe what happens
-once there is one; today the maintainer decides. What is meant to gate a merge to `main`
-is the `CI passed` check, which [RELEASING.md](./RELEASING.md) says to configure as the
-required status check, not a second reviewer. **It is not configured yet:** on 2026-11-25
-the `main` ruleset required a pull request (with zero approvals) and forbade deletion and
-force pushes, but required no status check, so a pull request could be merged with CI red
-(`AUDIT.md` sections 15.9 and 16). Until the owner adds the rule, the gate is the
-maintainer's own reading of CI.
+once there is one; today the maintainer decides. What gates a merge to `main` is the
+`CI passed` required status check enforced by the active `protect-main` branch ruleset
+(alongside required pull requests, no deletion, and no force pushes), not a second
+reviewer. See [RELEASING.md](./RELEASING.md) and
+[`scripts/check-release-controls.py`](./scripts/check-release-controls.py) for the
+complete set of verified GitHub branch, tag, and deployment-environment controls.
 
 ## Decision-Making Process
 

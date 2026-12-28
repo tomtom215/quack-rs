@@ -89,9 +89,11 @@ impl Fnv1a {
 }
 
 impl core::hash::Hasher for Fnv1a {
+    #[inline]
     fn finish(&self) -> u64 {
         self.0
     }
+    #[inline]
     fn write(&mut self, bytes: &[u8]) {
         for &byte in bytes {
             self.0 = (self.0 ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01B3);
@@ -111,23 +113,41 @@ const fn mask_process_salt(raw: usize) -> usize {
     }
 }
 
+/// Cold initialisation path for [`process_salt`].
+#[cold]
+#[inline(never)]
+fn init_process_salt(slot: &core::sync::atomic::AtomicUsize) -> usize {
+    use core::hash::{BuildHasher, Hasher};
+    use core::sync::atomic::Ordering;
+    let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+    h.write_u64(0xA5A5_5A5A_C3C3_3C3C);
+    #[allow(
+        clippy::cast_possible_truncation,
+        reason = "truncating the 64-bit random hash to usize on 32-bit targets keeps the low bits as salt"
+    )]
+    let candidate = mask_process_salt(h.finish() as usize);
+    match slot.compare_exchange(0, candidate, Ordering::Relaxed, Ordering::Relaxed) {
+        Ok(_) => candidate,
+        Err(existing) => existing,
+    }
+}
+
 /// Per-process random salt mixed into every [`FfiState`] tag so that
 /// uninitialised or attacker-controlled bytes cannot predict a valid tag across
 /// runs (`FFI-08`). Its low bit is always 0 so `TAG_KEY ^ salt` stays odd and
 /// nonzero.
+///
+/// Uses a single relaxed atomic load on the hot path (`PERF-08`).
+#[inline]
 fn process_salt() -> usize {
-    use core::hash::{BuildHasher, Hasher};
-    static SALT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *SALT.get_or_init(|| {
-        let mut h = std::collections::hash_map::RandomState::new().build_hasher();
-        h.write_u64(0xA5A5_5A5A_C3C3_3C3C);
-        #[allow(
-            clippy::cast_possible_truncation,
-            reason = "truncating the 64-bit random hash to usize on 32-bit targets keeps the low bits as salt"
-        )]
-        let raw = h.finish() as usize;
-        mask_process_salt(raw)
-    })
+    use core::sync::atomic::{AtomicUsize, Ordering};
+    static SALT: AtomicUsize = AtomicUsize::new(0);
+    let cached = SALT.load(Ordering::Relaxed);
+    if cached != 0 {
+        cached
+    } else {
+        init_process_salt(&SALT)
+    }
 }
 
 /// A generic FFI-compatible state wrapper for use with `DuckDB` aggregate functions.
@@ -311,12 +331,14 @@ impl<T: AggregateState> FfiState<T> {
     /// codegen unit that uses a constant its own copy, so under Cargo's
     /// default release profile (16 codegen units, no fat LTO) `init`,
     /// `with_state` and `destroy` could each see a different address.
+    #[inline]
     fn tag_for(boxed: *const T) -> usize {
         (boxed as usize) ^ Self::TAG_KEY ^ Self::salt(Self::type_hash()) ^ process_salt()
     }
 
     /// FNV-1a over `T`'s `TypeId`, as its `Hash` impl feeds it: the same
     /// value wherever it is computed, and a constant once optimised.
+    #[inline]
     fn type_hash() -> usize {
         let mut hasher = Fnv1a::new();
         core::hash::Hash::hash(&core::any::TypeId::of::<T>(), &mut hasher);
@@ -577,6 +599,7 @@ impl<T: AggregateState> FfiState<T> {
     /// # Safety
     ///
     /// `state` must be a slot [`init_callback`][Self::init_callback] has run on.
+    #[inline]
     unsafe fn value(state: duckdb_aggregate_state) -> Option<*mut T> {
         if state.is_null() {
             return None;
@@ -630,6 +653,7 @@ impl<T: AggregateState> FfiState<T> {
     /// //     state.n += 1;
     /// // }
     /// ```
+    #[inline]
     pub unsafe fn with_state_mut<'a>(state: duckdb_aggregate_state) -> Option<&'a mut T> {
         // SAFETY: the caller guarantees `state` was initialised, and that no
         // other reference to its `T` exists.
@@ -644,6 +668,7 @@ impl<T: AggregateState> FfiState<T> {
     ///
     /// Same as `with_state_mut`, but only borrows immutably: no mutable
     /// reference to the same `T` may exist while this one does.
+    #[inline]
     pub unsafe fn with_state<'a>(state: duckdb_aggregate_state) -> Option<&'a T> {
         // SAFETY: the caller guarantees `state` was initialised, and that no
         // mutable reference to its `T` exists.

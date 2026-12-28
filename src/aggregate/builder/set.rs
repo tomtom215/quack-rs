@@ -205,9 +205,12 @@ impl AggregateFunctionSetBuilder {
     /// [`AggregateOverloadBuilder::returns_logical`].
     ///
     /// For complex return types like `LIST(BIGINT)`, use
-    /// [`returns_logical`][Self::returns_logical] instead.
+    /// [`returns_logical`][Self::returns_logical] instead. An existing logical
+    /// return type retains precedence over this setter.
     pub const fn returns(mut self, type_id: TypeId) -> Self {
-        self.return_type = Some(type_id);
+        if self.return_logical.is_none() {
+            self.return_type = Some(type_id);
+        }
         self
     }
 
@@ -238,6 +241,7 @@ impl AggregateFunctionSetBuilder {
     /// //     });
     /// ```
     pub fn returns_logical(mut self, logical_type: LogicalType) -> Self {
+        self.return_type = None;
         self.return_logical = Some(logical_type);
         self
     }

@@ -761,3 +761,40 @@ fn the_name_is_duckdbs_lowercased_base_name_and_a_mach_o_underscore_is_not_part_
         .unwrap();
     assert!(note.contains("cannot verify") && note.contains("my_ext_init_c_api_v2"));
 }
+
+/// Regression tests for `MED-12`: NUL/control-byte rejection in `make_field`,
+/// trailing-NUL-only `field_text` / `existing_stamp_len` matching `DuckDB`'s
+/// `FilterZeroAtEnd`, required `--duckdb-version` for `C_STRUCT_UNSTABLE`/`CPP`,
+/// `--platform` length validation in `cli::parse`, and commit-hash ABI detection.
+#[test]
+fn med12_footer_control_bytes_and_cli_validation() {
+    // Interior NUL and control characters rejected by make_field.
+    assert!(make_field("v1.0\0evil").is_err());
+    assert!(make_field("v1.0\x1b[31m").is_err());
+    assert!(make_field("v1.0\x7f").is_err());
+    assert!(make_field("v1.0\n").is_err());
+
+    // field_text strips only trailing NULs (FilterZeroAtEnd), so a corrupted
+    // field 3 starting with b"\0JUNK" is NOT misidentified as an empty CPP ABI.
+    let mut bad = vec![0u8; METADATA_SIZE];
+    bad[96..101].copy_from_slice(b"\0JUNK");
+    bad[224] = b'4';
+    assert_eq!(field_text(&bad, 3), "\0JUNK");
+    assert_eq!(footer::existing_stamp_len(&bad), None);
+
+    // Omitting --duckdb-version is rejected for C_STRUCT_UNSTABLE and CPP.
+    assert!(parse_err("in.so out.ext --abi-type C_STRUCT_UNSTABLE").contains("--duckdb-version"));
+    assert!(parse_err("in.so out.ext --abi-type CPP").contains("--duckdb-version"));
+
+    // >32-byte --platform is rejected at CLI parse time.
+    let long_plat = format!("in.so out.ext --platform {}", "a".repeat(33));
+    assert!(parse_err(&long_plat).contains("--platform"));
+
+    // Commit-hash C_STRUCT_UNSTABLE is detected so export checks accept either v1 or v2.
+    assert!(cli::is_commit_hash_unstable(
+        "C_STRUCT_UNSTABLE",
+        "abcdef1234"
+    ));
+    assert!(!cli::is_commit_hash_unstable("C_STRUCT_UNSTABLE", "v2.0.1"));
+    assert!(!cli::is_commit_hash_unstable("C_STRUCT", "v1.5.6"));
+}

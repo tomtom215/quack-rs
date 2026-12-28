@@ -96,6 +96,50 @@ pub fn entry_point_note_for_version(data: &[u8], output: &Path, is_v2: bool) -> 
     }
 }
 
+/// Verifies entry-point exports for the requested ABI and `DuckDB` target.
+///
+/// Aware of commit-hash `C_STRUCT_UNSTABLE` targets (`MED-12`): a dev commit
+/// hash may target either `DuckDB` 1.x (`<name>_init_c_api`) or `DuckDB` 2.x
+/// (`<name>_init_c_api_v2`), so either matching export suppresses the warning.
+pub fn entry_point_note_for_abi(
+    data: &[u8],
+    output: &Path,
+    abi_type: &str,
+    duckdb_version: &str,
+) -> Option<String> {
+    if super::cli::is_commit_hash_unstable(abi_type, duckdb_version) {
+        let expected = extension_name(output)?;
+        match (
+            exported_names(data, "_init_c_api_v2"),
+            exported_names(data, "_init_c_api"),
+        ) {
+            (Ok(v2), Ok(v1)) => {
+                if v2.iter().any(|n| n == &expected) || v1.iter().any(|n| n == &expected) {
+                    return None;
+                }
+                if !v2.is_empty() {
+                    return export_note(&v2, &expected, "_init_c_api_v2", output);
+                }
+                if !v1.is_empty() {
+                    return export_note(&v1, &expected, "_init_c_api", output);
+                }
+                return Some(format!(
+                    "the input exports neither `{expected}_init_c_api_v2` nor \
+                     `{expected}_init_c_api`, so DuckDB cannot load it as `{expected}`"
+                ));
+            }
+            (Err(e), _) | (_, Err(e)) => {
+                return Some(format!(
+                    "cannot verify exports for `{expected}_init_c_api[_v2]`: {e}. \
+                     Stamping only adds metadata and does not prove loadability."
+                ));
+            }
+        }
+    }
+    let is_v2 = super::cli::uses_v2_entry_point(abi_type, duckdb_version);
+    entry_point_note_for_version(data, output, is_v2)
+}
+
 fn exported_names(data: &[u8], suffix: &str) -> Result<Vec<String>, String> {
     use object::{BinaryFormat, Object, ObjectSymbol, SymbolKind, SymbolScope};
     let file =
