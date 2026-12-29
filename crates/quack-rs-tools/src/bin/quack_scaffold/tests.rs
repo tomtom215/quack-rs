@@ -319,8 +319,6 @@ fn write_helpers_refuse_dirs_symlinks_and_io_errors() {
     let fresh = tmp.path().join("fresh_proj");
     std::fs::create_dir(&fresh).unwrap();
     std::fs::write(fresh.join("Cargo.toml"), b"v2").unwrap();
-    let not_a_dir = tmp.path().join("regular_file");
-    std::fs::write(&not_a_dir, b"x").unwrap();
 
     // 6. Direct `write_file_safely` checks: !force refuses existing file, force refuses dir,
     //    force creates missing file cleanly, and non-NotFound error propagates.
@@ -341,29 +339,33 @@ fn write_helpers_refuse_dirs_symlinks_and_io_errors() {
     let err = write::ensure_parent_dirs(&blocked, "src/lib.rs").unwrap_err();
     assert!(err.contains("not a directory"), "{err}");
 
-    // 8. Non-NotFound / non-AlreadyExists error handling in `write_project`, `check_inside`,
-    //    `ensure_parent_dirs`, and `write_file_safely`.
-    let enotdir_err = write::check_inside(&blocked, "src/child.rs").unwrap_err();
-    assert!(enotdir_err.contains("cannot use"), "{enotdir_err}");
-    // Empty file list ensures line 38's `NotFound` guard is tested directly (not via check_inside).
-    let bad_dir_err = write::write_project(&not_a_dir.join("child"), &[], false).unwrap_err();
-    assert!(bad_dir_err.contains("cannot use"), "{bad_dir_err}");
-    // Non-existent parent directory triggers ENOENT (not AlreadyExists) in write_file_safely.
-    let missing_parent_err =
-        write::write_file_safely(&tmp.path().join("no_such_dir/file.txt"), b"x", true, 1)
-            .unwrap_err();
+    // 8. Non-AlreadyExists error handling in `write_file_safely` (missing parent dir -> ENOENT).
+    let missing_parent_err = write::write_file_safely(
+        &tmp.path().join("no_such_dir").join("file.txt"),
+        b"x",
+        true,
+        1,
+    )
+    .unwrap_err();
     assert!(
         missing_parent_err.contains("cannot create temporary file"),
         "{missing_parent_err}"
     );
-    // Nested missing intermediate dir fails `create_dir` with ENOENT (not AlreadyExists) if
-    // parent is a regular file: use `blocked/src` as `dir`? `create_dir_all` fails first; use
-    // read-only directory on Unix to hit `create_dir` EACCES directly.
 
-    // 9. Symlink and read-only checks (Unix).
+    // 9. POSIX ENOTDIR, symlink, and read-only checks (Unix).
+    // On Windows, `symlink_metadata` through a regular file yields ERROR_PATH_NOT_FOUND
+    // (`ErrorKind::NotFound`) rather than `ENOTDIR`.
     #[cfg(unix)]
     {
         use std::os::unix::fs::{symlink, PermissionsExt};
+        let enotdir_err = write::check_inside(&blocked, "src/child.rs").unwrap_err();
+        assert!(enotdir_err.contains("cannot use"), "{enotdir_err}");
+        // Empty file list ensures line 38's `NotFound` guard is tested directly (not via check_inside).
+        let not_a_dir = tmp.path().join("regular_file");
+        std::fs::write(&not_a_dir, b"x").unwrap();
+        let bad_dir_err = write::write_project(&not_a_dir.join("child"), &[], false).unwrap_err();
+        assert!(bad_dir_err.contains("cannot use"), "{bad_dir_err}");
+
         let ro_dir = tmp.path().join("readonly");
         std::fs::create_dir(&ro_dir).unwrap();
         std::fs::set_permissions(&ro_dir, std::fs::Permissions::from_mode(0o500)).unwrap();
