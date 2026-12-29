@@ -13,7 +13,24 @@ use crate::validate::spdx::check_spdx_expression;
 use crate::validate::{validate_community_extension_name, validate_semver};
 use quack_rs::error::ExtensionError;
 
-use super::{pins_bindings, ScaffoldConfig};
+use super::{pinned_duckdb_version, pins_bindings, ScaffoldConfig};
+
+/// Windows reserved device filenames (case-insensitive) that cannot be used as
+/// file stems such as `test/sql/<name>.test` on Windows (`MED-14`).
+const WINDOWS_RESERVED_NAMES: &[&str] = &[
+    "con", "prn", "aux", "nul", "com1", "com2", "com3", "com4", "com5", "com6", "com7", "com8",
+    "com9", "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9",
+];
+
+/// Rust strict and reserved keywords (lowercase) that break unescaped crate
+/// imports such as `use <name>::*;` in integration tests (`MED-14`).
+const RUST_KEYWORDS: &[&str] = &[
+    "as", "async", "await", "break", "const", "continue", "crate", "dyn", "else", "enum", "extern",
+    "false", "fn", "for", "gen", "if", "impl", "in", "let", "loop", "match", "mod", "move", "mut",
+    "pub", "ref", "return", "self", "static", "struct", "super", "trait", "true", "type", "unsafe",
+    "use", "where", "while", "abstract", "become", "box", "do", "final", "macro", "override",
+    "priv", "try", "typeof", "unsized", "virtual", "yield",
+];
 
 /// Checks every field of `config`, refusing what would make the generated
 /// project wrong and adding to `warnings` what is merely unusual.
@@ -23,7 +40,8 @@ pub(super) fn check_config(
 ) -> Result<(), ExtensionError> {
     validate_community_extension_name(&config.name)?;
     // Cargo exposes hyphenated dependency names with underscores in Rust.
-    match config.name.replace('-', "_").as_str() {
+    let ident = config.name.replace('-', "_");
+    match ident.as_str() {
         "std" | "quack_rs" | "libduckdb_sys" => {
             return Err(ExtensionError::new(format!(
                 "extension name {:?} conflicts with a generated Rust crate name",
@@ -36,6 +54,20 @@ pub(super) fn check_config(
             ))
         }
         _ => {}
+    }
+    if WINDOWS_RESERVED_NAMES.contains(&config.name.as_str()) {
+        return Err(ExtensionError::new(format!(
+            "extension name {:?} is a Windows reserved device name and cannot be used for \
+             generated files such as test/sql/{}.test",
+            config.name, config.name
+        )));
+    }
+    if RUST_KEYWORDS.contains(&ident.as_str()) {
+        return Err(ExtensionError::new(format!(
+            "extension name {:?} is a Rust keyword and cannot be used as an unescaped crate \
+             identifier",
+            config.name
+        )));
     }
     // Semver, not the looser `validate_extension_version` that `description.yml`
     // alone would allow: the version is also `[package] version` in Cargo.toml.
@@ -151,6 +183,16 @@ fn warn_about_the_community_build_of_an_unstable_binary(
     config: &ScaffoldConfig,
     warnings: &mut Vec<String>,
 ) {
+    if config.use_c_api_v2 {
+        let target = config.target_duckdb_version.as_str();
+        warnings.push(format!(
+            "use_c_api_v2: the binary is stamped C_STRUCT_UNSTABLE for DuckDB {target} using the \
+             opt-in C API v2 entry point (`<name>_init_c_api_v2`) and loads into DuckDB {target} \
+             only; DuckDB 2.0 marks C API v2 unstable, so extensions seeking cross-release \
+             portability should use C_STRUCT (C API v1.2.0 or v1.5.6) instead"
+        ));
+        return;
+    }
     if !config.use_unstable_c_api {
         return;
     }
@@ -183,14 +225,28 @@ fn warn_about_the_community_build_of_an_unstable_binary(
 }
 
 /// Checks that `target_duckdb_version` is a `vX.Y.Z` string and is consistent
-/// with `use_unstable_c_api`.
+/// with `use_unstable_c_api`, `use_duckdb_2_0`, and `use_c_api_v2`.
 ///
-/// The two settings are coupled: `extension-ci-tools` feeds
+/// The settings are coupled: `extension-ci-tools` feeds
 /// `TARGET_DUCKDB_VERSION` to `append_extension_metadata.py -dv`, where it means
 /// the C API version for a `C_STRUCT` build and an exact `DuckDB` release for a
 /// `C_STRUCT_UNSTABLE` one. Getting this wrong yields a binary `DuckDB` silently
 /// refuses to load ("built specifically for `DuckDB` version …").
 fn validate_target_duckdb_version(config: &ScaffoldConfig) -> Result<(), ExtensionError> {
+    if config.use_duckdb_2_0 && config.use_c_api_v2 {
+        return Err(ExtensionError::new(
+            "use_duckdb_2_0 (C API v1, C_STRUCT) and use_c_api_v2 (C API v2, C_STRUCT_UNSTABLE) \
+             are mutually exclusive; choose one",
+        ));
+    }
+    if config.use_duckdb_2_0 && config.use_unstable_c_api {
+        return Err(ExtensionError::new(
+            "use_duckdb_2_0 uses C API v1 (`C_STRUCT` with target_duckdb_version = \"v1.5.6\"), \
+             not use_unstable_c_api = true (for C API v2 C_STRUCT_UNSTABLE, set use_c_api_v2 = true \
+             instead)",
+        ));
+    }
+
     let version = config.target_duckdb_version.as_str();
 
     let numeric = version.strip_prefix('v').ok_or_else(|| {
@@ -211,6 +267,32 @@ fn validate_target_duckdb_version(config: &ScaffoldConfig) -> Result<(), Extensi
 
     let stable_api = quack_rs::DUCKDB_API_VERSION;
     let api_1_5_6 = quack_rs::DUCKDB_API_VERSION_1_5_6;
+
+    if config.use_c_api_v2 {
+        if !parts[0].parse::<u64>().is_ok_and(|major| major >= 2) {
+            return Err(ExtensionError::new(format!(
+                "with use_c_api_v2 = true the extension targets DuckDB 2.0+'s C API v2 \
+                 (`C_STRUCT_UNSTABLE`), so target_duckdb_version must be an exact DuckDB 2.x \
+                 release (e.g. {:?}); got {version:?}",
+                super::DISTRIBUTION_DUCKDB_VERSION
+            )));
+        }
+        libduckdb_sys_requirement(pinned_duckdb_version(config))?;
+        return Ok(());
+    }
+
+    if config.use_duckdb_2_0 {
+        if version != api_1_5_6 {
+            return Err(ExtensionError::new(format!(
+                "with use_duckdb_2_0 = true the extension uses C API v1 (`C_STRUCT`), so \
+                 target_duckdb_version must be {api_1_5_6:?} (the C API version DuckDB 2.0 loads); \
+                 got {version:?}"
+            )));
+        }
+        libduckdb_sys_requirement(pinned_duckdb_version(config))?;
+        return Ok(());
+    }
+
     if !config.use_unstable_c_api && version != stable_api && version != api_1_5_6 {
         return Err(ExtensionError::new(format!(
             "with use_unstable_c_api = false the extension is stamped C_STRUCT, so \
@@ -225,8 +307,9 @@ fn validate_target_duckdb_version(config: &ScaffoldConfig) -> Result<(), Extensi
         return Err(ExtensionError::new(format!(
             "with use_unstable_c_api = true the extension is stamped C_STRUCT_UNSTABLE, and \
              DuckDB {version} loads such a binary only through the C API v2 entry point \
-             (<name>_init_c_api_v2), which the V1 scaffold template does not emit (quack-rs \
-             provides `v2_entry_point!` only behind the opt-in `capi-v2-unstable` feature). Set \
+             (<name>_init_c_api_v2), which the V1 scaffold template does not emit (set \
+             use_c_api_v2 = true / --capi-v2-unstable to scaffold `v2_entry_point!` with the \
+             opt-in `capi-v2-unstable` feature). For a portable V1 extension, set \
              use_unstable_c_api = false and target_duckdb_version = {api_1_5_6:?}: DuckDB \
              v1.5.6 and v2.0.x load that, duckdb-1-5 features included."
         )));
@@ -243,7 +326,7 @@ fn validate_target_duckdb_version(config: &ScaffoldConfig) -> Result<(), Extensi
     }
 
     if pins_bindings(config) {
-        libduckdb_sys_requirement(version)?;
+        libduckdb_sys_requirement(pinned_duckdb_version(config))?;
     }
 
     Ok(())
@@ -324,14 +407,12 @@ fn validate_git_ref(git_ref: &str) -> Result<(), ExtensionError> {
 
 /// The `libduckdb-sys` version requirement that compiles against exactly the
 /// `DuckDB` release `target` (`vX.Y.Z`), for a build that [pins its
-/// bindings](pins_bindings). Only 1.x targets reach it: a 2.x one is refused
-/// before (the V1 scaffold refuses `C_STRUCT_UNSTABLE` on 2.x, and C API v1.5.6 maps to
-/// the v1.5.6 bindings).
+/// bindings](pins_bindings).
 ///
 /// `libduckdb-sys` numbers its releases after the `DuckDB` release whose
 /// headers it ships. From `DuckDB` 1.5.0 the scheme is
 /// `1.(10000·major + 100·minor + patch).N` — 1.10505.0 is `DuckDB` v1.5.5,
-/// 1.20000.0 is v2.0.0 — where `N`
+/// 1.20001.0 is v2.0.1 — where `N`
 /// is the bindings crate's own patch release, so `~1.10505.0` admits binding
 /// fixes but never another `DuckDB` release. On the 1.4 line the crate version
 /// *is* the `DuckDB` version, so the pin is exact. This is the inverse of the
@@ -349,12 +430,15 @@ pub(super) fn libduckdb_sys_requirement(target: &str) -> Result<String, Extensio
         .collect::<Result<_, _>>()
         .map_err(|_| ExtensionError::new(format!("malformed DuckDB version {target:?}")))?;
     match numbers.as_slice() {
+        [major @ 2..=9, minor @ 0..=99, patch @ 0..=99] => {
+            Ok(format!("~1.{}.0", major * 10_000 + minor * 100 + patch))
+        }
         [1, minor @ 5..=99, patch @ 0..=99] => Ok(format!("~1.{}.0", 10_000 + minor * 100 + patch)),
         [1, 4, patch] if *patch >= 4 => Ok(format!("=1.4.{patch}")),
         _ => Err(ExtensionError::new(format!(
             "cannot pin libduckdb-sys to DuckDB {target}: libduckdb-sys encodes DuckDB \
-             1.Y.Z (Y >= 5) as 1.(10000 + 100*Y + Z) and ships 1.4.x as-is, and quack-rs \
-             needs at least 1.4.4; no libduckdb-sys release is known to match {target}"
+             X.Y.Z (from 1.5.0 onward) as 1.(10000*X + 100*Y + Z) and ships 1.4.x as-is, \
+             and quack-rs needs at least 1.4.4; no libduckdb-sys release is known to match {target}"
         ))),
     }
 }

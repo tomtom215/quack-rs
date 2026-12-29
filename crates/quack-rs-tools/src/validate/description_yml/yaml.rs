@@ -75,6 +75,11 @@ pub(super) struct Entry {
     /// Whether the value is a plain (unquoted, non-block) scalar, which a
     /// YAML 1.1 reader may resolve to a boolean, number, date or null.
     pub(super) plain: bool,
+    /// Plain (unquoted) scalar texts parsed inside a `Mode::Read` sequence
+    /// value (including `~`/`null`/`Null`/`NULL` before null conversion) so
+    /// YAML 1.1 retyping warnings cover list entries like `maintainers: [Null, True, No]`
+    /// (`MED-13`).
+    pub(super) plain_items: Vec<String>,
 }
 
 /// A top-level section such as `extension:`, with its entries in order.
@@ -93,12 +98,34 @@ enum Mode {
     Check,
 }
 
+/// Whether `value` is legal as the RHS of a YAML `<<` merge key in `PyYAML`:
+/// either a mapping, or a sequence whose elements are all mappings (`MED-13`).
+pub(super) fn is_mergeable(value: &Value) -> bool {
+    match value {
+        Value::Mapping => true,
+        Value::Seq(items) => items.iter().all(|item| matches!(item, Value::Mapping)),
+        Value::Null | Value::Scalar(_) => false,
+    }
+}
+
+/// Coarse node shape remembered for each defined anchor.
+#[derive(Clone, Copy)]
+enum AnchorKind {
+    ScalarOrNull,
+    Mapping,
+    SeqOfMappings,
+    SeqOther,
+}
+
 /// What the reader carries through the whole document.
 #[derive(Default)]
 struct Doc {
-    /// Anchors defined so far, and whether each names a collection: an alias
-    /// may only name one of these, and stands for a node of its kind.
-    anchors: HashMap<String, bool>,
+    /// Anchors defined so far, and their coarse shape for collection-key and
+    /// `<<` merge-key validation.
+    anchors: HashMap<String, AnchorKind>,
+    /// Accumulates unquoted scalar texts seen while parsing a `Mode::Read`
+    /// sequence entry.
+    read_plain_items: Vec<String>,
 }
 
 impl Doc {
@@ -108,26 +135,34 @@ impl Doc {
         if self.anchors.contains_key(name) {
             return false;
         }
-        self.anchors.insert(name.to_string(), false);
+        self.anchors
+            .insert(name.to_string(), AnchorKind::ScalarOrNull);
         true
     }
 
     /// Records what the anchor `name` turned out to name.
     fn resolve(&mut self, name: &str, value: &Value) {
-        if let Some(collection) = self.anchors.get_mut(name) {
-            *collection = matches!(value, Value::Seq(_) | Value::Mapping);
+        if let Some(kind) = self.anchors.get_mut(name) {
+            *kind = match value {
+                Value::Mapping => AnchorKind::Mapping,
+                Value::Seq(items) if items.iter().all(|i| matches!(i, Value::Mapping)) => {
+                    AnchorKind::SeqOfMappings
+                }
+                Value::Seq(_) => AnchorKind::SeqOther,
+                Value::Null | Value::Scalar(_) => AnchorKind::ScalarOrNull,
+            };
         }
     }
 
     /// The node the alias `name` stands for, as far as the reader needs it
-    /// (a collection or not), or `None` for an undefined anchor.
+    /// (for collection-key and `<<` merge checks), or `None` for an undefined
+    /// anchor.
     fn alias(&self, name: &str) -> Option<Value> {
-        self.anchors.get(name).map(|&collection| {
-            if collection {
-                Value::Mapping
-            } else {
-                Value::Null
-            }
+        self.anchors.get(name).map(|&kind| match kind {
+            AnchorKind::Mapping => Value::Mapping,
+            AnchorKind::SeqOfMappings => Value::Seq(vec![Value::Mapping]),
+            AnchorKind::SeqOther => Value::Seq(vec![Value::Null]),
+            AnchorKind::ScalarOrNull => Value::Null,
         })
     }
 }
@@ -282,32 +317,14 @@ pub(super) fn read_sections(content: &str, wanted: &[&str]) -> Result<Vec<Sectio
             ));
         }
         let text = line.text;
-        // `---` or `...` then a space or the line end, at column 0, is a
-        // document marker to PyYAML (`---x` is a plain scalar).
-        if let Some(after) = text
-            .strip_prefix("---")
-            .or_else(|| text.strip_prefix("..."))
-        {
-            if after.is_empty() || after.starts_with([' ', '\t']) {
-                let only_a_comment = strip_comment(after).is_empty() && !after.contains('\t');
-                if text.starts_with("---") && !seen_content && only_a_comment {
-                    seen_content = true;
-                    i = j + 1;
-                    continue;
-                }
-                // The end of the document: only comments may follow it.
-                let rest = &lines[j + 1..];
-                if text.starts_with("...") && only_a_comment && next_content(rest, 0) == rest.len()
-                {
-                    check_skipped(rest)?;
-                    return Ok(sections);
-                }
-                return Err(format!(
-                    "line {}: only a single YAML document, without text on its `---` line, is \
-                     supported",
-                    line.number
-                ));
+        match check_doc_marker(text, line.number, seen_content, &lines[j + 1..])? {
+            DocMarker::Start => {
+                seen_content = true;
+                i = j + 1;
+                continue;
             }
+            DocMarker::End => return Ok(sections),
+            DocMarker::None => {}
         }
         seen_content = true;
 
@@ -351,8 +368,11 @@ pub(super) fn read_sections(content: &str, wanted: &[&str]) -> Result<Vec<Sectio
             });
             used
         } else {
+            let rest_offset = line.text.len() - rest.len();
+            let raw_rest = &line.raw[(line.indent + rest_offset).min(line.raw.len())..];
             let value = ValueAt {
                 rest,
+                raw_rest,
                 lines: after,
                 parent_indent: 0,
                 line: line.number,
@@ -362,6 +382,46 @@ pub(super) fn read_sections(content: &str, wanted: &[&str]) -> Result<Vec<Sectio
         };
         i = j + 1 + used;
     }
+}
+
+enum DocMarker {
+    Start,
+    End,
+    None,
+}
+
+/// Checks whether `text` at column 0 is a YAML `---` or `...` document marker.
+fn check_doc_marker(
+    text: &str,
+    line_number: usize,
+    seen_content: bool,
+    rest_lines: &[Line<'_>],
+) -> Result<DocMarker, String> {
+    // `---` or `...` then a space or the line end, at column 0, is a
+    // document marker to PyYAML (`---x` is a plain scalar).
+    let Some(after) = text
+        .strip_prefix("---")
+        .or_else(|| text.strip_prefix("..."))
+    else {
+        return Ok(DocMarker::None);
+    };
+    if !after.is_empty() && !after.starts_with([' ', '\t']) {
+        return Ok(DocMarker::None);
+    }
+    let only_a_comment = strip_comment(after).is_empty() && !after.contains('\t');
+    if text.starts_with("---") && !seen_content && only_a_comment {
+        return Ok(DocMarker::Start);
+    }
+    // The end of the document: only comments may follow it.
+    if text.starts_with("...") && only_a_comment && next_content(rest_lines, 0) == rest_lines.len()
+    {
+        check_skipped(rest_lines)?;
+        return Ok(DocMarker::End);
+    }
+    Err(format!(
+        "line {line_number}: only a single YAML document, without text on its `---` line, is \
+         supported"
+    ))
 }
 
 /// How many of `lines`, the lines after a key at `field_indent`, are the

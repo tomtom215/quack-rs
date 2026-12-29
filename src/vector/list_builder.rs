@@ -223,12 +223,22 @@ pub(crate) const fn capacity_within(bytes_per_element: Option<u64>, allocation_b
 /// vector of type `ty`: its own element size; through `STRUCT` fields and
 /// `UNION` members (and a `UNION`'s one-byte tag) the widest of theirs; and
 /// through an `ARRAY` its child's times the array size. `None` if that
-/// overflows `u64`.
+/// overflows `u64` or nesting exceeds [`crate::table::type_check::MAX_TYPE_NESTING`].
 ///
 /// # Safety
 ///
 /// `ty` must be a live logical type.
 unsafe fn resize_bytes_per_element(ty: duckdb_logical_type) -> Option<u64> {
+    // SAFETY: forwarded from this function's contract.
+    unsafe { resize_bytes_per_element_at(ty, 0) }
+}
+
+/// Depth-bounded worker for [`resize_bytes_per_element`] (`MED-09`).
+///
+/// # Safety
+///
+/// `ty` must be a live logical type.
+unsafe fn resize_bytes_per_element_at(ty: duckdb_logical_type, depth: usize) -> Option<u64> {
     use libduckdb_sys::{
         duckdb_array_type_array_size, duckdb_array_type_child_type, duckdb_get_type_id,
         duckdb_struct_type_child_count, duckdb_struct_type_child_type,
@@ -236,6 +246,9 @@ unsafe fn resize_bytes_per_element(ty: duckdb_logical_type) -> Option<u64> {
         DUCKDB_TYPE_DUCKDB_TYPE_ARRAY as ARRAY, DUCKDB_TYPE_DUCKDB_TYPE_STRUCT as STRUCT,
         DUCKDB_TYPE_DUCKDB_TYPE_UNION as UNION,
     };
+    if depth > crate::table::type_check::MAX_TYPE_NESTING {
+        return None;
+    }
     // SAFETY: `ty` is live per the contract; each child handle below is owned
     // and destroyed when its `LogicalType` drops.
     unsafe {
@@ -244,7 +257,7 @@ unsafe fn resize_bytes_per_element(ty: duckdb_logical_type) -> Option<u64> {
                 return Some(16);
             }
             let owned = LogicalType::from_raw(raw);
-            resize_bytes_per_element(owned.as_raw())
+            resize_bytes_per_element_at(owned.as_raw(), depth + 1)
         };
         match duckdb_get_type_id(ty) {
             STRUCT => {
@@ -299,6 +312,18 @@ pub unsafe fn max_child_capacity(vector: duckdb_vector) -> usize {
     }
 }
 
+/// Whether [`ListBuilder`] caches its parent vector's entry array and validity
+/// mask pointers across rows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ParentCache {
+    /// Re-fetches the parent vector's buffers on each write so hoisted inner
+    /// builders survive outer `LIST` reallocations (L18).
+    Dynamic,
+    /// Caches the parent vector's buffers once on [`ListBuilder::start`] for
+    /// top-level columns whose buffers are never reallocated (`PERF-01`).
+    TopLevel,
+}
+
 /// Incremental builder for a `LIST` (or `MAP`) output vector.
 ///
 /// See the [module docs][crate::vector::list_builder] for why the manual
@@ -306,6 +331,16 @@ pub unsafe fn max_child_capacity(vector: duckdb_vector) -> usize {
 #[derive(Debug)]
 pub struct ListBuilder {
     vector: duckdb_vector,
+    /// Caching strategy for the parent vector's entry array and validity mask
+    /// ([`ParentCache::TopLevel`] for [`new_top_level`][Self::new_top_level],
+    /// [`ParentCache::Dynamic`] for [`new`][Self::new]).
+    parent_cache: ParentCache,
+    /// Cached parent `duckdb_list_entry` array when `parent_cache` is
+    /// [`ParentCache::TopLevel`] and `started` is `true`.
+    entries: *mut duckdb_list_entry,
+    /// Cached parent validity mask when `parent_cache` is
+    /// [`ParentCache::TopLevel`] and at least one NULL row has been written.
+    parent_validity: *mut u64,
     /// Whether `written` has been initialised from the child's current size.
     /// Deferred to the first write so that [`new`][Self::new] stays `const`
     /// and makes no `DuckDB` call.
@@ -365,6 +400,11 @@ impl ListBuilder {
     /// makes no difference. The element limit counts the elements already
     /// there.
     ///
+    /// For top-level `LIST`/`MAP` output vectors (not nested inside an outer
+    /// `LIST`/`MAP` whose child may be resized while this builder lives),
+    /// prefer [`new_top_level`][Self::new_top_level] to cache the parent entry
+    /// pointer and avoid per-row FFI calls.
+    ///
     /// # Safety
     ///
     /// `vector` must be a valid, writable `LIST` or `MAP` output vector.
@@ -372,6 +412,43 @@ impl ListBuilder {
     pub const unsafe fn new(vector: duckdb_vector) -> Self {
         Self {
             vector,
+            parent_cache: ParentCache::Dynamic,
+            entries: core::ptr::null_mut(),
+            parent_validity: core::ptr::null_mut(),
+            started: false,
+            written: 0,
+            reserved: 0,
+            limit: MAX_CHILD_CAPACITY_USIZE,
+            ceiling: MAX_CHILD_CAPACITY_USIZE,
+            overflowed: false,
+            child: None,
+            map_children: None,
+            finished: false,
+        }
+    }
+
+    /// Starts building into a top-level `LIST` or `MAP` output `vector`,
+    /// caching its entry-array and validity pointers across rows (`PERF-01`).
+    ///
+    /// Unlike [`new`][Self::new], this eliminates the per-row
+    /// `duckdb_vector_get_data` FFI call in `push_row` / `push_map_row` /
+    /// `push_null`, roughly doubling throughput on tight row loops.
+    ///
+    /// # Safety
+    ///
+    /// - `vector` must be a valid, writable `LIST` or `MAP` output vector.
+    /// - `vector`'s own entry array and validity mask must **not** be
+    ///   reallocated while this builder is alive — i.e., `vector` must not be
+    ///   inside the child of an outer `LIST`/`MAP` that is resized while this
+    ///   builder is in use (Pitfall L18). Top-level scalar, aggregate, and
+    ///   table output columns always satisfy this.
+    #[must_use]
+    pub const unsafe fn new_top_level(vector: duckdb_vector) -> Self {
+        Self {
+            vector,
+            parent_cache: ParentCache::TopLevel,
+            entries: core::ptr::null_mut(),
+            parent_validity: core::ptr::null_mut(),
             started: false,
             written: 0,
             reserved: 0,
@@ -408,6 +485,26 @@ impl ListBuilder {
             self.ceiling
         };
         self
+    }
+
+    /// Pre-reserves room in the child vector for at least `additional` more
+    /// elements beyond [`element_count`][Self::element_count] (`PERF-01`).
+    ///
+    /// Call this before a chunk loop when the total element count is known (or
+    /// easily estimated) to perform a single reservation instead of geometric
+    /// reallocations across rows. Returns `false` (and marks the builder
+    /// [`overflowed`][Self::overflowed]) if `self.element_count() + additional`
+    /// would exceed the element limit.
+    ///
+    /// # Safety
+    ///
+    /// `self.vector` must still be a valid `LIST` or `MAP` vector.
+    pub unsafe fn reserve(&mut self, additional: usize) -> bool {
+        // SAFETY: `self.vector` is valid per this function's contract.
+        unsafe { self.start() };
+        let needed = self.written.saturating_add(additional);
+        // SAFETY: `self.vector` is valid per this function's contract.
+        unsafe { self.ensure_capacity(needed) }
     }
 
     /// Elements in the child vector so far: those this builder wrote, plus any
@@ -516,21 +613,42 @@ impl ListBuilder {
         self.written = base + len;
     }
 
-    /// Writes the `{offset, length}` entry of parent row `row_idx`.
+    /// Writes parent row `row_idx` as SQL NULL with a clean empty list entry
+    /// `{offset: self.element_count(), length: 0}` (`PERF-08`).
     ///
-    /// The entry array is fetched on every call, not cached: when this LIST is
-    /// itself inside the child of another LIST or MAP (a `LIST(LIST(T))`, a LIST
-    /// field of a list's STRUCT elements), a reserve on that outer list
-    /// reallocates this vector's data buffer (L18), and a builder kept across
-    /// the outer list's rows would write through a dangling pointer.
+    /// Writing the empty entry alongside the NULL bit prevents `DuckDB` from
+    /// observing a stale `{offset, length}` left over in a reused output chunk.
     ///
     /// # Safety
     ///
     /// `row_idx` must be within the parent vector's capacity.
+    pub unsafe fn push_null(&mut self, row_idx: usize) {
+        // SAFETY: `self.vector` is valid per the constructor's contract.
+        unsafe { self.start() };
+        // SAFETY: `row_idx` is in bounds per the caller's contract.
+        unsafe { self.refuse_row(row_idx) };
+    }
+
+    /// Writes the `{offset, length}` entry of parent row `row_idx`.
+    ///
+    /// When `parent_cache` is [`ParentCache::Dynamic`] (default [`new`][Self::new]),
+    /// the entry array is fetched on every call so an inner builder hoisted
+    /// across an outer `LIST`'s reserves survives reallocations (L18). When
+    /// constructed with [`new_top_level`][Self::new_top_level], `self.entries`
+    /// is cached once in [`start`][Self::start] (`PERF-01`).
+    ///
+    /// # Safety
+    ///
+    /// `row_idx` must be within the parent vector's capacity.
+    #[inline]
     unsafe fn set_entry(&mut self, row_idx: usize, offset: usize, length: usize) {
-        // SAFETY: `self.vector` is a valid LIST vector per the constructor's
-        // contract, and its data is the array of entries.
-        let entries = unsafe { duckdb_vector_get_data(self.vector) }.cast::<duckdb_list_entry>();
+        let entries = if self.parent_cache == ParentCache::TopLevel && !self.entries.is_null() {
+            self.entries
+        } else {
+            // SAFETY: `self.vector` is a valid LIST vector per the constructor's
+            // contract, and its data is the array of entries.
+            unsafe { duckdb_vector_get_data(self.vector) }.cast::<duckdb_list_entry>()
+        };
         // SAFETY: `entries` addresses the parent's entry array, and `row_idx` is
         // in bounds per this function's contract.
         unsafe {
@@ -601,11 +719,20 @@ impl ListBuilder {
             // SAFETY: as above. DuckDB's ceiling depends on the child's type.
             self.ceiling = unsafe { max_child_capacity(self.vector) };
             self.limit = self.limit.min(self.ceiling);
+            if self.parent_cache == ParentCache::TopLevel {
+                // SAFETY: caller upheld `new_top_level` contract that this
+                // vector's entry array will not be reallocated while alive.
+                self.entries =
+                    unsafe { duckdb_vector_get_data(self.vector) }.cast::<duckdb_list_entry>();
+            }
             self.started = true;
         }
     }
 
-    /// Writes `row_idx` as a NULL with an empty entry.
+    /// Writes `row_idx` as a NULL with an empty entry, without rebuilding a
+    /// full [`VectorWriter`] (which would inspect column types and allocate
+    /// nested-null metadata that never applies to a `LIST`/`MAP` parent,
+    /// `PERF-01`).
     ///
     /// The entry matters as much as the NULL: `DuckDB` reuses output vectors
     /// across chunks, so a row whose entry is never written keeps the
@@ -616,11 +743,28 @@ impl ListBuilder {
     ///
     /// `row_idx` must be within the parent vector's capacity.
     unsafe fn refuse_row(&mut self, row_idx: usize) {
-        // SAFETY: `self.vector` is valid per the constructor's contract and
-        // `row_idx` is in bounds per this function's.
-        unsafe {
-            ListVector::set_entry(self.vector, row_idx, self.written as u64, 0);
-            VectorWriter::from_vector(self.vector).set_null(row_idx);
+        // SAFETY: `row_idx` is in bounds per this function's contract.
+        unsafe { self.set_entry(row_idx, self.written, 0) };
+        let validity =
+            if self.parent_cache == ParentCache::TopLevel && !self.parent_validity.is_null() {
+                self.parent_validity
+            } else {
+                // SAFETY: `self.vector` is a valid writable LIST/MAP vector.
+                unsafe {
+                    libduckdb_sys::duckdb_vector_ensure_validity_writable(self.vector);
+                    let ptr = libduckdb_sys::duckdb_vector_get_validity(self.vector);
+                    if self.parent_cache == ParentCache::TopLevel {
+                        self.parent_validity = ptr;
+                    }
+                    ptr
+                }
+            };
+        if !validity.is_null() {
+            // SAFETY: `validity` is writable and covers `row_idx` per contract.
+            unsafe {
+                let word = validity.add(row_idx >> 6);
+                *word &= !(1u64 << (row_idx & 63));
+            }
         }
     }
 

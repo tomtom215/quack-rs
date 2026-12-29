@@ -25,14 +25,16 @@
 //! # What they are for
 //!
 //! Keep the per-row computation in plain Rust functions and test those
-//! directly. The mocks are for the row loop around it. They mirror
-//! [`VectorReader`][quack_rs::vector::VectorReader] and
-//! [`VectorWriter`][quack_rs::vector::VectorWriter] without matching them method
-//! for method — [`MockVectorWriter`] shares most `write_*` names, while
-//! [`MockVectorReader`] offers `try_get_*` getters that return `None` for NULL
-//! where the real reader has `is_valid` plus `read_*` — and they are
-//! **separate types**, so a function written against them cannot be handed the
-//! real reader and writer.
+//! directly. The mocks are for the row loop around it. Both the mock types and
+//! the real [`VectorReader`][quack_rs::vector::VectorReader] /
+//! [`VectorWriter`][quack_rs::vector::VectorWriter] implement
+//! [`VectorRead`][quack_rs::vector::VectorRead] and
+//! [`VectorWrite`][quack_rs::vector::VectorWrite], so a generic row loop
+//! written against those traits can be unit-tested on the mocks and handed real
+//! `DuckDB` vectors in production. Directly on the concrete types,
+//! [`MockVectorReader`] also provides safe `try_get_*` getters that return
+//! `None` for NULL, and [`MockVectorWriter`] validates capacity, `DECIMAL`
+//! width/range, and canonical `BIT`/`BIGNUM` payloads.
 //! To run a real callback against real vectors, use
 //! `InMemoryDb` (`bundled-test` / `bundled-test-prebuilt` features).
 //!

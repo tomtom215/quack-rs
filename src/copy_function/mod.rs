@@ -367,11 +367,21 @@ impl CopyFunctionBuilder {
             self.finalize.is_some(),
         ];
         match (writer_parts, self.copy_from.is_some()) {
-            ([true, true, true], _) | ([false, false, false], true) => Ok(()),
+            ([true, true, true], _) => Ok(()),
+            ([false, false, false], true) => {
+                if self.global_init.is_some() {
+                    return Err(ExtensionError::new(
+                        "copy function sets global_init without COPY ... TO callbacks: \
+                         global_init only runs for COPY ... TO and requires bind, sink and \
+                         finalize to all be set",
+                    ));
+                }
+                Ok(())
+            }
             (_, true) => Err(ExtensionError::new(
                 "copy function implements COPY ... TO only partially: bind, sink and finalize \
-                 must all be set. Leave all three unset for a read-only format that supports \
-                 COPY ... FROM alone.",
+                 must all be set. Leave all three (and global_init) unset for a read-only format \
+                 that supports COPY ... FROM alone.",
             )),
             (_, false) => Err(ExtensionError::new(
                 "copy function implements nothing: set bind, sink and finalize for \

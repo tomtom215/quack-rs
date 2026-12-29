@@ -818,8 +818,9 @@ jobs:
       # and a rustup toolchain file overrides the default this action sets.
       # With MSRV 1.88.0 + `resolver = "3"`, the committed `Cargo.lock`
       # (`libduckdb-sys 1.20001.0`, zero `zip < 9` downgrade) compiles `--locked`.
-      - run: cargo +1.88.0 check --workspace --locked
-      - run: cargo +1.88.0 check -p quack-rs --all-features --locked
+      - run: cargo +1.88.0 check --workspace --all-targets --locked
+      - run: cargo +1.88.0 check -p quack-rs --all-targets --all-features --locked
+      - run: cargo +1.88.0 check -p quack-rs-tools --all-targets --features duckdb-2-0,capi-v2-unstable --locked
 
   dependency-floor:
     # Cargo.toml declares `duckdb` / `libduckdb-sys` `>=1.4.4, <1.20100`, but every
@@ -1841,16 +1842,21 @@ jobs:
       - name: Confirm the suppressed advisories are still test-only
         run: |
           set -euo pipefail
-          prod=$(cargo tree -p quack-rs --locked --target all -e normal,build --all-features)
-          if ! grep -qE '(^|[^a-z_-])libduckdb-sys v[0-9]' <<<"$prod"; then
-            echo "::error::libduckdb-sys is absent from the production tree; chrono reachability is unverified"
-            exit 1
-          fi
-          if grep -qE '(^|[^a-z_-])chrono v[0-9]' <<<"$prod"; then
-            echo "::error::chrono is in the production dependency graph. Remove the RUSTSEC-2026-0543"
-            echo "::error::entries from osv-scanner.toml, deny.toml and deny.ci-crates.toml and address it."
-            exit 1
-          fi
+          prod_sdk=$(cargo tree -p quack-rs --locked --target all -e normal,build --all-features)
+          prod_tools=$(cargo tree -p quack-rs-tools --locked --target all -e normal,build --features duckdb-2-0,capi-v2-unstable)
+          for label_tree in "quack-rs:$prod_sdk" "quack-rs-tools:$prod_tools"; do
+            crate="${label_tree%%:*}"
+            tree="${label_tree#*:}"
+            if ! grep -qE '(^|[^a-z_-])libduckdb-sys v[0-9]' <<<"$tree"; then
+              echo "::error::libduckdb-sys is absent from the $crate production tree; chrono reachability is unverified"
+              exit 1
+            fi
+            if grep -qE '(^|[^a-z_-])chrono v[0-9]' <<<"$tree"; then
+              echo "::error::chrono is in the $crate production dependency graph. Remove the RUSTSEC-2026-0543"
+              echo "::error::entries from osv-scanner.toml, deny.toml and deny.ci-crates.toml and address it."
+              exit 1
+            fi
+          done
           # `-i chrono` fails outright when chrono is not in the graph at all.
           if ! test_tree=$(cargo tree -p quack-rs-tools --locked --target all -e normal --features bundled-test-prebuilt -i chrono 2>&1); then
             echo "::error::chrono is not in the test dependency graph (cargo tree output below)."

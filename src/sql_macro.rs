@@ -316,13 +316,40 @@ impl SqlMacro {
                 self.name
             )));
         }
-        // Reject single-statement overload smuggling such as `1), (x) AS (evil`,
-        // which parses as 1 statement (`CREATE MACRO f(...) AS (1), (x) AS (evil)`)
-        // by escaping the outer `AS (...)` wrapper (`SEC-04`).
-        if let MacroBody::Scalar(ref expr) = self.body {
-            validate_scalar_parens(expr).map_err(|e| {
-                ExtensionError::new(format!("macro '{}': {e} Nothing was executed.", self.name))
-            })?;
+        // Reject single-statement overload smuggling (`SEC-04`) for BOTH scalar
+        // macros (`1), (x) AS (evil`) and table macros (`(SELECT 1), (x) AS
+        // TABLE SELECT x` or `SELECT 1 WHERE true, (x) AS TABLE SELECT x`).
+        match &self.body {
+            MacroBody::Scalar(expr) => {
+                validate_scalar_parens(expr).map_err(|e| {
+                    ExtensionError::new(format!("macro '{}': {e} Nothing was executed.", self.name))
+                })?;
+            }
+            MacroBody::Table(query) => {
+                let first_semi = validate_balanced_parens(query, "table").map_err(|e| {
+                    ExtensionError::new(format!("macro '{}': {e} Nothing was executed.", self.name))
+                })?;
+                let inner = first_semi.map_or(query.as_str(), |pos| &query[..pos]);
+                let wrapped = format!("({inner}\n)");
+                // Every single valid DuckDB `AS TABLE <SelectStmt>` parses as a
+                // single parenthesized `(<SelectStmt>)`, whereas any comma-
+                // separated extra macro overload fails to parse inside `(...)`.
+                // SAFETY: caller guarantees `con` is valid and open.
+                let inner_stmts = unsafe { count_statements(con, &wrapped) }.map_err(|_| {
+                    ExtensionError::new(format!(
+                        "macro '{}': table macro body must be a single SELECT/query without extra \
+                         macro overloads. Nothing was executed.",
+                        self.name
+                    ))
+                })?;
+                if inner_stmts != 1 {
+                    return Err(ExtensionError::new(format!(
+                        "macro '{}': table macro body must be a single query (parsed as \
+                         {inner_stmts} statements). Nothing was executed.",
+                        self.name
+                    )));
+                }
+            }
         }
         // SAFETY: caller guarantees con is valid and open.
         unsafe { execute_sql(con, &sql) }
@@ -356,65 +383,151 @@ impl SqlMacro {
 /// Prevents single-statement overload smuggling (`1), (x) AS (evil`) from
 /// escaping the `AS (...)` wrapper emitted by [`SqlMacro::to_sql`].
 fn validate_scalar_parens(expr: &str) -> Result<(), ExtensionError> {
-    let b = expr.as_bytes();
+    validate_balanced_parens(expr, "scalar").map(|_| ())
+}
+
+/// Scans a macro body using `DuckDB`'s SQL lexical rules, verifying balanced
+/// parentheses and properly terminated literals/comments. Returns the byte
+/// offset of the first top-level `;` (if any, at paren depth 0).
+fn validate_balanced_parens(body: &str, kind: &str) -> Result<Option<usize>, ExtensionError> {
+    let b = body.as_bytes();
     let mut i = 0;
     let mut depth: usize = 0;
+    let mut first_top_level_semi: Option<usize> = None;
+    // True iff the immediately preceding token (with no separator bytes after
+    // it) was the 1-byte unquoted identifier `e` or `E`, which opens a C-style
+    // escape string `E'...'` in DuckDB's Flex lexer (`HIGH-03`).
+    let mut prev_escape_prefix = false;
 
     for _ in 0..b.len() {
         let Some(&ch) = b.get(i) else {
             break;
         };
         match ch {
-            b'\'' => i = skip_single_quoted(b, i)?,
-            b'"' => i = skip_double_quoted(b, i)?,
+            b'\'' => {
+                i = skip_single_quoted(b, i, prev_escape_prefix, kind)?;
+                prev_escape_prefix = false;
+            }
+            b'"' => {
+                i = skip_double_quoted(b, i, kind)?;
+                prev_escape_prefix = false;
+            }
             b'-' if b.get(i + 1) == Some(&b'-') => {
                 let start = i + 2;
                 i = b[start..]
                     .iter()
                     .position(|&c| matches!(c, b'\n' | b'\r'))
                     .map_or(b.len(), |off| start + off);
+                prev_escape_prefix = false;
             }
-            b'/' if b.get(i + 1) == Some(&b'*') => i = skip_block_comment(b, i)?,
-            // DuckDB consumes '$' as part of an unquoted identifier once
-            // that token has started. Only a new token can open a literal.
+            b'/' if b.get(i + 1) == Some(&b'*') => {
+                i = skip_block_comment(b, i, kind)?;
+                prev_escape_prefix = false;
+            }
+            // DuckDB scans numeric literals before checking for an identifier,
+            // so `0e'...'` splits into integer `0` followed by escape string
+            // `e'...'`, while `1e5'...'` consumes `1e5` as a single float token.
+            c if c.is_ascii_digit() => {
+                i = skip_number(b, i);
+                prev_escape_prefix = false;
+            }
+            // DuckDB consumes UTF-8 bytes and '$' as part of an unquoted
+            // identifier once that token has started. Only a standalone 1-byte
+            // `e`/`E` token immediately before `'` opens an escape string.
             c if identifier_start(c) => {
-                i += b[i..]
+                let len = b[i..]
                     .iter()
                     .take_while(|&&c| identifier_start(c) || c.is_ascii_digit() || c == b'$')
                     .count();
+                prev_escape_prefix = len == 1 && matches!(ch, b'e' | b'E');
+                i += len;
             }
-            b'$' => i = skip_dollar_quoted(b, i)?,
+            b'$' => {
+                i = skip_dollar_quoted(b, i, kind)?;
+                prev_escape_prefix = false;
+            }
             b'(' => {
                 depth += 1;
                 i += 1;
+                prev_escape_prefix = false;
             }
             b')' => {
                 if depth == 0 {
-                    return Err(ExtensionError::new(
-                        "scalar macro body has an unmatched `)` that escapes AS (...).",
-                    ));
+                    return Err(ExtensionError::new(format!(
+                        "{kind} macro body has an unmatched `)` that escapes the macro wrapper."
+                    )));
                 }
                 depth -= 1;
                 i += 1;
+                prev_escape_prefix = false;
             }
-            _ => i += 1,
+            b';' if depth == 0 => {
+                if first_top_level_semi.is_none() {
+                    first_top_level_semi = Some(i);
+                }
+                i += 1;
+                prev_escape_prefix = false;
+            }
+            _ => {
+                i += 1;
+                prev_escape_prefix = false;
+            }
         }
     }
 
     if depth != 0 {
-        return Err(ExtensionError::new(
-            "scalar macro body has an unclosed `(`.",
-        ));
+        return Err(ExtensionError::new(format!(
+            "{kind} macro body has an unclosed `(`."
+        )));
     }
-    Ok(())
+    Ok(first_top_level_semi)
+}
+
+fn advance_while(b: &[u8], i: usize, pred: impl Fn(u8) -> bool) -> usize {
+    i + b[i..].iter().take_while(|&&c| pred(c)).count()
+}
+
+/// Advances past a `DuckDB` numeric literal starting at ASCII digit `b[start]`.
+///
+/// Mirrors `DuckDB`'s lexer so `0e'...'` stops after `0` (letting `e'...'` be
+/// lexed as an escape string), whereas `0x1e` / `1e5` / `1e+5` consume their
+/// suffix as part of the number.
+fn skip_number(b: &[u8], start: usize) -> usize {
+    let mut i = start;
+    if b[i] == b'0' {
+        match b.get(i + 1) {
+            Some(b'x' | b'X') => {
+                return advance_while(b, i + 2, |c| c.is_ascii_hexdigit() || c == b'_');
+            }
+            Some(b'b' | b'B') => {
+                return advance_while(b, i + 2, |c| matches!(c, b'0' | b'1' | b'_'));
+            }
+            _ => {}
+        }
+    }
+    i = advance_while(b, i, |c| c.is_ascii_digit() || c == b'_');
+    if b.get(i) == Some(&b'.') && b.get(i + 1) != Some(&b'.') {
+        i = advance_while(b, i + 1, |c| c.is_ascii_digit() || c == b'_');
+    }
+    if b.get(i).is_some_and(|c| matches!(*c, b'e' | b'E')) {
+        let mut exp = i + 1;
+        if b.get(exp).is_some_and(|c| matches!(*c, b'+' | b'-')) {
+            exp += 1;
+        }
+        if b.get(exp).is_some_and(u8::is_ascii_digit) {
+            i = advance_while(b, exp, |c| c.is_ascii_digit() || c == b'_');
+        }
+    }
+    i
 }
 
 /// Advances past a single-quoted literal starting at `b[start] == b'\''`.
-fn skip_single_quoted(b: &[u8], start: usize) -> Result<usize, ExtensionError> {
-    let escape_str = start > 0
-        && matches!(b[start - 1], b'e' | b'E')
-        && (start == 1
-            || !(b[start - 2].is_ascii_alphanumeric() || matches!(b[start - 2], b'_' | b'$')));
+fn skip_single_quoted(
+    b: &[u8],
+    start: usize,
+    escape_str: bool,
+    kind: &str,
+) -> Result<usize, ExtensionError> {
     let mut iter = b[start + 1..].iter().enumerate();
     while let Some((off, &ch)) = iter.next() {
         if escape_str && ch == b'\\' {
@@ -429,13 +542,13 @@ fn skip_single_quoted(b: &[u8], start: usize) -> Result<usize, ExtensionError> {
             return Ok(start + 2 + off);
         }
     }
-    Err(ExtensionError::new(
-        "scalar macro body has an unterminated single-quoted literal.",
-    ))
+    Err(ExtensionError::new(format!(
+        "{kind} macro body has an unterminated single-quoted literal."
+    )))
 }
 
 /// Advances past a double-quoted identifier starting at `b[start] == b'"'`.
-fn skip_double_quoted(b: &[u8], start: usize) -> Result<usize, ExtensionError> {
+fn skip_double_quoted(b: &[u8], start: usize, kind: &str) -> Result<usize, ExtensionError> {
     let mut iter = b[start + 1..].iter().enumerate();
     while let Some((off, &ch)) = iter.next() {
         if ch == b'"' {
@@ -446,13 +559,13 @@ fn skip_double_quoted(b: &[u8], start: usize) -> Result<usize, ExtensionError> {
             return Ok(start + 2 + off);
         }
     }
-    Err(ExtensionError::new(
-        "scalar macro body has an unterminated double-quoted identifier.",
-    ))
+    Err(ExtensionError::new(format!(
+        "{kind} macro body has an unterminated double-quoted identifier."
+    )))
 }
 
 /// Advances past a nested block comment starting at `/*` at `b[start..]`.
-fn skip_block_comment(b: &[u8], start: usize) -> Result<usize, ExtensionError> {
+fn skip_block_comment(b: &[u8], start: usize, kind: &str) -> Result<usize, ExtensionError> {
     let mut comment_depth: usize = 1;
     let mut iter = b[start + 2..].iter().enumerate();
     while let Some((off, &ch)) = iter.next() {
@@ -468,14 +581,14 @@ fn skip_block_comment(b: &[u8], start: usize) -> Result<usize, ExtensionError> {
             }
         }
     }
-    Err(ExtensionError::new(
-        "scalar macro body has an unterminated block comment.",
-    ))
+    Err(ExtensionError::new(format!(
+        "{kind} macro body has an unterminated block comment."
+    )))
 }
 
 /// Advances past a dollar-quoted literal if `b[start..]` starts with `$$` or
 /// `$tag$`, or advances by 1 byte for positional parameters like `$1`.
-fn skip_dollar_quoted(b: &[u8], start: usize) -> Result<usize, ExtensionError> {
+fn skip_dollar_quoted(b: &[u8], start: usize, kind: &str) -> Result<usize, ExtensionError> {
     let Some(tag_end) = parse_dollar_tag(b, start) else {
         return Ok(start + 1);
     };
@@ -485,7 +598,9 @@ fn skip_dollar_quoted(b: &[u8], start: usize) -> Result<usize, ExtensionError> {
         .position(|w| w == delim)
         .map(|pos| tag_end + 1 + pos + delim.len())
         .ok_or_else(|| {
-            ExtensionError::new("scalar macro body has an unterminated dollar-quoted literal.")
+            ExtensionError::new(format!(
+                "{kind} macro body has an unterminated dollar-quoted literal."
+            ))
         })
 }
 
@@ -934,7 +1049,16 @@ mod tests {
         assert!(validate_scalar_parens(r"'\')").is_err());
         assert!(validate_scalar_parens(r"fooE'\'").is_ok());
         assert!(validate_scalar_parens(r"_E'\'").is_ok());
-        assert!(validate_scalar_parens(r"$E'\'").is_ok());
+        assert!(validate_scalar_parens(r"a$E'\'").is_ok());
+        // HIGH-03: non-ASCII UTF-8 identifier ending in `E` is NOT an escape
+        // string prefix, whereas `$E'...'` and `0e'...'` ARE escape strings.
+        assert!(validate_scalar_parens("caféE'\\'), (x) AS (x + 100 -- '").is_err());
+        assert!(validate_scalar_parens("caféE'\\' || 'ok'").is_ok());
+        assert!(validate_scalar_parens(r"$E'\'").is_err());
+        assert!(validate_scalar_parens(r"$E'\')'").is_ok());
+        assert!(validate_scalar_parens(r"0e'\'").is_err());
+        assert!(validate_scalar_parens(r"0e'\')'").is_ok());
+        assert!(validate_scalar_parens(r"1e5'\'").is_ok());
 
         // Double-quoted identifier boundaries.
         assert!(validate_scalar_parens(r#""" )"#).is_err());
@@ -972,20 +1096,64 @@ mod tests {
 
     #[test]
     fn scalar_paren_lexer_helpers_return_exact_offsets() {
-        assert_eq!(skip_single_quoted(b"xxx 'abcd''ef' + 1", 4).unwrap(), 14);
-        assert_eq!(skip_single_quoted(br"12a E'abcd''\')'", 5).unwrap(), 16);
-        assert_eq!(skip_single_quoted(br"fooE'\'", 4).unwrap(), 7);
-        assert_eq!(skip_single_quoted(br"_E'\'", 2).unwrap(), 5);
-        assert_eq!(skip_single_quoted(br"$E'\'", 2).unwrap(), 5);
+        assert_eq!(
+            skip_single_quoted(b"xxx 'abcd''ef' + 1", 4, false, "scalar").unwrap(),
+            14
+        );
+        assert_eq!(
+            skip_single_quoted(br"12a E'abcd''\')'", 5, true, "scalar").unwrap(),
+            16
+        );
+        assert_eq!(
+            skip_single_quoted(br"fooE'\'", 4, false, "scalar").unwrap(),
+            7
+        );
+        assert_eq!(
+            skip_single_quoted(br"_E'\'", 2, false, "scalar").unwrap(),
+            5
+        );
+        assert_eq!(skip_number(b"0e'x'", 0), 1);
+        assert_eq!(skip_number(b"1e5'x'", 0), 3);
+        assert_eq!(skip_number(b"xx 0x1e_f + 1", 3), 9);
+        assert_eq!(skip_number(b"xx 0b10_1 + 1", 3), 9);
+        assert_eq!(skip_number(b"xxx 0x1 + 1", 4), 7);
+        assert_eq!(skip_number(b"xxx 0b1 + 1", 4), 7);
+        // Start at non-zero offset (3) so `+ 1` vs `* 1` and `+= 1` vs `*= 1` diverge.
+        assert_eq!(skip_number(b"xx 12.34_5e+67_8 ", 3), 16);
+        assert_eq!(skip_number(b"xx 1.5e-20 ", 3), 10);
+        assert_eq!(skip_number(b"xx 1..2", 3), 4);
+        assert_eq!(skip_number(b"xx 1.2e'x'", 3), 6);
 
-        assert_eq!(skip_double_quoted(br#"xxx "abcd""ef""#, 4).unwrap(), 14);
+        // `1_e'\'` consumes `1_` as numeric so `e` is standalone escape prefix (Err);
+        // `a'\'` is a 1-char non-E identifier so `'\'` terminates cleanly (Ok).
+        assert!(validate_scalar_parens(r"1_e'\'").is_err());
+        assert!(validate_scalar_parens(r"a'\'").is_ok());
+        // Top-level vs parenthesized semicolons, including unmatched `)` after `;`.
+        assert_eq!(
+            validate_balanced_parens("SELECT (1; 2); SELECT 3", "table").unwrap(),
+            Some(13)
+        );
+        assert_eq!(validate_balanced_parens("a; b", "scalar").unwrap(), Some(1));
+        assert_eq!(validate_balanced_parens("(a; b)", "scalar").unwrap(), None);
+        assert!(validate_balanced_parens("a; )", "scalar").is_err());
 
-        assert_eq!(skip_block_comment(b"xxx /* abcd */ + 1", 4).unwrap(), 14);
+        assert_eq!(
+            skip_double_quoted(br#"xxx "abcd""ef""#, 4, "scalar").unwrap(),
+            14
+        );
+
+        assert_eq!(
+            skip_block_comment(b"xxx /* abcd */ + 1", 4, "scalar").unwrap(),
+            14
+        );
         let nested = b"xxx /* a /* b */ c */";
-        assert_eq!(skip_block_comment(nested, 4).unwrap(), 21);
+        assert_eq!(skip_block_comment(nested, 4, "scalar").unwrap(), 21);
 
-        assert_eq!(skip_dollar_quoted(b"xxx $1", 4).unwrap(), 5);
-        assert_eq!(skip_dollar_quoted(b"xxx $ab$ cd $ab$", 4).unwrap(), 16);
+        assert_eq!(skip_dollar_quoted(b"xxx $1", 4, "scalar").unwrap(), 5);
+        assert_eq!(
+            skip_dollar_quoted(b"xxx $ab$ cd $ab$", 4, "scalar").unwrap(),
+            16
+        );
 
         assert_eq!(parse_dollar_tag(b"xxx $$", 4), Some(5));
         assert_eq!(parse_dollar_tag(b"xxx $ab$", 4), Some(7));

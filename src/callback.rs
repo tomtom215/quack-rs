@@ -825,18 +825,30 @@ macro_rules! cast_callback {
                             == ::libduckdb_sys::duckdb_cast_mode_DUCKDB_CAST_TRY
                     };
                     if try_mode {
-                        // DuckDB ignores the return value of a TRY cast
-                        // (execute_cast.cpp), so the rows must be nulled here.
-                        for row in 0..$count {
-                            // SAFETY: `info` and `output` are the handles
-                            // DuckDB passed in, and `row < count`.
+                        if $count == 0 {
+                            // With zero rows the per-row loop would never run
+                            // and the diagnostic would be silently lost (`MED-07`).
+                            // SAFETY: `info` is the pointer DuckDB passed in.
                             unsafe {
-                                ::libduckdb_sys::duckdb_cast_function_set_row_error(
+                                ::libduckdb_sys::duckdb_cast_function_set_error(
                                     $info,
                                     c_msg.as_ptr(),
-                                    row,
-                                    $output,
                                 );
+                            }
+                        } else {
+                            // DuckDB ignores the return value of a TRY cast
+                            // (execute_cast.cpp), so the rows must be nulled here.
+                            for row in 0..$count {
+                                // SAFETY: `info` and `output` are the handles
+                                // DuckDB passed in, and `row < count`.
+                                unsafe {
+                                    ::libduckdb_sys::duckdb_cast_function_set_row_error(
+                                        $info,
+                                        c_msg.as_ptr(),
+                                        row,
+                                        $output,
+                                    );
+                                }
                             }
                         }
                     } else {
@@ -864,7 +876,8 @@ macro_rules! cast_callback {
 ///   [`CAST_FAILED_WITHOUT_MESSAGE`] if empty) and returns `false`. In
 ///   `TRY_CAST` mode, every row `0..count` is nulled via
 ///   `duckdb_cast_function_set_row_error` so partially written rows are never
-///   exposed.
+///   exposed (and when `count == 0`, the message is recorded via
+///   `duckdb_cast_function_set_error` so it is not dropped).
 /// - On panic, reports the panic message identically to [`cast_callback!`].
 ///   Formatting and dropping the returned error are guarded too. The fallback
 ///   reads the panic payload without formatting the error again. This requires
@@ -934,16 +947,23 @@ macro_rules! cast_callback_result {
                     == ::libduckdb_sys::duckdb_cast_mode_DUCKDB_CAST_TRY
             };
             if try_mode {
-                for row in 0..$count {
-                    // SAFETY: `info` and `output` are the handles DuckDB passed in,
-                    // and `row < count`.
+                if $count == 0 {
+                    // SAFETY: `info` is the pointer DuckDB passed in.
                     unsafe {
-                        ::libduckdb_sys::duckdb_cast_function_set_row_error(
-                            $info,
-                            c_msg.as_ptr(),
-                            row,
-                            $output,
-                        );
+                        ::libduckdb_sys::duckdb_cast_function_set_error($info, c_msg.as_ptr());
+                    }
+                } else {
+                    for row in 0..$count {
+                        // SAFETY: `info` and `output` are the handles DuckDB passed in,
+                        // and `row < count`.
+                        unsafe {
+                            ::libduckdb_sys::duckdb_cast_function_set_row_error(
+                                $info,
+                                c_msg.as_ptr(),
+                                row,
+                                $output,
+                            );
+                        }
                     }
                 }
             } else {

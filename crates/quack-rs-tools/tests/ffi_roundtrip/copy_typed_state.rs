@@ -49,9 +49,23 @@ impl Drop for Bind {
     }
 }
 
+/// Explicit `Send` wrapper for a local `FileHandle` moved across COPY
+/// callbacks (`MED-01`: `FileHandle` is `!Send` in general because remote/custom
+/// VFS handles may borrow `!Send` `ClientContext`).
+struct SendFileHandle(FileHandle<'static>);
+
+// SAFETY: this test opens local files only and serializes all file I/O under
+// `Writer::file`'s `Mutex` while the originating `ClientContext` is not
+// concurrently mutated.
+#[allow(
+    clippy::non_send_fields_in_send_ty,
+    reason = "test-only local file wrapper upholding non-racing ClientContext contract"
+)]
+unsafe impl Send for SendFileHandle {}
+
 /// Global state: the open file, written by every sink call.
 struct Writer {
-    file: Mutex<Option<FileHandle<'static>>>,
+    file: Mutex<Option<SendFileHandle>>,
     lines: AtomicUsize,
     fail_sink: bool,
     drops: &'static AtomicUsize,
@@ -111,10 +125,10 @@ quack_rs::copy_global_init_callback!(typed_init, |info| {
     // SAFETY: the handle goes into this statement's global state, which
     // DuckDB destroys before the statement ends, while the connection and
     // database are open. The `FileSystem` wrapper and the context are
-    // dropped at the end of this callback; the handle does not use them.
+    // dropped at the end of this callback; the local handle does not use them.
     let file: FileHandle<'static> = unsafe { FileHandle::from_raw(file.into_raw()) };
     init.set_global_state_typed(Writer {
-        file: Mutex::new(Some(file)),
+        file: Mutex::new(Some(SendFileHandle(file))),
         lines: AtomicUsize::new(0),
         fail_sink: config.fail_sink,
         drops: config.global_drops,
@@ -156,7 +170,7 @@ quack_rs::copy_sink_callback!(typed_sink, |info, chunk| {
         .file
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let Some(ref file) = *guard else {
+    let Some(SendFileHandle(ref file)) = *guard else {
         sink.set_error("file already closed");
         return;
     };
@@ -189,7 +203,7 @@ quack_rs::copy_finalize_callback!(typed_finalize, |info| {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .take();
-    if let Some(file) = file {
+    if let Some(SendFileHandle(file)) = file {
         if let Err(e) = file.sync_and_close() {
             finalize.set_error(&e.to_string());
         }
@@ -291,8 +305,11 @@ fn typed_copy_state_is_dropped_once_after_a_sink_error() {
     fx.query("SELECT 1");
 }
 
-/// AUTHT-2: a `FileHandle` is `Send`, so it can be opened on one thread and
-/// written, read, closed and dropped on another.
+/// A local `FileHandle` detached via `into_raw`/`from_raw` inside an explicit
+/// `SendFileHandle` wrapper can be opened on one thread and written, read,
+/// closed and dropped on another when the caller upholds the non-racing
+/// `ClientContext` contract (`MED-01`). Also exercises `read_to_end_limit`
+/// (`PERF-03`).
 #[test]
 fn a_file_handle_is_used_and_dropped_on_another_thread() {
     let fx = Fixture::open();
@@ -307,14 +324,19 @@ fn a_file_handle_is_used_and_dropped_on_another_thread() {
     let handle = fs
         .open(&c_path, &FileOpenOptions::write_create_new())
         .expect("open");
+    // SAFETY: local file handle; `fx` stays open and `ctx` is untouched while
+    // the scoped worker thread uses and closes the handle.
+    let handle = SendFileHandle(unsafe { FileHandle::from_raw(handle.into_raw()) });
     std::thread::scope(|scope| {
         scope
             .spawn(move || {
+                let wrapped = handle;
                 assert_ne!(std::thread::current().id(), opener);
-                handle
+                wrapped
+                    .0
                     .write_all(b"written on another thread")
                     .expect("write");
-                handle.sync_and_close().expect("sync_and_close");
+                wrapped.0.sync_and_close().expect("sync_and_close");
             })
             .join()
             .expect("writer thread");
@@ -327,17 +349,46 @@ fn a_file_handle_is_used_and_dropped_on_another_thread() {
     let handle = fs
         .open(&c_path, &FileOpenOptions::read_only())
         .expect("reopen");
+    // SAFETY: local file handle; `fx` stays open and `ctx` is untouched while
+    // the scoped worker thread reads and drops the handle.
+    let handle = SendFileHandle(unsafe { FileHandle::from_raw(handle.into_raw()) });
     let read = std::thread::scope(|scope| {
         scope
             .spawn(move || {
+                let wrapped = handle;
                 let mut buf = Vec::new();
-                handle.read_to_end(&mut buf).expect("read");
+                wrapped.0.read_to_end(&mut buf).expect("read");
                 buf
             })
             .join()
             .expect("reader thread")
     });
     assert_eq!(read, b"written on another thread");
+
+    // Verify `read_to_end` on a small file does not over-allocate 64 KiB and
+    // `read_to_end_limit` enforces exact bounds (`PERF-03`).
+    let handle = fs
+        .open(&c_path, &FileOpenOptions::read_only())
+        .expect("reopen for limit check");
+    let mut small_buf = Vec::new();
+    let n = handle.read_to_end(&mut small_buf).expect("read_to_end");
+    assert_eq!(n, b"written on another thread".len());
+    assert!(
+        small_buf.capacity() < 64 * 1024,
+        "cap={}",
+        small_buf.capacity()
+    );
+    handle.seek(0).expect("seek");
+    let mut bounded = Vec::new();
+    let err = handle
+        .read_to_end_limit(&mut bounded, 7)
+        .expect_err("limit exceeded");
+    assert_eq!(
+        err.error_type(),
+        quack_rs::error_data::DuckDbErrorType::OutOfRange
+    );
+    assert_eq!(bounded, b"written");
+    handle.close().expect("close");
 }
 
 /// `ClientContext` is `!Send` and `!Sync` (ACID-I3) because it wraps a

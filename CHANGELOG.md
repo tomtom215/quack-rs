@@ -7,7 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [0.22.0] - 2026-12-24
+## [0.22.0] - 2026-12-28
 
 Upgrade `quack-rs` and `quack-rs-tools` together to the 0.22 line. Rust 1.88
 remains the minimum. Rebuild extensions against the DuckDB version you deploy.
@@ -20,8 +20,29 @@ remains the minimum. Rebuild extensions against the DuckDB version you deploy.
   also be unique ignoring ASCII case.
 - **Breaking:** BIT writes reject missing data and invalid padding. Supply the
   padding byte and set the unused high bits. A rejected write leaves the row unchanged.
-- **Breaking:** Scaffolding rejects conflicting crate names, invalid Git refs
-  and package versions longer than 31 bytes. Leave room for the version prefix.
+- **Breaking:** Scaffolding rejects conflicting crate names, invalid Git refs,
+  Windows reserved device names, Rust keywords and package versions longer than
+  31 bytes. Leave room for the version prefix.
+- **Breaking:** `v2::DUCKDB_V2_ERROR` (`capi-v2-unstable`) is now a
+  `#[repr(transparent)]` wrapper around `u32` with associated constants rather
+  than a Rust `enum`, preventing undefined behavior if a host passes an unknown
+  error code. Match against `DUCKDB_V2_ERROR::DUCKDB_V2_ERROR_*` constants with
+  a wildcard arm.
+- **Breaking:** `FileHandle` (`duckdb-1-5`) is no longer `Send`, matching
+  `DuckDB`'s non-thread-safe `FileHandle` / `ClientContext` handles.
+- **Breaking:** `CopyFunctionBuilder` (`duckdb-1-5`) rejects `global_init` on a
+  `copy_from`-only builder (without `copy_to` callbacks).
+- **Breaking:** `LogicalType::try_union_type` and
+  `LogicalType::try_union_type_from_logical` now reject empty member names
+  (`""`), which collided with `DuckDB`'s hidden tag field and produced
+  SQL-unparseable `UNION` types.
+- **Breaking:** `MockVectorWriter` / `MockVectorReader` (`quack-rs-tools`)
+  now validate `DECIMAL` width (`1..=38`) and value range (`|unscaled| < 10^width`),
+  canonical `BIT` padding, and canonical `BIGNUM` encoding; use
+  `try_write_decimal` / `try_write_bit` / `try_write_bignum` for fallible writes.
+- **Breaking:** `append_metadata` (`quack-rs-tools`) now requires printable
+  ASCII (`0x20..=0x7E`) in every footer field (rejecting NUL and control bytes)
+  and requires explicit `--duckdb-version` under `C_STRUCT_UNSTABLE` and `CPP`.
 - Convert feature-dependent appender errors into `ExtensionError` before
   sending them across threads. After a failed query append on an older
   build, reconcile writes before retrying. Upgrading cannot repair past data.
@@ -29,37 +50,131 @@ remains the minimum. Rebuild extensions against the DuckDB version you deploy.
   The existing const helpers keep DuckDB 1.x normalization.
 - At capacity, warning collection can now replace Medium and High entries.
   Use `drain_with_dropped` when the discarded count must match the batch.
+- See the new [Upgrading to 0.22](https://tomtom215.github.io/quack-rs/getting-started/upgrading-0-22.html)
+  chapter in the book for a full migration walkthrough (including the `0.20 -> 0.21/0.22`
+  `quack-rs-tools` workspace split and workspace feature-unification guidance).
 
 ### Fixed
 
+- **C API v2 soundness & safety (`capi-v2-unstable`):**
+  - Panics during `v2::init_extension_v2` now report recoverable
+    `DUCKDB_V2_ERROR_API` instead of `DUCKDB_V2_ERROR_RUNTIME_INTERNAL`
+    (preventing host database invalidation); interior-NUL `api_version` strings
+    invoke `get_api(ext, "")` so DuckDB records a recoverable version error;
+    `v2_entry_point!` wraps `$ver` evaluation in a panic guard;
+    `refuse_second_image` uses raw pointer arithmetic instead of forging a
+    `&duckdb_ext_api_v2` reference (fixing Miri strict-provenance UB);
+    `DUCKDB_V2_ERROR` uses a `#[repr(transparent)]` `u32` newtype; and
+    `v2::static_ext` documents and rejects unsupported static host registration.
+- **Value, temporal, and `DECIMAL` correctness:**
+  - `Value::as_time_ns` / `try_from_value` / `temporal_checks` now guard the
+    DuckDB 1.x `TIME_NS` sub-microsecond rounding `SIGABRT` boundary on default
+    builds (without `duckdb-1-5`), not just feature-gated builds.
+  - `Value` `DECIMAL` getters, `Value::decimal`, and composite `STRUCT`/`LIST`/`MAP`/`ARRAY`/`UNION`
+    extraction now reject out-of-width unscaled values (`|unscaled| >= 10^width`)
+    that previously caused silent sign flips or wrong digits, and `Value` cast
+    guards wrap intermediate `LogicalType` handles in RAII before subsequent FFI calls.
+  - `VectorWriter::write_bit` and `Value::bit` validate length before allocating
+    and reject missing data or zeroed padding without mutating the row.
+  - `LogicalType::try_new` uses `cached_engine_version()` and guards `GEOMETRY`
+    on DuckDB `< 1.5.2` alongside `TIMESTAMPTZ_NS` on `< 2.0.0`; `try_set_alias`
+    formats NUL-byte errors via `LogicalTypeError::with_detail`.
+- **SQL macro, collision, and registration hardening:**
+  - `SqlMacro::table` rejects multi-statement / overload-smuggling queries;
+    non-ASCII and `E'...'` escape string literals are lexed cleanly in macro
+    bodies; both constructors reject duplicate parameter names ignoring ASCII case.
+  - Scalar/aggregate/table/copy collision guards now collapse CRS-qualified
+    `GEOMETRY(...)` parameters (skipping quoted CRS strings) so collisions
+    between `GEOMETRY('OGC:CRS84')` and bare `GEOMETRY` are caught before
+    registration, honor DuckDB 2.0's strict transactional abort semantics on
+    aggregate collision probes, treat `duckdb-2-0` + `QUACK_RS_TARGET_DUCKDB_VERSION`
+    consistently under `AbiPolicy::Strict`, and run offline builder validation
+    before catalog scans in `TableFunctionBuilder::register_with`.
+- **Resource, ACID, and FFI safety:**
+  - `ChunkWriter::begin_row` uses a drop guard so panics never leak uncounted
+    rows; `Appender::append_chunk` discards failed batches before destruction
+    can replay them on DuckDB 1.5.x; `Appender::row` prevents re-entrant row
+    nesting; `Appender::for_query`, `prepare_borrowing`, `OwnedConnection::open`,
+    `DbConfig::get_flag`, and `ReplacementScanInfo::add_*_parameter` check for
+    null FFI handles/pointers before dereferencing.
+  - `PendingResult<'con>` now borrows the connection lifetime (`'con`) instead
+    of `&PreparedStatement`, and `PendingResult::execute` reads
+    `duckdb_result_error` directly without touching the moved-from pending handle.
+  - `PreparedStatement::columns` decodes column names lossily instead of
+    returning `None` for the whole statement on one non-UTF-8 alias.
+  - `FileHandle::read_exact`, `write_all`, and `append_stream` bound custom VFS
+    return counts against buffer length; `FileHandle::read_to_end` reserves exact
+    known file size (eliminating 64 KiB allocation on tiny files) and checks for
+    EOF before growing.
+  - `arrow::data_chunk_from_arrow` accepts valid `ListView` arrays whose row 0
+    is empty (`size == 0`, non-zero subsequent offset).
+  - `VectorReader::as_slice` documents its non-NULL requirement; `as_slice_uninit`
+    handles nullable columns soundly without UB on uninitialized NULL lanes.
+  - `cast_callback_result!` catches panics from formatting and dropping errors
+    under unwinding; log callbacks guard panic payload cleanup; `DataChunk::any_null`
+    avoids unused `get_size`/`get_data` FFI calls; Miri strict-provenance
+    integer-to-pointer casts in tests replaced with `std::ptr::without_provenance_mut`.
+- **Tooling, validation, CI, and documentation (`quack-rs-tools` & docs):**
+  - Fixed `validate::description_yml` YAML multiline anchor stack overflow
+    (`CRIT-05`), escaped trailing-space folding, quoted `"<<"` vs unquoted merge
+    keys, mapping-only merge validation, required whitespace-only fields, and
+    YAML 1.1 retyping warnings on sequences; fixed `validate::spdx` exception `+`
+    rejection, punctuation-only IDs, and multi-diagnostic error ordering.
+  - Fixed `quack_scaffold` generated `Makefile` >32-byte git tag fallback and
+    `check_duckdb_pin` parsing, `--` end-of-options handling, and atomic
+    TOCTOU-safe file writes; aligned `MockRegistrar` case-insensitive predicates,
+    validation order, and duplicate-cast detection with live DuckDB.
+  - Fixed `append_metadata` `field_text` trailing-NUL stripping (matching
+    DuckDB's `FilterZeroAtEnd`), commit-hash `C_STRUCT_UNSTABLE` export checks,
+    `--platform` length validation, and warning ordering.
+  - Fixed `scripts/build-versioned-site.py` copying `CHANGELOG.md` so rendered
+    mdBook builds never show unresolved mdBook include directives; hardened
+    `scripts/check-release-controls.py` with optional `GITHUB_TOKEN` auth;
+    extended CI `msrv` and `osv-scan` to `quack-rs-tools`, removed blanket
+    `--exclude-re 'ErrorData'` from `mutants.yml`, fixed `book/doctest/build.rs`
+    subdirectory watching, fixed `book/src/getting-started/installation.md`
+    feature table and `VectorRead`/`VectorWrite` docs, enabled true
+    `projection_pushdown` and NULL handling in `examples/hello-ext`, and added
+    clear C API v1 vs C API v2 entry-point naming notes.
+- **Performance optimizations (`PERF-01`–`PERF-08`):**
+  - `ListBuilder` caches its raw entry data pointer across rows (eliminating
+    per-row `duckdb_vector_get_data` FFI) and avoids rebuilding `VectorWriter`
+    on `refuse_row`.
+  - `StructReader` caches its validity bitmap pointer and child vector handles
+    in `StructReader::new` (~9× faster `is_row_valid`).
+  - `Value::as_*` takes a direct zero-cast fast path when `source == target`
+    (~5.8× faster) and avoids redundant `cast_copy` calls on `TIMESTAMP -> TIMESTAMP_NS`.
+  - `PreparedStatement` caches `duckdb_nparams` at prepare time (+15% faster binds).
+  - Arrow `export_check` streams nested elements without deep-copying entire
+    columns or materializing multi-MiB index vectors.
+  - Inlined `FfiState::with_state`/`with_state_mut` with a single relaxed atomic
+    process-salt load; cached DuckDB 1.x metric keys on `ProfilingInfo`; replaced
+    `Mutex` in `TypedTableFunctionBuilder` with a lock-free atomic `ScanSlot`;
+    made `reject_duplicate_overloads` $O(N)$ with lazy exact rendering; and
+    upgraded `STRUCT`/`UNION` child null propagation to word-level `&=` ops.
 - A full warning collector now retains higher severity warnings even when all existing warnings are Medium or High. The oldest warning at the lowest eligible severity leaves first. Equal priorities keep their original order. Rejected arrivals and evictions both count toward `dropped()`.
-- `FileHandle::read_to_end` checks for more data before growing a full buffer. Short reads and files that grow during the read remain supported.
 - `Value::list_items` reads the length once per collection and reserves space for the returned values.
-
-- SDK-only `duckdb-1-5` feature unification now builds. Enable the matching tools feature for mock COPY and config registration. Convert appender errors to `ExtensionError` before sending their messages across threads.
+- SDK-only `duckdb-1-5` feature unification now builds. Enable the matching tools feature for mock COPY and config registration.
 - Typed scalars check arity on every call. Scalar validation and mock signatures respect the documented logical return type in both setter orders.
-- Registration now rejects empty COPY names, repeated named table parameters and raw payloads or local initializers on typed tables. Use unique names, capture data in typed closures or keep the raw table builder. Offline validation rejects overlapping overloads and the mock allows distinct scalar overloads and same-name tables.
-
-- The v2 descriptor rejects unsupported static registration. Loading a different DuckDB image now reports an error through the calling host and preserves the original dispatch table.
-- `cast_callback_result!` catches panics from formatting and dropping errors under unwinding. Log callbacks also guard panic payload cleanup.
-- The aggregate example compiles with state pointer arrays. Documented missing destructors after failed initialization and how to defer database work from log callbacks.
-- Scaffolding refuses names that collide with generated dependencies, invalid Git tag syntax and package versions over 31 bytes. The generated Makefile checks the final 32-byte version field before stamping.
-- The tools package includes the MIT license and can run its integration suite outside the checkout.
-- `append_metadata` checks native exports in ELF, thin Mach-O and PE files, distinguishes unsupported inputs and rejects empty payloads. Use at most 32 ASCII bytes per field.
-- Query appenders discard failed row batches before destruction can replay them on DuckDB 1.5.x. Earlier successful flushes and sequence advances are unaffected.
 - Prepared statements reject out-of-range bind indices before they invalidate statement metadata.
 - `Value::display_string` returns `None` for an incomplete quoted SQL literal cut short by a NUL, including nested strings.
-- SQL macros accept dollar signs in identifiers and UTF-8 dollar tags. Both constructors reject duplicate parameter names ignoring ASCII case.
-- `write_bit` rejects missing data or zeroed padding without changing the row. Encode three set bits as `[5, 0xff]`.
 - Calendar helpers now support the first partial microsecond day on DuckDB 2.0.1. Nanosecond time extraction supports the first partial day from 2.0.0.
 - Cast examples report failed rows to internal callers while preserving successful rows and input NULLs under `TRY_CAST`.
 
 ### Added
 
+- `ScalarFunctionBuilder::map1_str_ref` and `ScalarFunctionBuilder::map1_str_cow` for zero-allocation `VARCHAR -> VARCHAR` borrowing/CoW scalar transforms.
+- `ListBuilder::new_top_level`, `ListBuilder::reserve`, and `ListBuilder::push_null` for zero-reallocation and leak-safe nullable list building.
+- `FileHandle::read_to_end_limit` (`duckdb-1-5`) for bounded, OOM-safe file reads.
+- `VectorReader::as_slice_uninit` for sound zero-copy reads on nullable primitive vectors.
+- `ReplacementScanInfo::try_add_varchar_parameter` for fallible VARCHAR parameter binding with length and null-handle checks.
+- `ScaffoldConfig::use_duckdb_2_0` and `ScaffoldConfig::use_c_api_v2` (and `quack_scaffold --duckdb-2-0` / `--capi-v2-unstable` flags) for scaffolding DuckDB 2.0 and C API v2 extensions.
+- `MockVectorWriter::{try_write_decimal, try_write_bit, try_write_bignum}` in `quack-rs-tools`.
+- Dedicated `crates/quack-rs-tools/README.md` for crates.io and `book/src/getting-started/upgrading-0-22.md` migration guide.
 - `VectorReader::read_union_tags` iterates over a flat UNION chunk with one tag child lookup. NULL rows yield `None`. Keep the chunk alive and unchanged until the iterator is dropped. Existing single-row access is unchanged.
-
 - `IntervalComparison` selects DuckDB 1.x or 2.0 normalization for `sql_normalize_with`, `sql_eq_with` and `sql_cmp_with`. Existing const methods keep 1.x behavior.
 - `SecretEntry::try_with_scopes` rejects mixed global and explicit scopes. Existing `with_scopes` callers retain empty-string filtering.
+
 
 ## [0.21.0] - 2026-12-08
 

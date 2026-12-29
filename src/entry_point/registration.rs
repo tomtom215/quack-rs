@@ -147,9 +147,6 @@ pub(super) unsafe fn run<F>(
 where
     F: FnOnce() -> Result<(), ExtensionError>,
 {
-    // Only the copy-format check needs the database (see `ScopeState`).
-    #[cfg(not(feature = "duckdb-1-5"))]
-    let _ = db;
     if mode == Registration::Autocommit {
         return super::catch_registration_panic(register);
     }
@@ -160,7 +157,6 @@ where
         ))
     })?;
     let result = {
-        #[cfg(feature = "duckdb-1-5")]
         let _scope = Scope::enter(con, db);
         super::catch_registration_panic(register)
     };
@@ -205,29 +201,27 @@ where
 
 /// `Send` wrapper preserving pointer provenance for a `duckdb_database` handle
 /// stored in the registration scope map (`ACID-A2`).
-#[cfg(feature = "duckdb-1-5")]
 #[derive(Clone, Copy)]
 struct SendDb(duckdb_database);
 
 // SAFETY: `duckdb_database` is a thread-safe `DatabaseInstance` handle; storing
 // it in the mutex-protected scope map preserves pointer provenance under Miri
 // without round-tripping through `usize`.
-#[cfg(feature = "duckdb-1-5")]
 unsafe impl Send for SendDb {}
 
 /// One active registration transaction tracked per connection pointer (`con as usize`).
 ///
 /// Keyed in a process-wide [`std::sync::Mutex`] rather than a thread-local
-/// (`ACID-A2`) so that registering a copy function from a scoped worker thread
-/// still sees the active registration transaction, and dropping a [`Scope`]
-/// during thread-local teardown never panics.
-#[cfg(feature = "duckdb-1-5")]
+/// (`ACID-A2`) so that registering a copy function or probing aggregate
+/// collisions from a scoped worker thread still sees the active registration
+/// transaction, and dropping a [`Scope`] during thread-local teardown never
+/// panics.
 struct ScopeState {
     db: SendDb,
+    #[cfg(feature = "duckdb-1-5")]
     copy_formats: Vec<String>,
 }
 
-#[cfg(feature = "duckdb-1-5")]
 fn scopes() -> &'static std::sync::Mutex<std::collections::HashMap<usize, Vec<ScopeState>>> {
     static SCOPES: std::sync::OnceLock<
         std::sync::Mutex<std::collections::HashMap<usize, Vec<ScopeState>>>,
@@ -238,17 +232,16 @@ fn scopes() -> &'static std::sync::Mutex<std::collections::HashMap<usize, Vec<Sc
 /// Marks a registration transaction as open for `con` until dropped, supporting
 /// both concurrent connections across threads and nested `LOAD` scopes on the
 /// same connection.
-#[cfg(feature = "duckdb-1-5")]
 struct Scope {
     con_key: usize,
 }
 
-#[cfg(feature = "duckdb-1-5")]
 impl Scope {
     fn enter(con: duckdb_connection, db: duckdb_database) -> Self {
         let con_key = con as usize;
         let state = ScopeState {
             db: SendDb(db),
+            #[cfg(feature = "duckdb-1-5")]
             copy_formats: Vec::new(),
         };
         scopes()
@@ -261,7 +254,6 @@ impl Scope {
     }
 }
 
-#[cfg(feature = "duckdb-1-5")]
 impl Drop for Scope {
     fn drop(&mut self) {
         let mut guard = scopes()
@@ -274,6 +266,15 @@ impl Drop for Scope {
             }
         }
     }
+}
+
+/// Returns the `duckdb_database` handle for `con` when `con` currently has an
+/// active registration transaction (`MED-05`).
+pub fn registration_database(con: duckdb_connection) -> Option<duckdb_database> {
+    let guard = scopes()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    guard.get(&(con as usize))?.last().map(|s| s.db.0)
 }
 
 /// When `con` has an active registration transaction: its database, and whether
@@ -335,26 +336,34 @@ mod tests {
 
     /// The scope tracks connections across threads and supports nested scopes
     /// on the same connection.
-    #[cfg(feature = "duckdb-1-5")]
     #[test]
     fn the_scope_tracks_one_connection_and_nests() {
-        use super::{copy_format_scope, record_copy_format, Scope};
-        let (outer_con, inner_con) = (0x10 as _, 0x20 as _);
-        let (outer_db, inner_db) = (0x11 as _, 0x21 as _);
-        assert_eq!(copy_format_scope(outer_con, "fmt"), None);
+        use super::{registration_database, Scope};
+        let outer_con: libduckdb_sys::duckdb_connection = std::ptr::without_provenance_mut(0x10);
+        let inner_con: libduckdb_sys::duckdb_connection = std::ptr::without_provenance_mut(0x20);
+        let outer_db: libduckdb_sys::duckdb_database = std::ptr::without_provenance_mut(0x11);
+        let inner_db: libduckdb_sys::duckdb_database = std::ptr::without_provenance_mut(0x21);
+        assert_eq!(registration_database(outer_con), None);
+        #[cfg(feature = "duckdb-1-5")]
+        assert_eq!(super::copy_format_scope(outer_con, "fmt"), None);
         {
             let _outer = Scope::enter(outer_con, outer_db);
-            record_copy_format(outer_con, "MyFmt");
-            record_copy_format(inner_con, "elsewhere");
-            assert_eq!(
-                copy_format_scope(outer_con, "myfmt"),
-                Some((outer_db, true))
-            );
-            assert_eq!(
-                copy_format_scope(outer_con, "elsewhere"),
-                Some((outer_db, false))
-            );
-            assert_eq!(copy_format_scope(inner_con, "myfmt"), None);
+            assert_eq!(registration_database(outer_con), Some(outer_db));
+            assert_eq!(registration_database(inner_con), None);
+            #[cfg(feature = "duckdb-1-5")]
+            {
+                super::record_copy_format(outer_con, "MyFmt");
+                super::record_copy_format(inner_con, "elsewhere");
+                assert_eq!(
+                    super::copy_format_scope(outer_con, "myfmt"),
+                    Some((outer_db, true))
+                );
+                assert_eq!(
+                    super::copy_format_scope(outer_con, "elsewhere"),
+                    Some((outer_db, false))
+                );
+                assert_eq!(super::copy_format_scope(inner_con, "myfmt"), None);
+            }
             // Visible from a scoped worker thread too (`ACID-A2`).
             // Emscripten / wasm32 without pthreads cannot spawn OS threads.
             #[cfg(not(target_arch = "wasm32"))]
@@ -363,43 +372,59 @@ mod tests {
                 let outer_db_addr = outer_db as usize;
                 std::thread::scope(|s| {
                     s.spawn(move || {
-                        assert_eq!(
-                            copy_format_scope(outer_addr as _, "myfmt"),
-                            Some((outer_db_addr as _, true))
-                        );
+                        let con = std::ptr::without_provenance_mut(outer_addr);
+                        let db = std::ptr::without_provenance_mut(outer_db_addr);
+                        assert_eq!(registration_database(con), Some(db));
+                        #[cfg(feature = "duckdb-1-5")]
+                        assert_eq!(super::copy_format_scope(con, "myfmt"), Some((db, true)));
                     });
                 });
             }
             {
                 let _inner = Scope::enter(inner_con, inner_db);
-                assert_eq!(
-                    copy_format_scope(inner_con, "myfmt"),
-                    Some((inner_db, false))
-                );
-                // Distinct connections stay independently visible concurrently.
-                assert_eq!(
-                    copy_format_scope(outer_con, "myfmt"),
-                    Some((outer_db, true))
-                );
+                assert_eq!(registration_database(inner_con), Some(inner_db));
+                assert_eq!(registration_database(outer_con), Some(outer_db));
+                #[cfg(feature = "duckdb-1-5")]
+                {
+                    assert_eq!(
+                        super::copy_format_scope(inner_con, "myfmt"),
+                        Some((inner_db, false))
+                    );
+                    assert_eq!(
+                        super::copy_format_scope(outer_con, "myfmt"),
+                        Some((outer_db, true))
+                    );
+                }
                 // Nested scope on the same connection shadows and restores on drop.
                 {
                     let _nested_same = Scope::enter(outer_con, inner_db);
+                    assert_eq!(registration_database(outer_con), Some(inner_db));
+                    #[cfg(feature = "duckdb-1-5")]
                     assert_eq!(
-                        copy_format_scope(outer_con, "myfmt"),
+                        super::copy_format_scope(outer_con, "myfmt"),
                         Some((inner_db, false))
                     );
                 }
+                assert_eq!(registration_database(outer_con), Some(outer_db));
+                #[cfg(feature = "duckdb-1-5")]
                 assert_eq!(
-                    copy_format_scope(outer_con, "myfmt"),
+                    super::copy_format_scope(outer_con, "myfmt"),
                     Some((outer_db, true))
                 );
             }
-            assert_eq!(
-                copy_format_scope(outer_con, "myfmt"),
-                Some((outer_db, true))
-            );
-            assert_eq!(copy_format_scope(inner_con, "myfmt"), None);
+            assert_eq!(registration_database(outer_con), Some(outer_db));
+            assert_eq!(registration_database(inner_con), None);
+            #[cfg(feature = "duckdb-1-5")]
+            {
+                assert_eq!(
+                    super::copy_format_scope(outer_con, "myfmt"),
+                    Some((outer_db, true))
+                );
+                assert_eq!(super::copy_format_scope(inner_con, "myfmt"), None);
+            }
         }
-        assert_eq!(copy_format_scope(outer_con, "myfmt"), None);
+        assert_eq!(registration_database(outer_con), None);
+        #[cfg(feature = "duckdb-1-5")]
+        assert_eq!(super::copy_format_scope(outer_con, "myfmt"), None);
     }
 }

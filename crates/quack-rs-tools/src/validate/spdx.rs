@@ -155,61 +155,64 @@ pub(crate) fn check_spdx_expression(license: &str) -> Result<Option<String>, Ext
     let mut parser = ExprParser {
         rest: &tokens,
         depth: 0,
+        unlisted: Vec::new(),
     };
-    let unlisted = parser.expression().and_then(|unlisted| {
-        parser.rest.first().map_or(Ok(unlisted), |extra| {
+    let parsed = parser.expression().and_then(|()| {
+        parser.rest.first().map_or(Ok(()), |extra| {
             Err(format!(
                 "unexpected '{extra}' in license expression '{license}'"
             ))
         })
     });
-    let unlisted = unlisted.map_err(|msg| {
+    parsed.map_err(|msg| {
         ExtensionError::new(format!(
             "{msg}; expected an SPDX identifier such as 'MIT' or an expression such as \
              'MIT OR Apache-2.0' — see https://spdx.org/licenses/"
         ))
     })?;
-    let Some(unlisted) = unlisted else {
+    if parser.unlisted.is_empty() {
         return Ok(None);
-    };
-    for token in &tokens {
-        let id = token.strip_suffix('+').unwrap_or(token);
-        let spdx_chars = id
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'));
-        if !matches!(*token, "(" | ")") && (id.is_empty() || !spdx_chars) {
-            return Err(ExtensionError::new(format!(
-                "license expression '{license}' contains '{token}', which is not an SPDX \
-                 identifier: identifiers are letters, digits, '.' and '-' (see \
-                 https://spdx.org/licenses/)"
-            )));
-        }
     }
-    match unlisted {
-        // Deliberately not "is not a recognized SPDX identifier": this list is
-        // a shortlist of ~40 out of 700+, so saying that would be wrong for
-        // most valid identifiers.
-        Unlisted::License(id) => COMMON_SPDX_LICENSES
-            .iter()
-            .find(|known| known.eq_ignore_ascii_case(id))
-            .map_or_else(
-                || {
-                    Ok(Some(format!(
-                        "license '{id}' is not in quack-rs's list of common SPDX identifiers. \
-                         It may still be valid — check https://spdx.org/licenses/. Common \
-                         choices: MIT, Apache-2.0, BSD-3-Clause, GPL-3.0-or-later, MPL-2.0"
-                    )))
-                },
-                // A listed identifier in the wrong case is a mistake, not an
-                // identifier the shortlist lacks.
-                |canonical| {
-                    Err(ExtensionError::new(format!(
+    // Check EVERY unlisted identifier for wrong-case matches against the known
+    // license/exception tables first, so an earlier unlisted license warning
+    // (e.g. `CC0-1.0 OR mit`) can never mask a wrong-case error (`MED-13`).
+    for &item in &parser.unlisted {
+        match item {
+            Unlisted::License(id) => {
+                if let Some(canonical) = COMMON_SPDX_LICENSES
+                    .iter()
+                    .find(|known| known.eq_ignore_ascii_case(id))
+                {
+                    return Err(ExtensionError::new(format!(
                         "license '{id}' should be spelled '{canonical}': SPDX identifiers match \
                          case-insensitively, but the canonical case is the one the SPDX list \
                          and its URLs use"
-                    )))
-                },
-            ),
+                    )));
+                }
+            }
+            Unlisted::Exception(id) => {
+                if let Some(canonical) = SPDX_LICENSE_EXCEPTIONS
+                    .iter()
+                    .find(|known| known.eq_ignore_ascii_case(id))
+                {
+                    return Err(ExtensionError::new(format!(
+                        "license exception '{id}' should be spelled '{canonical}': SPDX \
+                         identifiers match case-insensitively, but the canonical case is the one \
+                         the SPDX list uses"
+                    )));
+                }
+            }
+        }
+    }
+    match parser.unlisted[0] {
+        // Deliberately not "is not a recognized SPDX identifier": this list is
+        // a shortlist of ~40 out of 700+, so saying that would be wrong for
+        // most valid identifiers.
+        Unlisted::License(id) => Ok(Some(format!(
+            "license '{id}' is not in quack-rs's list of common SPDX identifiers. \
+             It may still be valid — check https://spdx.org/licenses/. Common \
+             choices: MIT, Apache-2.0, BSD-3-Clause, GPL-3.0-or-later, MPL-2.0"
+        ))),
         // The exception list is the whole registry as of the version it was
         // taken from, so only a newer addition can be valid and missing.
         Unlisted::Exception(id) => Ok(Some(format!(
@@ -219,6 +222,16 @@ pub(crate) fn check_spdx_expression(license: &str) -> Result<Option<String>, Ext
              since then may still be valid"
         ))),
     }
+}
+
+/// Checks whether `id` is a syntactically valid SPDX identifier string
+/// (`[A-Za-z0-9.-]+` with at least one ASCII alphanumeric character, `MED-13`).
+fn is_valid_spdx_idstring(id: &str) -> bool {
+    !id.is_empty()
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
+        && id.bytes().any(|b| b.is_ascii_alphanumeric())
 }
 
 /// Splits an SPDX expression into identifiers, operators and parentheses.
@@ -255,8 +268,8 @@ enum Unlisted<'a> {
 /// A recursive-descent reader for the SPDX license-expression grammar:
 /// `WITH` binds tightest, then `AND`, then `OR`.
 ///
-/// Each method returns the first identifier that is well-formed but unlisted
-/// (`Ok(Some(..))`), or a syntax error message.
+/// Records every identifier that is syntactically valid but unlisted into
+/// `unlisted`, returning a syntax error message on malformed tokens or grammar.
 ///
 /// The cursor is the unread tail of the token slice, and every read shortens
 /// it, so each loop pass consumes at least one token and parsing always ends.
@@ -268,9 +281,10 @@ enum Unlisted<'a> {
 struct ExprParser<'a> {
     rest: &'a [&'a str],
     depth: usize,
+    unlisted: Vec<Unlisted<'a>>,
 }
 
-impl<'a> ExprParser<'a> {
+impl ExprParser<'_> {
     /// Consumes the next token if it is `expected`.
     fn eat(&mut self, expected: &str) -> bool {
         match self.rest.split_first() {
@@ -282,25 +296,23 @@ impl<'a> ExprParser<'a> {
         }
     }
 
-    fn expression(&mut self) -> Result<Option<Unlisted<'a>>, String> {
-        let mut unlisted = self.term()?;
+    fn expression(&mut self) -> Result<(), String> {
+        self.term()?;
         while self.eat("OR") {
-            let next = self.term()?;
-            unlisted = unlisted.or(next);
+            self.term()?;
         }
-        Ok(unlisted)
+        Ok(())
     }
 
-    fn term(&mut self) -> Result<Option<Unlisted<'a>>, String> {
-        let mut unlisted = self.atom()?;
+    fn term(&mut self) -> Result<(), String> {
+        self.atom()?;
         while self.eat("AND") {
-            let next = self.atom()?;
-            unlisted = unlisted.or(next);
+            self.atom()?;
         }
-        Ok(unlisted)
+        Ok(())
     }
 
-    fn atom(&mut self) -> Result<Option<Unlisted<'a>>, String> {
+    fn atom(&mut self) -> Result<(), String> {
         let Some((&token, tail)) = self.rest.split_first() else {
             return Err("license expression ends where an identifier was expected".into());
         };
@@ -313,10 +325,10 @@ impl<'a> ExprParser<'a> {
                     ));
                 }
                 self.depth += 1;
-                let unlisted = self.expression()?;
+                self.expression()?;
                 self.depth -= 1;
                 if self.eat(")") {
-                    Ok(unlisted)
+                    Ok(())
                 } else {
                     Err("unbalanced '(' in license expression".into())
                 }
@@ -325,20 +337,29 @@ impl<'a> ExprParser<'a> {
                 Err(format!("'{token}' where a license identifier was expected"))
             }
             id => {
-                let license = (!COMMON_SPDX_LICENSES.contains(&id) && !is_license_ref(id))
-                    .then_some(Unlisted::License(id));
-                let exception = if self.eat("WITH") {
-                    self.exception()?
-                } else {
-                    None
-                };
-                Ok(license.or(exception))
+                let base = id.strip_suffix('+').unwrap_or(id);
+                if !is_valid_spdx_idstring(base)
+                    || (id.ends_with('+') && base.starts_with("LicenseRef-"))
+                {
+                    return Err(format!(
+                        "'{id}' is not a valid SPDX license identifier (identifiers must contain \
+                         letters or digits with optional '.' and '-')"
+                    ));
+                }
+                if !COMMON_SPDX_LICENSES.contains(&id) && !is_license_ref(id) {
+                    self.unlisted.push(Unlisted::License(id));
+                }
+                if self.eat("WITH") {
+                    self.exception()?;
+                }
+                Ok(())
             }
         }
     }
 
-    /// The exception after `WITH`: a single identifier, never an expression.
-    fn exception(&mut self) -> Result<Option<Unlisted<'a>>, String> {
+    /// The exception after `WITH`: a single identifier, never an expression
+    /// and never carrying a `+` operator (`MED-13`).
+    fn exception(&mut self) -> Result<(), String> {
         let Some((&token, tail)) = self.rest.split_first() else {
             return Err("license expression ends where a license exception was expected".into());
         };
@@ -347,8 +368,18 @@ impl<'a> ExprParser<'a> {
             "(" | ")" | "AND" | "OR" | "WITH" => Err(format!(
                 "'{token}' where a license exception identifier was expected after 'WITH'"
             )),
-            id if SPDX_LICENSE_EXCEPTIONS.contains(&id) || is_addition_ref(id) => Ok(None),
-            id => Ok(Some(Unlisted::Exception(id))),
+            id if id.ends_with('+') => Err(format!(
+                "license exception '{id}' cannot carry '+' (SPDX allows '+' only on license \
+                 identifiers, not exceptions)"
+            )),
+            id if !is_valid_spdx_idstring(id) => Err(format!(
+                "'{id}' is not a valid SPDX license exception identifier"
+            )),
+            id if SPDX_LICENSE_EXCEPTIONS.contains(&id) || is_addition_ref(id) => Ok(()),
+            id => {
+                self.unlisted.push(Unlisted::Exception(id));
+                Ok(())
+            }
         }
     }
 }
@@ -610,5 +641,45 @@ mod tests {
                 "expected '{license}' to be accepted"
             );
         }
+    }
+
+    #[test]
+    fn med13_spdx_parser_edge_cases() {
+        // Wrong-case listed license after an unlisted license must still produce
+        // the canonical-spelling error rather than being masked by an unlisted warning.
+        let err = validate_spdx_license("CC0-1.0 OR mit").unwrap_err();
+        assert!(
+            err.as_str().contains("should be spelled 'MIT'"),
+            "expected canonical case error, got: {err}"
+        );
+        let check = check_spdx_expression("CC0-1.0 OR mit").unwrap_err();
+        assert!(
+            check.as_str().contains("should be spelled 'MIT'"),
+            "check_spdx_expression must reject wrong-case license even after unlisted one: {check}"
+        );
+
+        // Wrong-case exception after an unlisted license must also error.
+        let exc_err = check_spdx_expression("CC0-1.0 WITH llvm-exception").unwrap_err();
+        assert!(
+            exc_err.as_str().contains("LLVM-exception"),
+            "expected canonical exception case error, got: {exc_err}"
+        );
+
+        // `+` is forbidden on SPDX exceptions after `WITH`.
+        let plus_exc = check_spdx_expression("MIT WITH LLVM-exception+").unwrap_err();
+        assert!(
+            plus_exc.as_str().contains("cannot carry '+'"),
+            "expected '+' rejection on exception, got: {plus_exc}"
+        );
+
+        // Punctuation-only tokens without any alphanumeric character are invalid.
+        for bad in ["---", "...", "MIT OR ---", "MIT WITH ---"] {
+            let err = check_spdx_expression(bad).expect_err(bad);
+            assert!(err.as_str().contains("not a valid SPDX"), "{bad}: {err}");
+        }
+
+        // Valid unlisted license still yields an advisory warning, not an error.
+        let warn = check_spdx_expression("CC0-1.0 OR MIT").unwrap();
+        assert!(warn.is_some(), "expected unlisted warning for CC0-1.0");
     }
 }

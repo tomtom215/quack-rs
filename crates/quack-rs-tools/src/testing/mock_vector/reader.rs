@@ -449,33 +449,64 @@ impl MockVectorReader {
     }
 
     /// Creates a reader from unscaled `DECIMAL` values with declared `width`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `width` is outside `1..=38` or any non-NULL value violates
+    /// `|unscaled| < 10^width` (`MED-14`).
     #[must_use]
+    #[track_caller]
     pub fn from_decimals(width: u8, values: impl IntoIterator<Item = Option<i128>>) -> Self {
-        Self::new(
-            values
-                .into_iter()
-                .map(|v| v.map(|unscaled| MockDuckValue::Decimal { unscaled, width })),
-        )
+        Self::new(values.into_iter().map(|v| {
+            v.map(|unscaled| {
+                if let Err(e) = super::writer::validate_decimal_unscaled(width, unscaled) {
+                    panic!("MockVectorReader::from_decimals: {e}");
+                }
+                MockDuckValue::Decimal { unscaled, width }
+            })
+        }))
     }
 
-    /// Creates a reader from `BIT` byte slices.
+    /// Creates a reader from canonical `BIT` byte slices.
+    ///
+    /// # Panics
+    ///
+    /// Panics if any non-NULL slice is not a canonical `DuckDB` `BIT` payload
+    /// (`MED-14`).
     #[must_use]
+    #[track_caller]
     pub fn from_bits<'a>(values: impl IntoIterator<Item = Option<&'a [u8]>>) -> Self {
-        Self::new(
-            values
-                .into_iter()
-                .map(|v| v.map(|b| MockDuckValue::Bit(b.to_vec()))),
-        )
+        Self::new(values.into_iter().map(|v| {
+            v.map(|b| {
+                assert!(
+                    super::writer::canonical_bit(b),
+                    "MockVectorReader::from_bits: invalid BIT payload layout \
+                     (need padding 0..=7 and data with high padding bits set)"
+                );
+                MockDuckValue::Bit(b.to_vec())
+            })
+        }))
     }
 
-    /// Creates a reader from `BIGNUM` byte slices.
+    /// Creates a reader from canonical `BIGNUM` byte slices.
+    ///
+    /// # Panics
+    ///
+    /// Panics if any non-NULL slice is not a canonical `DuckDB` `BIGNUM`
+    /// payload (`MED-14`).
     #[must_use]
+    #[track_caller]
     pub fn from_bignums<'a>(values: impl IntoIterator<Item = Option<&'a [u8]>>) -> Self {
-        Self::new(
-            values
-                .into_iter()
-                .map(|v| v.map(|b| MockDuckValue::Bignum(b.to_vec()))),
-        )
+        Self::new(values.into_iter().map(|v| {
+            v.map(|b| {
+                assert!(
+                    super::writer::canonical_bignum(b),
+                    "MockVectorReader::from_bignums: expected a three-byte header and a \
+                     canonical BIGNUM magnitude"
+                );
+                MockDuckValue::Bignum(b.to_vec())
+            })
+        }))
     }
 
     /// Returns the `UHUGEINT` value at row `idx`, or `None` if NULL or wrong type.

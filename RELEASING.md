@@ -55,11 +55,10 @@ API compatibility is defined by all `pub` items in all modules, plus the
 `quack_rs::prelude::*` glob export. Internal items (marked `pub(crate)`) are
 not part of the public API.
 
-The MSRV has not yet been raised on consumers, so there is no precedent to
-follow: 0.13.0 *corrected* a `rust-version` that was already understated, and
-0.16.0 *lowered* it. When a genuine raise does happen, treat it as breaking — it
-can stop a dependant from building, which is what "breaking" means here — and so
-give it a minor bump and a **Breaking:** entry.
+Treat an MSRV raise as breaking — it can stop a dependant from building,
+which is what "breaking" means here — and so give it a minor bump and a
+**Breaking:** entry (as in 0.21.0, which raised the MSRV to 1.88.0; earlier,
+0.13.0 *corrected* an understated `rust-version` and 0.16.0 *lowered* it).
 
 Pre-release versions use the suffix convention `vX.Y.Z-alpha.N`,
 `vX.Y.Z-beta.N`, or `vX.Y.Z-rc.N`.

@@ -272,8 +272,10 @@ impl PreparedStatement<'_> {
                 if ptr.is_null() {
                     return None;
                 }
-                // SAFETY: `ptr` is NUL-terminated.
-                let name = unsafe { super::cstr::c_str_to_owned(ptr) };
+                // SAFETY: `ptr` is non-null and NUL-terminated.
+                let name = unsafe { std::ffi::CStr::from_ptr(ptr) }
+                    .to_string_lossy()
+                    .into_owned();
                 // SAFETY: `strdup`ed by DuckDB, freed exactly once here.
                 unsafe { libduckdb_sys::duckdb_free(ptr.cast_mut().cast()) };
                 // SAFETY: `i < count`; DuckDB returns a new type the caller
@@ -286,7 +288,7 @@ impl PreparedStatement<'_> {
                 }
                 // SAFETY: `raw` is a non-null owned handle.
                 let ty = known(unsafe { LogicalType::from_raw(raw) })?;
-                Some((name?, ty))
+                Some((name, ty))
             })
             .collect()
     }

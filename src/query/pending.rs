@@ -103,12 +103,12 @@ impl PendingState {
 /// write; see `duckdb.h`). Call [`execute`][Self::execute] to complete the
 /// statement and collect its [`QueryResult`].
 #[must_use]
-pub struct PendingResult<'stmt> {
+pub struct PendingResult<'con> {
     pending: duckdb_pending_result,
-    _stmt: PhantomData<&'stmt ()>,
+    _con: PhantomData<&'con ()>,
 }
 
-impl<'stmt> PendingResult<'stmt> {
+impl<'con> PendingResult<'con> {
     /// Executes one unit of work on the pending query and returns the updated
     /// [`PendingState`].
     #[must_use]
@@ -175,18 +175,16 @@ impl<'stmt> PendingResult<'stmt> {
     /// # Errors
     ///
     /// Returns [`ExtensionError`] if execution fails.
-    pub fn execute(mut self) -> Result<QueryResult<'stmt>, ExtensionError> {
+    pub fn execute(mut self) -> Result<QueryResult<'con>, ExtensionError> {
         // SAFETY: `duckdb_result` is a `#[repr(C)]` struct of integers and pointers;
         // zeroed memory is valid and DuckDB overwrites it as an out-parameter.
         let mut result: duckdb_result = unsafe { std::mem::zeroed() };
         // SAFETY: `self.pending` is valid; `result` is a fresh out-parameter.
         let state = unsafe { duckdb_execute_pending(self.pending, &raw mut result) };
-        let pending_err = if state == DuckDBSuccess {
-            None
-        } else {
-            self.error()
-        };
         // Destroy the pending handle immediately so Drop does not touch it again.
+        // `duckdb_execute_pending` transfers any pending error into `result`
+        // before returning `DuckDBError`, so we read `duckdb_result_error`
+        // directly instead of touching the moved-from pending handle.
         // SAFETY: `self.pending` is owned by `self` and destroyed once here.
         unsafe { duckdb_destroy_pending(&raw mut self.pending) };
         self.pending = std::ptr::null_mut();
@@ -196,7 +194,6 @@ impl<'stmt> PendingResult<'stmt> {
         }
         // SAFETY: read any result error message before destroying the failed result.
         let message = unsafe { c_str_error_to_owned(duckdb_result_error(&raw mut result)) }
-            .or(pending_err)
             .unwrap_or_else(|| no_error_message("duckdb_execute_pending"));
         // SAFETY: `result` must be destroyed even on failure.
         unsafe { duckdb_destroy_result(&raw mut result) };
@@ -228,19 +225,22 @@ impl core::fmt::Debug for PendingResult<'_> {
     }
 }
 
-impl PreparedStatement<'_> {
+impl<'con> PreparedStatement<'con> {
     /// Starts incremental execution of this prepared statement, returning a
     /// [`PendingResult`] that can be stepped via
     /// [`PendingResult::execute_task`].
     ///
-    /// The returned `PendingResult` borrows `self` (and transitively its
-    /// [`OwnedConnection`][super::OwnedConnection]).
+    /// Like [`execute`][Self::execute] and `execute_streaming` (when the
+    /// `duckdb-1-5` feature is enabled), the returned
+    /// `PendingResult` borrows the underlying connection (`'con`) rather than
+    /// `&self`, so this `PreparedStatement` may be dropped while the pending
+    /// query or its final [`QueryResult`] is still in flight.
     ///
     /// # Errors
     ///
     /// Returns [`ExtensionError`] if `DuckDB` refuses to start pending
     /// execution.
-    pub fn pending(&self) -> Result<PendingResult<'_>, ExtensionError> {
+    pub fn pending(&self) -> Result<PendingResult<'con>, ExtensionError> {
         let mut raw: duckdb_pending_result = std::ptr::null_mut();
         // SAFETY: `self.statement` is valid for this value's lifetime; `raw` is
         // a valid out-pointer.
@@ -250,7 +250,7 @@ impl PreparedStatement<'_> {
         // `DuckDBError`. Wrapping immediately ensures Drop always runs.
         let pending = PendingResult {
             pending: raw,
-            _stmt: PhantomData,
+            _con: PhantomData,
         };
         if state == DuckDBSuccess && !pending.pending.is_null() {
             Ok(pending)

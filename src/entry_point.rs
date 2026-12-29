@@ -152,6 +152,7 @@ use crate::error::ExtensionError;
 mod api_init;
 mod registration;
 
+pub(crate) use registration::registration_database;
 #[cfg(feature = "duckdb-1-5")]
 pub(crate) use registration::{copy_format_scope, record_copy_format};
 pub use registration::{EntryPointOptions, Registration};
@@ -239,16 +240,26 @@ macro_rules! entry_point {
     };
 }
 
-/// Generates the `#[unsafe(no_mangle)] unsafe extern "C"` entry point using the
-/// version-agnostic [`Connection`] facade.
+/// Generates the `#[unsafe(no_mangle)] unsafe extern "C"` **C API v1** entry point
+/// (`<name>_init_c_api`) using the version-agnostic [`Connection`] facade.
 ///
-/// This is the recommended alternative to [`entry_point!`][crate::entry_point!]. The `v2` is
-/// quack-rs's own: this is the second version of *its* entry-point macro, and it is a C API
-/// **v1** entry point like `entry_point!`, not an entry point for `DuckDB`'s separate C API v2
-/// (`duckdb_extension_v2.h`; for that, enable `capi-v2-unstable` and use `v2_entry_point!`). The registration
-/// callback receives a <code>&[Connection]</code> instead of a raw `duckdb_connection`,
-/// giving access to the [`Registrar`][crate::connection::Registrar] trait and to
-/// both the connection and database handles.
+/// This is the recommended alternative to [`entry_point!`][crate::entry_point!].
+/// The registration callback receives a <code>&[Connection]</code> instead of a
+/// raw `duckdb_connection`, giving access to the
+/// [`Registrar`][crate::connection::Registrar] trait and to both the connection
+/// and database handles.
+///
+/// # C API v1 vs C API v2 Naming Note
+///
+/// Despite the `_v2` suffix, `entry_point_v2!` exports a **`DuckDB` C API v1**
+/// entry point (`<name>_init_c_api`, stamped `C_STRUCT`). The `_v2` refers only
+/// to the second generation of `quack-rs`'s own macro (passing `&Connection`
+/// instead of a raw `duckdb_connection`).
+///
+/// For `DuckDB` 2.0's separate **C API v2** (`duckdb_extension_v2.h`,
+/// `<name>_init_c_api_v2`, stamped `C_STRUCT_UNSTABLE`), enable the
+/// `capi-v2-unstable` feature and use `v2_entry_point!` (or
+/// `quack_rs::v2::init_extension_v2`) instead.
 ///
 /// # Arguments
 ///
@@ -513,7 +524,8 @@ where
     }
 }
 
-/// Core entry point helper — sets up a [`Connection`] and calls your registration closure.
+/// Core **C API v1** entry point helper — sets up a [`Connection`] and calls
+/// your registration closure.
 ///
 /// Identical to [`init_extension`] except that the callback receives a
 /// <code>&[Connection]</code> instead of a raw `duckdb_connection`. [`Connection`]
@@ -522,6 +534,14 @@ where
 ///
 /// Prefer this over [`init_extension`] for new extensions. The raw
 /// `duckdb_connection` entry point is retained for backward compatibility.
+///
+/// # C API v1 vs C API v2 Naming Note
+///
+/// Despite the `_v2` suffix, `entry_point::init_extension_v2` is a **`DuckDB`
+/// C API v1** entry point (`<name>_init_c_api`, stamped `C_STRUCT`). For
+/// `DuckDB` 2.0's separate **C API v2** (`<name>_init_c_api_v2`, stamped
+/// `C_STRUCT_UNSTABLE`), enable `capi-v2-unstable` and use
+/// `quack_rs::v2::init_extension_v2` (or `v2_entry_point!`).
 ///
 /// The closure runs in one transaction, so a failed `LOAD` leaves no catalog
 /// entry behind; casts, replacement scans and configuration options are not

@@ -1042,18 +1042,9 @@ impl VectorWriter {
         }
         // SAFETY: `word_idx` is in bounds per caller's contract.
         unsafe { *validity.add(word_idx) &= valid_mask };
-        if !children.is_empty() {
-            let mut null_bits = !valid_mask;
-            let base = word_idx * 64;
-            while null_bits != 0 {
-                let bit = null_bits.trailing_zeros() as usize;
-                let row = base + bit;
-                for target in children {
-                    // SAFETY: every cleared bit lies within capacity per contract.
-                    unsafe { target.clear(row..row + 1) };
-                }
-                null_bits &= null_bits - 1;
-            }
+        for target in children {
+            // SAFETY: every cleared bit lies within capacity per contract.
+            unsafe { target.clear_word(word_idx, valid_mask) };
         }
     }
 

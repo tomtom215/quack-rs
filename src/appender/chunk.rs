@@ -38,6 +38,7 @@ impl Appender {
     /// were in fact kept.
     pub fn append_chunk(&self, chunk: &DataChunk) -> Result<(), AppendError> {
         self.usable()?;
+        self.not_in_row("append_chunk")?;
         if self.column.get() != 0 {
             return Err(append_error(&format!(
                 "append_chunk: a row is in progress ({} value(s) without end_row); finish it \
@@ -47,7 +48,21 @@ impl Appender {
         }
         // SAFETY: self.handle and chunk.as_raw() are valid.
         let state = unsafe { duckdb_append_data_chunk(self.handle, chunk.as_raw()) };
-        self.check(state)?;
+        let result = self.check(state);
+        if result.is_err() {
+            // `BaseAppender::AppendDataChunk` auto-flushes when the threshold
+            // is reached. Discard failed query batches so Drop/subsequent flush
+            // cannot replay them (`HIGH-05`), and clear `buffered` on DuckDB 2.0+
+            // where failed auto-flushes discard buffered rows.
+            #[cfg(feature = "duckdb-1-5")]
+            if self.query_batch {
+                self.discard_failed_batch();
+            }
+            if crate::value::temporal_checks::engine_is_2_0_or_later() {
+                self.buffered.set(0);
+            }
+            return result;
+        }
         let rows = u64::try_from(chunk.size()).unwrap_or(u64::MAX);
         self.buffered.set(self.buffered.get().saturating_add(rows));
         Ok(())

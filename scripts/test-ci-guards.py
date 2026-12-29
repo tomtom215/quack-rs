@@ -72,5 +72,73 @@ class ScaffoldPins(unittest.TestCase):
         self.assertEqual(self.template.read_text(encoding="utf-8"), self.original)
 
 
+class WorkspaceMutantsRunner(unittest.TestCase):
+    def setUp(self):
+        self.mod = runpy.run_path(str(SCRIPTS / "run-workspace-mutants.py"))
+
+    def test_package_features_never_pass_tools_only_feature_to_sdk(self):
+        pkgs = {p.name: p for p in self.mod["PACKAGES"]}
+        self.assertIn("quack-rs", pkgs)
+        self.assertIn("quack-rs-tools", pkgs)
+        sdk_feats = set(pkgs["quack-rs"].features.split(","))
+        tools_feats = set(pkgs["quack-rs-tools"].features.split(","))
+        self.assertNotIn("bundled-test-prebuilt", sdk_feats)
+        self.assertIn("bundled-test-prebuilt", tools_feats)
+
+    def test_partition_files_and_reject_unknown(self):
+        partition = self.mod["partition_files"]
+        parts = partition(["src/lib.rs", "crates/quack-rs-tools/src/lib.rs", "src/abi.rs"])
+        self.assertEqual(parts["quack-rs"], ["src/lib.rs", "src/abi.rs"])
+        self.assertEqual(parts["quack-rs-tools"], ["crates/quack-rs-tools/src/lib.rs"])
+        with self.assertRaises(ValueError):
+            partition(["examples/hello-ext/src/lib.rs"])
+
+    def test_combine_exit_codes_preserves_baseline_and_fatal_failures(self):
+        combine = self.mod["combine_exit_codes"]
+        self.assertEqual(combine([]), 0)
+        self.assertEqual(combine([0, 0]), 0)
+        self.assertEqual(combine([0, 2]), 2)
+        self.assertEqual(combine([3, 0]), 3)
+        self.assertEqual(combine([2, 3]), 2)
+        self.assertEqual(combine([0, 4]), 4)
+        self.assertEqual(combine([2, 4]), 4)
+        self.assertEqual(combine([0, 70]), 70)
+
+    def test_merge_outputs_combines_results_and_guards_missing_json(self):
+        merge = self.mod["merge_outputs"]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pkg1 = root / "p1"
+            pkg2 = root / "p2"
+            pkg1.mkdir()
+            pkg2.mkdir()
+            (pkg1 / "caught.txt").write_text("src/a.rs:1: caught\n", encoding="utf-8")
+            (pkg1 / "missed.txt").write_text("", encoding="utf-8")
+            (pkg1 / "timeout.txt").write_text("", encoding="utf-8")
+            (pkg1 / "unviable.txt").write_text("", encoding="utf-8")
+            (pkg1 / "mutants.json").write_text('[{"file": "src/a.rs"}]', encoding="utf-8")
+
+            (pkg2 / "caught.txt").write_text("crates/quack-rs-tools/src/b.rs:2: caught\n", encoding="utf-8")
+            (pkg2 / "missed.txt").write_text("crates/quack-rs-tools/src/b.rs:3: missed\n", encoding="utf-8")
+            (pkg2 / "timeout.txt").write_text("", encoding="utf-8")
+            (pkg2 / "unviable.txt").write_text("", encoding="utf-8")
+            (pkg2 / "mutants.json").write_text('[{"file": "crates/quack-rs-tools/src/b.rs"}]', encoding="utf-8")
+
+            out = root / "out"
+            merge(out, [("quack-rs", pkg1), ("quack-rs-tools", pkg2)], True)
+            self.assertIn("src/a.rs:1: caught", (out / "mutants.out/caught.txt").read_text(encoding="utf-8"))
+            self.assertIn("b.rs:2: caught", (out / "mutants.out/caught.txt").read_text(encoding="utf-8"))
+            self.assertIn("b.rs:3: missed", (out / "mutants.out/missed.txt").read_text(encoding="utf-8"))
+            self.assertIn("src/a.rs", (out / "mutants.out/mutants.json").read_text(encoding="utf-8"))
+            self.assertIn("b.rs", (out / "mutants.out/mutants.json").read_text(encoding="utf-8"))
+            self.assertTrue((out / "mutants.out/packages/quack-rs/caught.txt").is_file())
+            self.assertTrue((out / "mutants.out/packages/quack-rs-tools/missed.txt").is_file())
+
+            # If one package failed fatally without writing mutants.json, do not emit a partial mutants.json.
+            (pkg2 / "mutants.json").unlink()
+            merge(out, [("quack-rs", pkg1), ("quack-rs-tools", pkg2)], False)
+            self.assertFalse((out / "mutants.out/mutants.json").exists())
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -68,6 +68,7 @@ jobs:
         env:
           TAG: ${{ github.ref_name }}
           PROTECTED: ${{ github.ref_protected }}
+          GITHUB_TOKEN: ${{ github.token }}
         shell: bash
         run: |
           set -euo pipefail

@@ -39,7 +39,7 @@ are not in it; their chapters in the book have examples.
 | `double_it(x)` | SQL Macro (scalar) | `SqlMacro::scalar` |
 | `seq_n(n)` | SQL Macro (table) | `SqlMacro::table` |
 | `make_kv_map(k, v)` | Scalar | `MapVector`, `LogicalType::map()` |
-| `gen_series_v2(n, step:=1)` | Table | `named_param`, `local_init`, `set_max_threads` |
+| `gen_series_v2(n, step:=1)` | Table | `named_param`, `local_init`, `projection_pushdown`, `set_max_threads` |
 | `CAST(DOUBLE AS BIGINT)` | Cast | `implicit_cost`, `extra_info` |
 | `add_interval(iv, micros)` | Scalar | `DuckInterval` read/write |
 | `all_types_echo(...)` | Scalar | All `VectorReader`/`VectorWriter` types, `ValidityBitmap` |
@@ -359,7 +359,7 @@ src/lib.rs
 │   ├── double_it(x)                SqlMacro::scalar("x * 2")
 │   └── seq_n(n)                    SqlMacro::table("SELECT * FROM generate_series(1, n)")
 │
-├── Table: gen_series_v2            named_param("step"), local_init, set_max_threads
+├── Table: gen_series_v2            named_param("step"), local_init, projection_pushdown, set_max_threads
 │   ├── GenSeriesV2Config           FfiBindData for bind-time config
 │   ├── GenSeriesV2State            FfiInitData for scan state
 │   ├── GenSeriesV2Local            FfiLocalInitData for per-thread state

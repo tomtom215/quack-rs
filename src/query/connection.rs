@@ -49,7 +49,7 @@ impl OwnedConnection {
     pub unsafe fn open(db: duckdb_database) -> Result<Self, ExtensionError> {
         let mut con: duckdb_connection = std::ptr::null_mut();
         // SAFETY: `db` is valid per the caller's contract.
-        if unsafe { duckdb_connect(db, &raw mut con) } != DuckDBSuccess {
+        if unsafe { duckdb_connect(db, &raw mut con) } != DuckDBSuccess || con.is_null() {
             return Err(ExtensionError::new("duckdb_connect failed"));
         }
         Ok(Self { con })

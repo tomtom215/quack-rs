@@ -16,9 +16,10 @@
 //! `DuckDB` runs `init` against the same bind data once per execution of a
 //! bound plan, so `init` only ever *borrows* the factory.
 
+use std::cell::UnsafeCell;
 use std::os::raw::c_void;
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicU8, Ordering};
 
 use libduckdb_sys::{
     duckdb_bind_info, duckdb_data_chunk, duckdb_data_chunk_set_size, duckdb_function_info,
@@ -34,6 +35,84 @@ use crate::table::init_data::FfiInitData;
 
 /// Bind data stored by [`typed_bind_trampoline`].
 type Factory<S> = Box<StateFactory<S>>;
+
+/// Lightweight, OS-lock-free exclusive slot for single-threaded table scans
+/// (`set_max_threads(1)`, `PERF-08`).
+///
+/// Uses a single uncontended atomic CAS (`Acquire`/`Release`) to guarantee
+/// cross-thread memory visibility if `DuckDB` hops a single-threaded scan
+/// across worker threads, yields safely if contended, and poisons permanently
+/// if a scan callback panics so torn state is never observed.
+struct ScanSlot<S> {
+    state: AtomicU8,
+    value: UnsafeCell<S>,
+}
+
+const SLOT_FREE: u8 = 0;
+const SLOT_BUSY: u8 = 1;
+const SLOT_POISONED: u8 = 2;
+
+// SAFETY: `ScanSlot` only grants `&mut S` to one thread at a time via
+// `Acquire`/`Release` atomic transitions on `state`, so `S: Send` suffices.
+unsafe impl<S: Send> Sync for ScanSlot<S> {}
+
+struct ScanGuard<'a, S> {
+    slot: &'a ScanSlot<S>,
+}
+
+impl<S> ScanSlot<S> {
+    const fn new(value: S) -> Self {
+        Self {
+            state: AtomicU8::new(SLOT_FREE),
+            value: UnsafeCell::new(value),
+        }
+    }
+
+    #[inline]
+    fn acquire(&self) -> Option<ScanGuard<'_, S>> {
+        loop {
+            match self.state.compare_exchange_weak(
+                SLOT_FREE,
+                SLOT_BUSY,
+                Ordering::Acquire,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return Some(ScanGuard { slot: self }),
+                Err(SLOT_POISONED) => return None,
+                Err(_) => std::thread::yield_now(),
+            }
+        }
+    }
+}
+
+impl<S> core::ops::Deref for ScanGuard<'_, S> {
+    type Target = S;
+    #[inline]
+    fn deref(&self) -> &S {
+        // SAFETY: holding `ScanGuard` guarantees exclusive access.
+        unsafe { &*self.slot.value.get() }
+    }
+}
+
+impl<S> core::ops::DerefMut for ScanGuard<'_, S> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut S {
+        // SAFETY: holding `ScanGuard` guarantees exclusive access.
+        unsafe { &mut *self.slot.value.get() }
+    }
+}
+
+impl<S> Drop for ScanGuard<'_, S> {
+    #[inline]
+    fn drop(&mut self) {
+        let next = if std::thread::panicking() {
+            SLOT_POISONED
+        } else {
+            SLOT_FREE
+        };
+        self.slot.state.store(next, Ordering::Release);
+    }
+}
 
 /// Wires the trampolines and the boxed callbacks into `inner`.
 pub(super) fn wire<S: Send + 'static>(
@@ -199,10 +278,10 @@ unsafe extern "C" fn typed_init_trampoline<S: Send + 'static>(info: duckdb_init_
 
         match factory() {
             Ok(state) => {
-                // SAFETY: `info` is valid; `FfiInitData::set` boxes the state
+                // SAFETY: `info` is valid; `FfiInitData::set` boxes the slot
                 // and registers a drop-on-destroy callback with DuckDB.
-                // `Mutex<S>` is `Send + Sync` for any `S: Send`.
-                unsafe { FfiInitData::<Mutex<S>>::set(info, Mutex::new(state)) };
+                // `ScanSlot<S>` is `Send + Sync` for any `S: Send`.
+                unsafe { FfiInitData::<ScanSlot<S>>::set(info, ScanSlot::new(state)) };
             }
             Err(e) => {
                 init_info.set_error(e.as_str());
@@ -210,8 +289,7 @@ unsafe extern "C" fn typed_init_trampoline<S: Send + 'static>(info: duckdb_init_
             }
         }
 
-        // One scan at a time: the mutex already serialises access to `S`,
-        // and a second worker would only find the state exhausted.
+        // One scan at a time: a second worker would only find the state exhausted.
         init_info.set_max_threads(1);
     }));
 
@@ -250,13 +328,13 @@ unsafe extern "C" fn typed_scan_trampoline<S: Send + 'static>(
         let cbs = unsafe { &*raw.cast::<TypedCallbacks<S>>() };
 
         // SAFETY: init_data was set by `typed_init_trampoline` as a
-        // `Mutex<S>`; only shared references are taken, and the mutex
-        // arbitrates the `&mut S`.
-        let Some(cell) = (unsafe { FfiInitData::<Mutex<S>>::get(info) }) else {
+        // `ScanSlot<S>`; only shared references are taken, and the slot
+        // arbitrates `&mut S` via an uncontended atomic CAS (`PERF-08`).
+        let Some(slot) = (unsafe { FfiInitData::<ScanSlot<S>>::get(info) }) else {
             fail("quack-rs: typed table function missing scan state");
             return;
         };
-        let Ok(mut state) = cell.lock() else {
+        let Some(mut state) = slot.acquire() else {
             // A previous scan call panicked mid-update.
             fail("quack-rs: typed table function scan state poisoned by an earlier panic");
             return;
@@ -284,6 +362,37 @@ mod tests {
     use super::*;
 
     struct DummyState;
+
+    #[test]
+    fn scan_slot_allows_sequential_mutation_and_poisons_on_panic() {
+        let slot = ScanSlot::new(10_i64);
+        {
+            let mut guard = slot.acquire().expect("uncontended acquire");
+            assert_eq!(slot.state.load(Ordering::Acquire), SLOT_BUSY);
+            *guard += 5;
+        }
+        assert_eq!(
+            slot.state.load(Ordering::Acquire),
+            SLOT_FREE,
+            "dropping ScanGuard cleanly must release the slot"
+        );
+        {
+            let guard = slot.acquire().expect("re-acquire after clean drop");
+            assert_eq!(*guard, 15);
+        }
+        let panicked = catch_unwind(AssertUnwindSafe(|| {
+            let mut guard = slot.acquire().expect("acquire before panic");
+            *guard = 99;
+            panic!("boom");
+        }));
+        assert!(panicked.is_err());
+        assert_eq!(
+            slot.state.load(Ordering::Acquire),
+            SLOT_POISONED,
+            "unwinding through ScanGuard must poison the slot"
+        );
+        assert!(slot.acquire().is_none(), "slot must poison on panic");
+    }
 
     #[test]
     fn destroy_extra_null_is_noop() {

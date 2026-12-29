@@ -30,6 +30,7 @@ impl Appender {
     /// [module docs][crate::appender]).
     pub fn flush(&self) -> Result<(), AppendError> {
         self.usable()?;
+        self.not_in_row("flush")?;
         // SAFETY: self.handle is valid.
         let state = unsafe { duckdb_appender_flush(self.handle) };
         let result = self.flushed(state);
@@ -110,12 +111,13 @@ impl Appender {
     /// Useful for recovering after a [`flush`][Self::flush] error without
     /// re-appending the rows that were already committed, and the only way
     /// to make a poisoned appender (see the [module docs][crate::appender])
-    /// usable again. Returns an error if the appender is already closed.
+    /// usable again. Returns an error if the appender is already closed or
+    /// called from inside an [`Appender::row`] closure.
     ///
     /// # Errors
     ///
-    /// Returns an [`AppendError`] if the appender is closed or its state is
-    /// invalid.
+    /// Returns an [`AppendError`] if the appender is closed, called inside
+    /// [`Appender::row`], or its state is invalid.
     #[cfg(feature = "duckdb-1-5")]
     pub fn clear(&self) -> Result<(), AppendError> {
         if self.lifecycle.get() == Lifecycle::Closed {
@@ -123,6 +125,7 @@ impl Appender {
                 "clear: the appender is closed; create a new one to append more rows",
             ));
         }
+        self.not_in_row("clear")?;
         // SAFETY: self.handle is valid.
         let state = unsafe { duckdb_appender_clear(self.handle) };
         self.check(state)?;

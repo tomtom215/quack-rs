@@ -186,6 +186,9 @@ pub struct Appender {
     /// successful operations (`flush`, `clear`, appends) so stale `error_data`
     /// from an earlier recovered error is not reported afterwards.
     has_error: Cell<bool>,
+    /// Whether an [`Appender::row`] closure is currently executing on `self`,
+    /// blocking re-entrant calls to lifecycle or structural methods (`ACID-A5`).
+    in_row: Cell<bool>,
 }
 
 /// Where an [`Appender`] is in its life, as far as quack-rs can tell.
@@ -302,6 +305,7 @@ impl Appender {
             #[cfg(feature = "duckdb-1-5")]
             query_batch: false,
             has_error: Cell::new(false),
+            in_row: Cell::new(false),
         }
     }
 
@@ -315,7 +319,19 @@ impl Appender {
             #[cfg(feature = "duckdb-1-5")]
             query_batch: false,
             has_error: Cell::new(true),
+            in_row: Cell::new(false),
         }
+    }
+
+    /// `Ok` while not inside an active [`Appender::row`] closure (`ACID-A5`).
+    pub(super) fn not_in_row(&self, operation: &str) -> Result<(), AppendError> {
+        if self.in_row.get() {
+            return Err(append_error(&format!(
+                "{operation}: cannot call `{operation}` from inside an `Appender::row` closure \
+                 (ACID-A5)"
+            )));
+        }
+        Ok(())
     }
 
     /// `Ok` while the appender is open; the reason otherwise.

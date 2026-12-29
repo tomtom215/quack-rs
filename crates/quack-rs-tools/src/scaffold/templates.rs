@@ -30,10 +30,15 @@ fn quack_rs_dependency_version() -> String {
 /// been tested with.
 pub(super) const LIBDUCKDB_SYS_RANGE: &str = ">=1.4.4, <1.20100";
 
-/// The newest of quack-rs's `duckdb-1-5*` features a project stamped for
-/// `config` can use, if any: the point of stamping C API v1.5.6, or an exact
-/// `DuckDB` 1.5 release, is to use them.
+/// The newest of quack-rs's versioned features a project configured with
+/// `config` should enable, if any.
 pub(super) fn quack_rs_feature(config: &ScaffoldConfig) -> Option<&'static str> {
+    if config.use_c_api_v2 {
+        return Some("capi-v2-unstable");
+    }
+    if config.use_duckdb_2_0 {
+        return Some("duckdb-2-0");
+    }
     if !super::pins_bindings(config) {
         return None;
     }
@@ -53,32 +58,22 @@ pub(super) fn quack_rs_feature(config: &ScaffoldConfig) -> Option<&'static str> 
     }
 }
 
-pub(super) fn generate_cargo_toml(config: &ScaffoldConfig) -> String {
-    // A C_STRUCT v1.2.0 build only uses the frozen stable prefix of the C API,
-    // so any bindings work. A build that may use the `duckdb-1-5*` features is
-    // only correct against the layout it is stamped for, so its bindings are
-    // pinned: to the exact release for C_STRUCT_UNSTABLE, to the v1.5.6 ones
-    // (the layout DuckDB v1.5.6 and v2.0.0 share) for C_STRUCT v1.5.6.
-    let libduckdb_sys = if super::pins_bindings(config) {
-        super::checks::libduckdb_sys_requirement(&config.target_duckdb_version)
-            .unwrap_or_else(|_| String::from(LIBDUCKDB_SYS_RANGE))
-    } else {
-        String::from(LIBDUCKDB_SYS_RANGE)
-    };
-    let (quack_rs_note, quack_rs_features) = quack_rs_feature(config).map_or_else(
-        || (String::new(), String::new()),
-        |feature| {
-            (
-                format!(
-                    "# `{feature}`: quack-rs's API past the stable prefix of the C extension API,\n\
-                     # which is what this project's stamping (TARGET_DUCKDB_VERSION in the\n\
-                     # Makefile) is for. Without it the project builds for the stable API only.\n"
-                ),
-                format!(", features = [\"{feature}\"]"),
-            )
-        },
-    );
-    let libduckdb_sys_note = if config.use_unstable_c_api {
+fn libduckdb_sys_note(config: &ScaffoldConfig) -> String {
+    let base = if config.use_c_api_v2 {
+        format!(
+            "# Pinned to the bindings for DuckDB {target} (TARGET_DUCKDB_VERSION in the\n\
+             # Makefile): a C API v2 (`C_STRUCT_UNSTABLE`) binary must match the exact\n\
+             # DuckDB release it is stamped for. Change both together; `make release`\n\
+             # refuses a mismatch.\n",
+            target = config.target_duckdb_version
+        )
+    } else if config.use_duckdb_2_0 {
+        format!(
+            "# Pinned to the DuckDB {pin} bindings for `duckdb-2-0` (548-slot C API v1\n\
+             # table). `make release` refuses a mismatch.\n",
+            pin = super::DISTRIBUTION_DUCKDB_VERSION
+        )
+    } else if config.use_unstable_c_api {
         format!(
             "# Pinned to the bindings for DuckDB {target} (TARGET_DUCKDB_VERSION in the\n\
              # Makefile): a C_STRUCT_UNSTABLE binary must be compiled against exactly the\n\
@@ -102,11 +97,37 @@ pub(super) fn generate_cargo_toml(config: &ScaffoldConfig) -> String {
     };
     // Cargo unifies features: with the defaults left on here they would be on
     // for quack-rs's copy of libduckdb-sys as well.
-    let libduckdb_sys_note = libduckdb_sys_note
-        + "# `default-features = false`: the defaults (from 1.20000, an HTTP/TLS client\n\
-           # that downloads libduckdb, and vcpkg / pkg-config probing) are for linking a\n\
-           # whole DuckDB, not for a loadable extension; Cargo unifies features, so\n\
-           # enabling them here would enable them for quack-rs's copy too.\n";
+    base + "# `default-features = false`: the defaults (from 1.20000, an HTTP/TLS client\n\
+            # that downloads libduckdb, and vcpkg / pkg-config probing) are for linking a\n\
+            # whole DuckDB, not for a loadable extension; Cargo unifies features, so\n\
+            # enabling them here would enable them for quack-rs's copy too.\n"
+}
+
+pub(super) fn generate_cargo_toml(config: &ScaffoldConfig) -> String {
+    // A C_STRUCT v1.2.0 build only uses the frozen stable prefix of the C API,
+    // so any bindings work. A build that enables `duckdb-1-5*`, `duckdb-2-0`,
+    // or `capi-v2-unstable` pins `libduckdb-sys` to the exact DuckDB release
+    // whose headers match its layout.
+    let libduckdb_sys = if super::pins_bindings(config) {
+        super::checks::libduckdb_sys_requirement(super::pinned_duckdb_version(config))
+            .unwrap_or_else(|_| String::from(LIBDUCKDB_SYS_RANGE))
+    } else {
+        String::from(LIBDUCKDB_SYS_RANGE)
+    };
+    let (quack_rs_note, quack_rs_features) = quack_rs_feature(config).map_or_else(
+        || (String::new(), String::new()),
+        |feature| {
+            (
+                format!(
+                    "# `{feature}`: quack-rs's API past the stable prefix of the C extension API,\n\
+                     # which is what this project's stamping (TARGET_DUCKDB_VERSION in the\n\
+                     # Makefile) is for. Without it the project builds for the stable API only.\n"
+                ),
+                format!(", features = [\"{feature}\"]"),
+            )
+        },
+    );
+    let libduckdb_sys_note = libduckdb_sys_note(config);
     format!(
         r#"[package]
 name = "{name}"
@@ -172,6 +193,9 @@ strip = true
 }
 
 pub(super) fn generate_lib_rs(config: &ScaffoldConfig) -> String {
+    if config.use_c_api_v2 {
+        return generate_v2_lib_rs(config);
+    }
     format!(
         r#"{description}
 //!
@@ -237,6 +261,54 @@ mod tests {{
     )
 }
 
+/// Generates `src/lib.rs` for an opt-in C Extension API **v2** (`capi-v2-unstable`)
+/// scaffold (`MED-14`).
+fn generate_v2_lib_rs(config: &ScaffoldConfig) -> String {
+    format!(
+        r#"{description}
+//!
+//! A DuckDB C API v2 (`C_STRUCT_UNSTABLE`) extension built with
+//! [quack-rs](https://github.com/tomtom215/quack-rs).
+
+use quack_rs::v2::{{ContextHandle, ExtensionHandle, V2Error}};
+
+/// The extension's name, as DuckDB knows it.
+const EXTENSION: &str = "{name}";
+
+/// Pure-Rust helper tested offline under `cargo test`.
+fn extension_banner() -> String {{
+    format!("{{EXTENSION}} (DuckDB C API v2)")
+}}
+
+/// Initialises the extension through `DuckDB`'s C API v2 entry point.
+fn register(_ext: ExtensionHandle<'_>, ctx: ContextHandle<'_>) -> Result<(), V2Error> {{
+    let _factory = ctx.factory()?;
+    let _banner = extension_banner();
+    Ok(())
+}}
+
+// ---------------------------------------------------------------------------
+// Entry point — exports `<name>_init_c_api_v2` for `C_STRUCT_UNSTABLE`.
+// ---------------------------------------------------------------------------
+
+{entry_point_call}
+
+#[cfg(test)]
+mod tests {{
+    use super::*;
+
+    #[test]
+    fn banner_names_extension() {{
+        assert_eq!(extension_banner(), format!("{{EXTENSION}} (DuckDB C API v2)"));
+    }}
+}}
+"#,
+        description = doc_comment_lines(&config.description),
+        name = config.name,
+        entry_point_call = v2_entry_point_call(&config.name),
+    )
+}
+
 /// The `entry_point!` invocation, laid out as `rustfmt` lays it out: on one
 /// line while its arguments fit in `fn_call_width` (60 columns), otherwise one
 /// argument per line, without a trailing comma.
@@ -246,6 +318,18 @@ fn entry_point_call(name: &str) -> String {
         format!("quack_rs::entry_point!({args});")
     } else {
         format!("quack_rs::entry_point!(\n    {name}_init_c_api,\n    register\n);")
+    }
+}
+
+/// The `v2_entry_point!` invocation, formatted cleanly for `cargo fmt --check`.
+fn v2_entry_point_call(name: &str) -> String {
+    let args = format!("{name}_init_c_api_v2, |ext, ctx| register(ext, ctx)");
+    if args.len() <= 60 {
+        format!("quack_rs::v2_entry_point!({args});")
+    } else {
+        format!(
+            "quack_rs::v2_entry_point!(\n    {name}_init_c_api_v2,\n    |ext, ctx| register(ext, ctx)\n);"
+        )
     }
 }
 
@@ -424,6 +508,24 @@ pub(super) fn generate_wasm_lib() -> String {
 /// Generate expected values by running queries in the `DuckDB` CLI and copying the output.
 pub(super) fn generate_sqllogictest(config: &ScaffoldConfig) -> String {
     let name = &config.name;
+    if config.use_c_api_v2 {
+        return format!(
+            "# name: test/sql/{name}.test\n\
+             # description: test the {name} C API v2 extension\n\
+             # group: [{name}]\n\
+             #\n\
+             # Run with `make test`. Format: https://duckdb.org/docs/stable/dev/sqllogictest/intro\n\
+             \n\
+             # Loads the C API v2 (`C_STRUCT_UNSTABLE`) extension via `<name>_init_c_api_v2`.\n\
+             require {name}\n\
+             \n\
+             query I\n\
+             SELECT 1;\n\
+             ----\n\
+             1\n\
+             ",
+        );
+    }
     format!(
         "# name: test/sql/{name}.test\n\
          # description: test the {name} extension\n\

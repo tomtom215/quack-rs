@@ -9,11 +9,12 @@ license.workspace = true
 repository.workspace = true
 homepage.workspace = true
 documentation = "https://docs.rs/quack-rs-tools"
-readme = "../../README.md"
+readme = "README.md"
 keywords = ["duckdb", "extension", "testing", "scaffold", "cli"]
 categories = ["database", "development-tools::testing", "command-line-utilities"]
 include = [
     "/LICENSE",
+    "/README.md",
     "/src/**",
     "/tests/**",
     "/examples/**",
@@ -55,8 +56,8 @@ duckdb-1-5-4 = ["duckdb-1-5-3", "quack-rs/duckdb-1-5-4"]
 ## Forwards `quack-rs/duckdb-2-0`.
 duckdb-2-0 = ["duckdb-1-5-4", "quack-rs/duckdb-2-0"]
 
-## Forwards `quack-rs/capi-v2-unstable`.
-capi-v2-unstable = ["duckdb-2-0", "quack-rs/capi-v2-unstable"]
+## Forwards `quack-rs/capi-v2-unstable` (additive; does not imply `duckdb-2-0`).
+capi-v2-unstable = ["quack-rs/capi-v2-unstable"]
 
 [dependencies]
 object = { version = "0.41.1", default-features = false, features = ["read_core", "elf", "macho", "pe", "std", "unaligned"] }

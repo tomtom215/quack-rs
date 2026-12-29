@@ -389,10 +389,18 @@ const CHUNK: usize = 64 * 1024;
 ///
 /// # Threads
 ///
-/// A `FileHandle` is [`Send`]: it may be moved to, used on and dropped on
-/// another thread. It is not [`Sync`], so two threads cannot use one at
-/// the same time; share it behind a [`Mutex`](std::sync::Mutex). See the
-/// `unsafe impl Send` below for the reasoning.
+/// A `FileHandle` is neither [`Send`] nor [`Sync`]. `FileSystem::open` goes
+/// through `DuckDB`'s `ClientFileSystem` / `ClientContextFileOpener`, which
+/// borrows the `!Send + !Sync` [`ClientContext`].
+/// Remote or custom VFS handles (such as `httpfs`) can retain that opener and
+/// read connection settings or logging state during `read`, `write`, or `close`,
+/// so moving a handle to another thread while the connection's `ClientContext`
+/// is still usable on the original thread is unsound in general.
+///
+/// ```rust,compile_fail
+/// fn assert_send<T: Send>() {}
+/// assert_send::<quack_rs::file_system::FileHandle<'static>>();
+/// ```
 ///
 /// ```rust,compile_fail
 /// fn assert_sync<T: Sync>() {}
@@ -404,17 +412,24 @@ const CHUNK: usize = 64 * 1024;
 /// A `COPY ... TO` writer opens its file in `global_init`, writes it in
 /// `sink` and closes it in `finalize`, so the handle has to live in the
 /// statement's global state, which is `'static` and shared by every sink
-/// thread. The borrow above cannot express that the state is destroyed while
-/// the statement — and so the connection and database — are still alive, so
-/// end it explicitly, once, and keep the handle in a `Mutex`:
+/// thread. Because `FileHandle` is `!Send`, keeping one in `Send + Sync`
+/// global state requires an explicit wrapper whose `unsafe impl Send` accepts
+/// responsibility that the opened VFS handle will not race with concurrent
+/// mutations on the originating `ClientContext` (serialized under a `Mutex`):
 ///
 /// ```rust,no_run
 /// use std::sync::Mutex;
 /// use quack_rs::copy_function::{CopyFinalizeInfo, CopyGlobalInitInfo};
 /// use quack_rs::file_system::{FileHandle, FileOpenOptions, FileSystem};
 ///
+/// struct SendFileHandle(FileHandle<'static>);
+///
+/// // SAFETY: used only for a file handle serialized under a Mutex across COPY
+/// // callbacks while the originating ClientContext is not concurrently mutated.
+/// unsafe impl Send for SendFileHandle {}
+///
 /// struct Writer {
-///     file: Mutex<Option<FileHandle<'static>>>,
+///     file: Mutex<Option<SendFileHandle>>,
 /// }
 ///
 /// # fn global_init(info: &CopyGlobalInitInfo) -> Result<(), String> {
@@ -431,14 +446,14 @@ const CHUNK: usize = 64 * 1024;
 /// // DuckDB destroys before the statement finishes, while the connection and
 /// // the database it was opened against are still open.
 /// let file: FileHandle<'static> = unsafe { FileHandle::from_raw(file.into_raw()) };
-/// info.set_global_state_typed(Writer { file: Mutex::new(Some(file)) });
+/// info.set_global_state_typed(Writer { file: Mutex::new(Some(SendFileHandle(file))) });
 /// # Ok(())
 /// # }
 ///
 /// # fn finalize(info: &CopyFinalizeInfo) {
 /// // SAFETY: global state was set with `set_global_state_typed::<Writer>`.
 /// if let Some(writer) = unsafe { info.global_state_ref::<Writer>() } {
-///     if let Some(file) = writer.file.lock().unwrap_or_else(|e| e.into_inner()).take() {
+///     if let Some(SendFileHandle(file)) = writer.file.lock().unwrap_or_else(|e| e.into_inner()).take() {
 ///         if let Err(e) = file.sync_and_close() {
 ///             info.set_error(&e.to_string());
 ///         }
@@ -456,23 +471,6 @@ pub struct FileHandle<'fs> {
     handle: duckdb_file_handle,
     _file_system: PhantomData<&'fs ()>,
 }
-
-// SAFETY: a `duckdb_file_handle` is a heap `CFileHandle { ErrorData
-// error_data; unique_ptr<FileHandle> handle; }` (`file_system-c.cpp`,
-// byte-identical in 1.5.6 and 2.0.0), and nothing in it is tied to the thread
-// that created it: `duckdb::FileHandle` holds a reference to the database's
-// file system (one object shared by every connection and thread), the path
-// and the open flags, and a local file's `UnixFileHandle` adds only its file
-// descriptor and a position kept for logging (`local_file_system.cpp`). No
-// call in `file_system-c.cpp` reads thread-local state. Moving a handle to
-// another thread and using or dropping it there is therefore sound.
-// Concurrent use is not — every call writes `error_data` without
-// synchronisation, and `Read`/`Write` move one shared file position — so
-// `Sync` is not implemented. The `'fs` borrow is unaffected: a moved handle
-// still cannot outlive its file system. The live test
-// `a_file_handle_is_used_and_dropped_on_another_thread` opens a file on one
-// thread and writes, reads and drops it on another.
-unsafe impl Send for FileHandle<'_> {}
 
 impl FileHandle<'_> {
     /// Wraps a raw `duckdb_file_handle`, taking ownership.
@@ -560,10 +558,12 @@ impl FileHandle<'_> {
     ///
     /// Returns the structured [`ErrorData`] on read failure, or a
     /// [`DuckDbErrorType::Io`][crate::error_data::DuckDbErrorType::Io] error if
-    /// the file ends before `buf` is filled.
+    /// the file ends before `buf` is filled or if the file system reports more
+    /// bytes read than the buffer length.
     pub fn read_exact(&self, buf: &mut [u8]) -> Result<(), ErrorData> {
         let mut filled = 0;
         while filled < buf.len() {
+            let remaining = buf.len() - filled;
             let read = self.read(&mut buf[filled..])?;
             if read == 0 {
                 return Err(ErrorData::new(
@@ -571,6 +571,14 @@ impl FileHandle<'_> {
                     &format!(
                         "unexpected end of file: wanted {} bytes, got {filled}",
                         buf.len()
+                    ),
+                ));
+            }
+            if read > remaining {
+                return Err(ErrorData::new(
+                    crate::error_data::DuckDbErrorType::Io,
+                    &format!(
+                        "file system read returned {read} bytes for a {remaining}-byte buffer"
                     ),
                 ));
             }
@@ -583,23 +591,77 @@ impl FileHandle<'_> {
     /// added.
     ///
     /// Reads from the current position to end of file, looping over short reads.
-    /// If the buffer fills, a small stack read checks for more data before
-    /// growing it. An error leaves all previously read bytes in the buffer.
+    /// When the handle reports a known remaining size, only that size (capped at
+    /// `MAX_READ_RESERVE`) is reserved up front rather than over-allocating a
+    /// full 64 KiB chunk for small files. If the buffer fills, a small stack
+    /// read checks for more data before growing it fallibly. An error leaves
+    /// all previously read bytes in the buffer.
+    ///
+    /// For untrusted or remote streams, prefer
+    /// [`read_to_end_limit`][Self::read_to_end_limit] to cap memory growth.
     ///
     /// # Errors
     ///
-    /// Returns the structured [`ErrorData`] on read failure.
+    /// Returns the structured [`ErrorData`] on read failure,
+    /// [`DuckDbErrorType::OutOfMemory`][crate::error_data::DuckDbErrorType::OutOfMemory]
+    /// if growing `buf` fails, or
+    /// [`DuckDbErrorType::Io`][crate::error_data::DuckDbErrorType::Io] if the
+    /// file system reports more bytes read than requested.
     pub fn read_to_end(&self, buf: &mut Vec<u8>) -> Result<usize, ErrorData> {
-        // Start from the remaining length when the handle can report it, so the
-        // common case is a single allocation, but never rely on it: a stream may
-        // report no size at all.
-        let remaining = match (self.size(), self.tell()) {
-            (Ok(size), Ok(position)) => size.saturating_sub(position),
-            _ => 0,
-        };
-        reserve_for_read(buf, remaining);
+        self.read_stream(buf, None)
+    }
 
-        append_stream(buf, |bytes| self.read(bytes))
+    /// Appends up to `max_bytes` from the rest of the file to `buf`, returning
+    /// how many bytes were added.
+    ///
+    /// Unlike [`read_to_end`][Self::read_to_end], this refuses files or streams
+    /// that yield more than `max_bytes` bytes (returning
+    /// [`DuckDbErrorType::OutOfRange`][crate::error_data::DuckDbErrorType::OutOfRange])
+    /// without reading past the limit. An error leaves all bytes read up to
+    /// `max_bytes` in `buf`.
+    ///
+    /// # Errors
+    ///
+    /// Returns the structured [`ErrorData`] on read failure,
+    /// [`DuckDbErrorType::OutOfRange`][crate::error_data::DuckDbErrorType::OutOfRange]
+    /// if the file contains more than `max_bytes` remaining bytes,
+    /// [`DuckDbErrorType::OutOfMemory`][crate::error_data::DuckDbErrorType::OutOfMemory]
+    /// if growing `buf` fails, or
+    /// [`DuckDbErrorType::Io`][crate::error_data::DuckDbErrorType::Io] if the
+    /// file system reports more bytes read than requested.
+    pub fn read_to_end_limit(
+        &self,
+        buf: &mut Vec<u8>,
+        max_bytes: usize,
+    ) -> Result<usize, ErrorData> {
+        self.read_stream(buf, Some(max_bytes))
+    }
+
+    fn read_stream(&self, buf: &mut Vec<u8>, limit: Option<usize>) -> Result<usize, ErrorData> {
+        // Start from the remaining length when the handle can report it, so the
+        // common case is a single exact-sized allocation, but never rely on it:
+        // a stream may report no size at all.
+        let remaining = match (self.size(), self.tell()) {
+            (Ok(size), Ok(position)) => Some(size.saturating_sub(position)),
+            _ => None,
+        };
+        reserve_for_read(buf, remaining, limit);
+
+        append_stream_bounded(buf, limit, |bytes| self.read(bytes)).map_err(|err| match err {
+            StreamError::Read(e) => e,
+            StreamError::Oom => ErrorData::new(
+                crate::error_data::DuckDbErrorType::OutOfMemory,
+                "failed to allocate buffer while reading file",
+            ),
+            StreamError::ReadOverflow { got, max } => ErrorData::new(
+                crate::error_data::DuckDbErrorType::Io,
+                &format!("file system read returned {got} bytes for a {max}-byte buffer"),
+            ),
+            StreamError::LimitExceeded { limit } => ErrorData::new(
+                crate::error_data::DuckDbErrorType::OutOfRange,
+                &format!("file exceeded maximum read limit of {limit} bytes"),
+            ),
+        })
     }
 
     /// Writes all of `buf`, or fails.
@@ -612,15 +674,23 @@ impl FileHandle<'_> {
     ///
     /// Returns the structured [`ErrorData`] on write failure, or a
     /// [`DuckDbErrorType::Io`][crate::error_data::DuckDbErrorType::Io] error if
-    /// `DuckDB` stops accepting bytes before the buffer is drained.
+    /// `DuckDB` stops accepting bytes before the buffer is drained or reports
+    /// more bytes written than provided.
     pub fn write_all(&self, buf: &[u8]) -> Result<(), ErrorData> {
         let mut written = 0;
         while written < buf.len() {
+            let remaining = buf.len() - written;
             let n = self.write(&buf[written..])?;
             if n == 0 {
                 return Err(ErrorData::new(
                     crate::error_data::DuckDbErrorType::Io,
                     &format!("write stalled: wanted {} bytes, wrote {written}", buf.len()),
+                ));
+            }
+            if n > remaining {
+                return Err(ErrorData::new(
+                    crate::error_data::DuckDbErrorType::Io,
+                    &format!("file system write reported {n} bytes for a {remaining}-byte buffer"),
                 ));
             }
             written += n;
@@ -797,54 +867,115 @@ impl core::fmt::Debug for FileHandle<'_> {
 /// file reports; past it the buffer grows as data actually arrives.
 const MAX_READ_RESERVE: usize = 256 * 1024 * 1024;
 
-/// Reserves room for a read the file says is `remaining` bytes long.
+/// Failure modes of [`append_stream_bounded`].
+#[derive(Debug, PartialEq, Eq)]
+enum StreamError<E> {
+    Read(E),
+    Oom,
+    ReadOverflow { got: usize, max: usize },
+    LimitExceeded { limit: usize },
+}
+
+/// Reserves room for a read when the remaining length is `remaining` (`Some(n)`
+/// when `size()`/`tell()` succeeded, `None` for unsized streams), bounded by an
+/// optional caller `limit`.
 ///
 /// The size is a hint, not a promise: a remote file system reports whatever
 /// the server's `Content-Length` says, and an infallible `reserve` of an
-/// impossible size aborts the whole process. So the hint is capped at
-/// [`MAX_READ_RESERVE`] and a failed reservation falls back to one chunk.
-fn reserve_for_read(buf: &mut Vec<u8>, remaining: u64) {
-    let hint = usize::try_from(remaining).unwrap_or(usize::MAX);
-    let wanted = hint.clamp(CHUNK, MAX_READ_RESERVE.max(CHUNK));
-    if buf.try_reserve(wanted).is_err() {
-        // Nothing reserved; the read loop grows the buffer one chunk at a time.
-        let _ = buf.try_reserve(CHUNK);
+/// impossible size aborts the whole process. When `remaining` is known and
+/// small, reserve that exact amount instead of rounding up to a 64 KiB `CHUNK`
+/// (`PERF-03`); when `remaining` is `Some(0)`, skip up-front allocation
+/// completely (the 32-byte stack probe checks for EOF).
+fn reserve_for_read(buf: &mut Vec<u8>, remaining: Option<u64>, limit: Option<usize>) {
+    let cap = limit.map_or(MAX_READ_RESERVE, |l| l.min(MAX_READ_RESERVE));
+    if cap == 0 {
+        return;
+    }
+    match remaining {
+        Some(0) => {}
+        Some(rem) => {
+            let hint = usize::try_from(rem).unwrap_or(usize::MAX);
+            let wanted = hint.min(cap);
+            if buf.try_reserve_exact(wanted).is_err() {
+                let _ = buf.try_reserve(CHUNK.min(cap));
+            }
+        }
+        None => {
+            let _ = buf.try_reserve(CHUNK.min(cap));
+        }
     }
 }
 
-fn append_stream<E>(
+fn append_stream_bounded<E>(
     buf: &mut Vec<u8>,
+    limit: Option<usize>,
     mut read_into: impl FnMut(&mut [u8]) -> Result<usize, E>,
-) -> Result<usize, E> {
+) -> Result<usize, StreamError<E>> {
     let start = buf.len();
     loop {
         let filled = buf.len();
+        let read_so_far = filled - start;
+        if let Some(max) = limit {
+            if read_so_far >= max {
+                // Probe one extra byte to distinguish exact-fit EOF from overflow.
+                let mut probe = [0u8; 1];
+                let n = read_into(&mut probe).map_err(StreamError::Read)?;
+                if n == 0 {
+                    return Ok(read_so_far);
+                }
+                if n > probe.len() {
+                    return Err(StreamError::ReadOverflow {
+                        got: n,
+                        max: probe.len(),
+                    });
+                }
+                return Err(StreamError::LimitExceeded { limit: max });
+            }
+        }
+        let allowed = limit.map_or(usize::MAX, |max| max - read_so_far);
         let spare = buf.capacity() - filled;
         if spare == 0 {
             // A reported size is only a hint. Probe without reallocating,
-            // then grow only if the stream really has more data.
-            let mut probe = [0; 32];
-            let n = read_into(&mut probe)?;
+            // then grow fallibly only if the stream really has more data.
+            let mut probe = [0u8; 32];
+            let probe_len = probe.len().min(allowed);
+            let n = read_into(&mut probe[..probe_len]).map_err(StreamError::Read)?;
             if n == 0 {
-                return Ok(filled - start);
+                return Ok(read_so_far);
+            }
+            if n > probe_len {
+                return Err(StreamError::ReadOverflow {
+                    got: n,
+                    max: probe_len,
+                });
+            }
+            let grow = n.max(CHUNK.min(allowed));
+            if buf.try_reserve(grow).is_err() && buf.try_reserve(n).is_err() {
+                return Err(StreamError::Oom);
             }
             buf.extend_from_slice(&probe[..n]);
             continue;
         }
-        buf.resize(filled + spare.min(CHUNK), 0);
+        let step = spare.min(CHUNK).min(allowed);
+        buf.resize(filled + step, 0);
         // Only initialize this window once. A short read leaves the rest
         // ready for the next call, even when the source trickles in bytes.
         let mut offset = filled;
         while offset < buf.len() {
+            let avail = buf.len() - offset;
             match read_into(&mut buf[offset..]) {
                 Ok(0) => {
                     buf.truncate(offset);
                     return Ok(offset - start);
                 }
+                Ok(n) if n > avail => {
+                    buf.truncate(offset);
+                    return Err(StreamError::ReadOverflow { got: n, max: avail });
+                }
                 Ok(n) => offset += n,
                 Err(error) => {
                     buf.truncate(offset);
-                    return Err(error);
+                    return Err(StreamError::Read(error));
                 }
             }
         }
@@ -864,7 +995,7 @@ mod tests {
             let cap = buf.capacity();
             let bytes = vec![42; size];
             let mut source = bytes.as_slice();
-            let n = append_stream(&mut buf, |out| {
+            let n = append_stream_bounded(&mut buf, None, |out| {
                 let len = out.len().min(17);
                 source.read(&mut out[..len])
             })
@@ -883,7 +1014,7 @@ mod tests {
         for capacity in [3, 20] {
             let mut buf = Vec::with_capacity(capacity);
             let mut first = true;
-            let result = append_stream(&mut buf, |out| {
+            let result = append_stream_bounded(&mut buf, None, |out| {
                 if !first {
                     return Err(std::io::ErrorKind::Interrupted);
                 }
@@ -891,28 +1022,96 @@ mod tests {
                 out[..3].copy_from_slice(b"abc");
                 Ok(3)
             });
-            assert_eq!(result, Err(std::io::ErrorKind::Interrupted));
+            assert_eq!(
+                result,
+                Err(StreamError::Read(std::io::ErrorKind::Interrupted))
+            );
             assert_eq!(buf, b"abc");
             assert_eq!(buf.capacity(), capacity);
         }
     }
 
     /// A file reporting an impossible size must not abort the process: the
-    /// up-front reservation is capped, and a refused one is not fatal.
+    /// up-front reservation is capped, and a small known size reserves only
+    /// what is needed rather than a full 64 KiB chunk (`PERF-03`).
     #[test]
-    fn reserve_for_read_caps_and_survives_an_impossible_size() {
+    fn reserve_for_read_caps_and_uses_exact_small_hints() {
         let mut buf = Vec::new();
-        reserve_for_read(&mut buf, u64::MAX);
+        reserve_for_read(&mut buf, Some(u64::MAX), None);
         assert!(buf.capacity() >= CHUNK);
         assert!(buf.capacity() <= MAX_READ_RESERVE * 2, "{}", buf.capacity());
 
+        let mut empty = Vec::new();
+        reserve_for_read(&mut empty, Some(0), None);
+        assert_eq!(empty.capacity(), 0, "empty file reserves zero bytes");
+
         let mut small = Vec::new();
-        reserve_for_read(&mut small, 10);
-        assert!(small.capacity() >= CHUNK, "at least one chunk");
+        reserve_for_read(&mut small, Some(10), None);
+        assert!(small.capacity() >= 10, "reserves at least the small hint");
+        assert!(
+            small.capacity() < CHUNK,
+            "small known file must not allocate a 64 KiB chunk (got {})",
+            small.capacity()
+        );
+
+        let mut unknown = Vec::new();
+        reserve_for_read(&mut unknown, None, None);
+        assert!(
+            unknown.capacity() >= CHUNK,
+            "unknown stream reserves a chunk"
+        );
 
         let mut mid = Vec::new();
-        reserve_for_read(&mut mid, 1024 * 1024);
+        reserve_for_read(&mut mid, Some(1024 * 1024), None);
         assert!(mid.capacity() >= 1024 * 1024, "the hint is used when sane");
+
+        let mut limited = Vec::new();
+        reserve_for_read(&mut limited, Some(1024 * 1024), Some(128));
+        assert!(limited.capacity() >= 128);
+        assert!(limited.capacity() < CHUNK);
+    }
+
+    #[test]
+    fn append_stream_bounded_enforces_limit_and_rejects_vfs_overflow() {
+        use std::io::Read;
+
+        // Exact fit at limit succeeds.
+        let mut buf = Vec::new();
+        let data = b"0123456789";
+        let mut src = data.as_slice();
+        let n = append_stream_bounded(&mut buf, Some(10), |out| src.read(out)).unwrap();
+        assert_eq!(n, 10);
+        assert_eq!(buf, data);
+
+        // One byte over limit fails without appending the extra byte.
+        let mut buf = Vec::new();
+        let mut src = b"0123456789X".as_slice();
+        let err = append_stream_bounded(&mut buf, Some(10), |out| src.read(out)).unwrap_err();
+        assert!(
+            matches!(err, StreamError::LimitExceeded { limit: 10 }),
+            "{err:?}"
+        );
+        assert_eq!(buf, b"0123456789");
+
+        // Zero-byte limit: empty file succeeds, non-empty fails.
+        let mut buf = Vec::new();
+        let mut empty = b"".as_slice();
+        assert!(matches!(
+            append_stream_bounded(&mut buf, Some(0), |out| empty.read(out)),
+            Ok(0)
+        ));
+        let mut one = b"a".as_slice();
+        assert!(matches!(
+            append_stream_bounded(&mut buf, Some(0), |out| one.read(out)),
+            Err(StreamError::LimitExceeded { limit: 0 })
+        ));
+
+        // Buggy custom VFS returning n > buf.len() returns ReadOverflow instead
+        // of panicking or leaving trailing zero bytes (`LOW-04`).
+        let mut buf = Vec::with_capacity(8);
+        let err = append_stream_bounded::<()>(&mut buf, None, |out| Ok(out.len() + 5)).unwrap_err();
+        assert_eq!(err, StreamError::ReadOverflow { got: 13, max: 8 });
+        assert!(buf.is_empty(), "trailing zeros must be truncated on error");
     }
 
     #[test]

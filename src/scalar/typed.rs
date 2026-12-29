@@ -566,6 +566,214 @@ impl ScalarFunctionBuilder {
         )
     }
 
+    /// A zero-allocation `VARCHAR -> VARCHAR` scalar function returning a
+    /// borrowed slice of its input, with SQL NULL propagation (`PERF-02`).
+    ///
+    /// Unlike [`map1_str`][Self::map1_str] with `String`, the closure returns
+    /// `&'a str` directly (for slicing, trimming, prefix/suffix stripping, or
+    /// selecting a static string), performing **zero heap allocations per row**.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `name` is not a valid SQL identifier.
+    ///
+    /// # Example
+    ///
+    /// ```rust,no_run
+    /// use quack_rs::scalar::ScalarFunctionBuilder;
+    ///
+    /// # fn demo(con: libduckdb_sys::duckdb_connection)
+    /// # -> Result<(), quack_rs::error::ExtensionError> {
+    /// // SAFETY: `con` is the connection DuckDB handed the entry point.
+    /// unsafe {
+    ///     ScalarFunctionBuilder::map1_str_ref("trim_ws", |s: &str| s.trim())?.register(con)
+    /// }
+    /// # }
+    /// ```
+    #[cfg_attr(test, mutants::skip)]
+    pub fn map1_str_ref<F>(name: &str, f: F) -> Result<TypedScalarFunctionBuilder, ExtensionError>
+    where
+        F: for<'a> Fn(&'a str) -> &'a str + Send + Sync + 'static,
+    {
+        TypedScalarFunctionBuilder::from_exec(
+            name,
+            &[TypeId::Varchar],
+            TypeId::Varchar,
+            NullHandling::DefaultNullHandling,
+            Box::new(move |chunk, writer| {
+                // SAFETY: one VARCHAR parameter was declared, so column 0 exists.
+                let a = unsafe { chunk.reader(0) };
+                let n = chunk.size();
+                if a.all_valid() {
+                    for row in 0..n {
+                        // SAFETY: column 0 is VARCHAR and every row is valid.
+                        let out = f(unsafe { a.read_str(row) });
+                        // SAFETY: result vector was declared VARCHAR and `row < n`.
+                        unsafe { writer.write_varchar(row, out) };
+                    }
+                } else {
+                    for row in 0..n {
+                        // SAFETY: `row < n`.
+                        if unsafe { a.is_valid(row) } {
+                            // SAFETY: column 0 is VARCHAR and row is valid.
+                            let out = f(unsafe { a.read_str(row) });
+                            // SAFETY: result vector was declared VARCHAR and `row < n`.
+                            unsafe { writer.write_varchar(row, out) };
+                        } else {
+                            // SAFETY: `row < n`.
+                            unsafe { writer.set_null(row) };
+                        }
+                    }
+                }
+                Ok(())
+            }),
+        )
+    }
+
+    /// A `VARCHAR -> VARCHAR` scalar function returning `Cow<'_, str>`, with
+    /// SQL NULL propagation (`PERF-02`).
+    ///
+    /// Rows that can return a slice unchanged (`Cow::Borrowed`) perform **zero
+    /// heap allocations**, while rows that need transformation can return
+    /// `Cow::Owned(String)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `name` is not a valid SQL identifier.
+    ///
+    /// # Example
+    ///
+    /// ```rust,no_run
+    /// use std::borrow::Cow;
+    /// use quack_rs::scalar::ScalarFunctionBuilder;
+    ///
+    /// # fn demo(con: libduckdb_sys::duckdb_connection)
+    /// # -> Result<(), quack_rs::error::ExtensionError> {
+    /// // SAFETY: `con` is the connection DuckDB handed the entry point.
+    /// unsafe {
+    ///     ScalarFunctionBuilder::map1_str_cow("normalize_ascii", |s: &str| {
+    ///         if s.bytes().all(|b| !b.is_ascii_uppercase()) {
+    ///             Cow::Borrowed(s)
+    ///         } else {
+    ///             Cow::Owned(s.to_ascii_lowercase())
+    ///         }
+    ///     })?
+    ///     .register(con)
+    /// }
+    /// # }
+    /// ```
+    #[cfg_attr(test, mutants::skip)]
+    pub fn map1_str_cow<F>(name: &str, f: F) -> Result<TypedScalarFunctionBuilder, ExtensionError>
+    where
+        F: for<'a> Fn(&'a str) -> std::borrow::Cow<'a, str> + Send + Sync + 'static,
+    {
+        TypedScalarFunctionBuilder::from_exec(
+            name,
+            &[TypeId::Varchar],
+            TypeId::Varchar,
+            NullHandling::DefaultNullHandling,
+            Box::new(move |chunk, writer| {
+                // SAFETY: one VARCHAR parameter was declared, so column 0 exists.
+                let a = unsafe { chunk.reader(0) };
+                let n = chunk.size();
+                if a.all_valid() {
+                    for row in 0..n {
+                        // SAFETY: column 0 is VARCHAR and every row is valid.
+                        let out = f(unsafe { a.read_str(row) });
+                        // SAFETY: result vector was declared VARCHAR and `row < n`.
+                        unsafe { writer.write_varchar(row, &out) };
+                    }
+                } else {
+                    for row in 0..n {
+                        // SAFETY: `row < n`.
+                        if unsafe { a.is_valid(row) } {
+                            // SAFETY: column 0 is VARCHAR and row is valid.
+                            let out = f(unsafe { a.read_str(row) });
+                            // SAFETY: result vector was declared VARCHAR and `row < n`.
+                            unsafe { writer.write_varchar(row, &out) };
+                        } else {
+                            // SAFETY: `row < n`.
+                            unsafe { writer.set_null(row) };
+                        }
+                    }
+                }
+                Ok(())
+            }),
+        )
+    }
+
+    /// A `VARCHAR -> VARCHAR` scalar function that writes each row's output
+    /// into a chunk-reused scratch `String` buffer, with SQL NULL propagation
+    /// (`PERF-02`).
+    ///
+    /// The scratch buffer is cleared before every row and reused across all
+    /// rows of the chunk, avoiding per-row heap allocations even when every
+    /// row builds a new string (e.g., uppercasing or formatting).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `name` is not a valid SQL identifier.
+    ///
+    /// # Example
+    ///
+    /// ```rust,no_run
+    /// use quack_rs::scalar::ScalarFunctionBuilder;
+    ///
+    /// # fn demo(con: libduckdb_sys::duckdb_connection)
+    /// # -> Result<(), quack_rs::error::ExtensionError> {
+    /// // SAFETY: `con` is the connection DuckDB handed the entry point.
+    /// unsafe {
+    ///     ScalarFunctionBuilder::map1_str_into("shout_fast", |s: &str, out: &mut String| {
+    ///         out.push_str(s);
+    ///         out.make_ascii_uppercase();
+    ///     })?
+    ///     .register(con)
+    /// }
+    /// # }
+    /// ```
+    #[cfg_attr(test, mutants::skip)]
+    pub fn map1_str_into<F>(name: &str, f: F) -> Result<TypedScalarFunctionBuilder, ExtensionError>
+    where
+        F: Fn(&str, &mut String) + Send + Sync + 'static,
+    {
+        TypedScalarFunctionBuilder::from_exec(
+            name,
+            &[TypeId::Varchar],
+            TypeId::Varchar,
+            NullHandling::DefaultNullHandling,
+            Box::new(move |chunk, writer| {
+                // SAFETY: one VARCHAR parameter was declared, so column 0 exists.
+                let a = unsafe { chunk.reader(0) };
+                let n = chunk.size();
+                let mut buf = String::new();
+                if a.all_valid() {
+                    for row in 0..n {
+                        buf.clear();
+                        // SAFETY: column 0 is VARCHAR and every row is valid.
+                        f(unsafe { a.read_str(row) }, &mut buf);
+                        // SAFETY: result vector was declared VARCHAR and `row < n`.
+                        unsafe { writer.write_varchar(row, &buf) };
+                    }
+                } else {
+                    for row in 0..n {
+                        // SAFETY: `row < n`.
+                        if unsafe { a.is_valid(row) } {
+                            buf.clear();
+                            // SAFETY: column 0 is VARCHAR and row is valid.
+                            f(unsafe { a.read_str(row) }, &mut buf);
+                            // SAFETY: result vector was declared VARCHAR and `row < n`.
+                            unsafe { writer.write_varchar(row, &buf) };
+                        } else {
+                            // SAFETY: `row < n`.
+                            unsafe { writer.set_null(row) };
+                        }
+                    }
+                }
+                Ok(())
+            }),
+        )
+    }
+
     /// A two-`VARCHAR` scalar function from a safe closure, with SQL NULL
     /// propagation.
     ///
@@ -614,58 +822,6 @@ impl ScalarFunctionBuilder {
                             unsafe { R::write(writer, row, value) };
                         } else {
                             // SAFETY: `row` is within the output vector.
-                            unsafe { writer.set_null(row) };
-                        }
-                    }
-                }
-                Ok(())
-            }),
-        )
-    }
-
-    /// A `VARCHAR -> VARCHAR` scalar function that reuses a single output
-    /// scratch buffer across all rows of a chunk (zero per-row heap allocation,
-    /// `P1`), with SQL NULL propagation.
-    ///
-    /// For each non-NULL row, `buf` is cleared before invoking `f(input, &mut buf)`,
-    /// and its contents are written straight to the output `VARCHAR` vector.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if `name` is not a valid SQL identifier.
-    pub fn map1_str_into<F>(name: &str, f: F) -> Result<TypedScalarFunctionBuilder, ExtensionError>
-    where
-        F: for<'a, 'b> Fn(&'a str, &'b mut String) + Send + Sync + 'static,
-    {
-        TypedScalarFunctionBuilder::from_exec(
-            name,
-            &[TypeId::Varchar],
-            TypeId::Varchar,
-            NullHandling::DefaultNullHandling,
-            Box::new(move |chunk, writer| {
-                // SAFETY: one VARCHAR parameter was declared.
-                let a = unsafe { chunk.reader(0) };
-                let n = chunk.size();
-                let mut buf = String::new();
-                if a.all_valid() {
-                    for row in 0..n {
-                        buf.clear();
-                        // SAFETY: column 0 is VARCHAR and every row is valid.
-                        f(unsafe { a.read_str(row) }, &mut buf);
-                        // SAFETY: result column is VARCHAR and `row < n`.
-                        unsafe { writer.write_varchar(row, &buf) };
-                    }
-                } else {
-                    for row in 0..n {
-                        // SAFETY: `row < n`.
-                        if unsafe { a.is_valid(row) } {
-                            buf.clear();
-                            // SAFETY: column 0 is VARCHAR and row is valid.
-                            f(unsafe { a.read_str(row) }, &mut buf);
-                            // SAFETY: result column is VARCHAR and `row < n`.
-                            unsafe { writer.write_varchar(row, &buf) };
-                        } else {
-                            // SAFETY: `row < n`.
                             unsafe { writer.set_null(row) };
                         }
                     }

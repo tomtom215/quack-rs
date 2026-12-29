@@ -288,6 +288,7 @@ struct GsV2GlobalState {
     next_offset: i64,
     total: i64,
     step: i64,
+    projected_cols: Vec<usize>,
 }
 
 struct GsV2LocalState {
@@ -336,10 +337,17 @@ quack_rs::table_init_callback!(gs_v2_init, |info| {
     let bind_data = unsafe { FfiBindData::<GsV2BindData>::get_from_init(info) };
     let (total, step) = bind_data.map_or((0, 1), |d| (d.total, d.step));
 
-    // Demonstrate InitInfo: set_max_threads
+    // Demonstrate InitInfo: set_max_threads + projection pushdown
     // SAFETY: as above.
     let init_info = unsafe { InitInfo::new(info) };
     init_info.set_max_threads(1);
+    let col_count = init_info.projected_column_count();
+    let mut projected_cols = Vec::with_capacity(col_count);
+    for proj_idx in 0..col_count {
+        if let Some(col_idx) = init_info.projected_column_index(proj_idx) {
+            projected_cols.push(col_idx);
+        }
+    }
 
     // SAFETY: as above.
     unsafe {
@@ -347,6 +355,7 @@ quack_rs::table_init_callback!(gs_v2_init, |info| {
             next_offset: 0,
             total,
             step,
+            projected_cols,
         });
     }
 });
@@ -387,22 +396,26 @@ quack_rs::table_scan_callback!(gs_v2_scan, |info, output| {
     let start = global.next_offset;
     let step = global.step;
 
-    // Every value first: `start + i` stays below `total` (an i64), but the
-    // product can leave BIGINT, which is an error, not a wrapped number.
-    let mut values = Vec::with_capacity(batch_size);
-    for i in 0..batch_size as i64 {
-        let Some(value) = gs_v2_value(start + i, step) else {
-            // SAFETY: `info` is this scan's function info.
-            let function_info = unsafe { FunctionInfo::new(info) };
-            function_info.set_error(&format!(
-                "gen_series_v2: value {} * step {step} is out of range for BIGINT",
-                start + i
-            ));
-            // SAFETY: `output` is valid for this call.
-            unsafe { chunk.set_size(0) };
-            return;
-        };
-        values.push(value);
+    // Only compute column 0 (`value`) when DuckDB projected it.
+    let need_value = global.projected_cols.contains(&0);
+    let mut values = Vec::with_capacity(if need_value { batch_size } else { 0 });
+    if need_value {
+        // Every value first: `start + i` stays below `total` (an i64), but the
+        // product can leave BIGINT, which is an error, not a wrapped number.
+        for i in 0..batch_size as i64 {
+            let Some(value) = gs_v2_value(start + i, step) else {
+                // SAFETY: `info` is this scan's function info.
+                let function_info = unsafe { FunctionInfo::new(info) };
+                function_info.set_error(&format!(
+                    "gen_series_v2: value {} * step {step} is out of range for BIGINT",
+                    start + i
+                ));
+                // SAFETY: `output` is valid for this call.
+                unsafe { chunk.set_size(0) };
+                return;
+            };
+            values.push(value);
+        }
     }
     global.next_offset += batch_size as i64;
 
@@ -415,14 +428,28 @@ quack_rs::table_scan_callback!(gs_v2_scan, |info, output| {
         local.emitted += batch_size as i64;
     }
 
-    // SAFETY: the bind callback declared two BIGINT columns, and every row
-    // index is below the vector size.
+    // Write only the columns DuckDB requested in its projection order.
+    // Queries like `SELECT COUNT(*)` pass a sentinel index (e.g., row-id)
+    // outside `0..=1`; skip those and only report `chunk.set_size(batch_size)`.
+    // SAFETY: every projected column index `0` or `1` corresponds to a BIGINT
+    // output vector at `out_col`, and every row index is below `vector_size`.
     unsafe {
-        let mut writer0 = chunk.writer(0);
-        let mut writer1 = chunk.writer(1);
-        for (i, value) in values.into_iter().enumerate() {
-            writer0.write_i64(i, value);
-            writer1.write_i64(i, step);
+        for (out_col, &declared_col) in global.projected_cols.iter().enumerate() {
+            match declared_col {
+                0 => {
+                    let mut writer = chunk.writer(out_col);
+                    for (i, &value) in values.iter().enumerate() {
+                        writer.write_i64(i, value);
+                    }
+                }
+                1 => {
+                    let mut writer = chunk.writer(out_col);
+                    for i in 0..batch_size {
+                        writer.write_i64(i, step);
+                    }
+                }
+                _ => {}
+            }
         }
         chunk.set_size(batch_size);
     }
@@ -632,9 +659,10 @@ unsafe extern "C" fn make_kv_map_scalar(
     // Reserve space in the MAP child vector for row_count entries (1 per row)
     unsafe { MapVector::reserve(output, row_count) };
 
-    // Get the key and value child vectors
+    // Get the key and value child vectors, plus an output writer for NULL propagation
     let keys_vec = unsafe { MapVector::keys(output) };
     let vals_vec = unsafe { MapVector::values(output) };
+    let mut output_writer = unsafe { VectorWriter::from_vector(output) };
     let mut key_writer = unsafe { VectorWriter::from_vector(keys_vec) };
     let mut val_writer = unsafe { VectorWriter::from_vector(vals_vec) };
 
@@ -643,8 +671,11 @@ unsafe extern "C" fn make_kv_map_scalar(
         let key_valid = unsafe { key_reader.is_valid(row) };
         let val_valid = unsafe { val_reader.is_valid(row) };
         if !key_valid || !val_valid {
-            // Empty map for NULL inputs
-            unsafe { MapVector::set_entry(output, row, entry_offset, 0) };
+            // Propagate SQL NULL for NULL inputs under DefaultNullHandling.
+            unsafe {
+                MapVector::set_entry(output, row, entry_offset, 0);
+                output_writer.set_null(row);
+            }
             continue;
         }
         let k = unsafe { key_reader.read_str(row) };
@@ -956,11 +987,12 @@ unsafe fn register_all(con: &Connection) -> Result<(), ExtensionError> {
                 .scan(gs_scan),
         )?;
 
-        // ── Table function v2: gen_series_v2 (named_param, local_init, InitInfo)
+        // ── Table function v2: gen_series_v2 (named_param, local_init, projection_pushdown, InitInfo)
         con.register_table(
             TableFunctionBuilder::new("gen_series_v2")
                 .param(TypeId::BigInt)
                 .named_param("step", TypeId::BigInt)
+                .projection_pushdown(true)
                 .bind(gs_v2_bind)
                 .init(gs_v2_init)
                 .local_init(gs_v2_local_init)

@@ -151,7 +151,7 @@ exclude_globs = [
 #
 # The entries below are equivalent in the same sense, or (the last) FFI-bound:
 #
-# - `yaml_quoted`'s `'\r'` arm (src/scaffold/escape.rs). With the arm deleted a
+# - `yaml_quoted`'s `'\r'` arm (crates/quack-rs-tools/src/scaffold/escape.rs). With the arm deleted a
 #   carriage return falls through to the `\u000d` escape, which decodes to the
 #   same character. The only input that could show the difference in the
 #   output is a carriage return, and none reaches the function:
@@ -209,12 +209,12 @@ exclude_re = [
     # duckdb_get_type_id; Value::map count check needs a LogicalType (only
     # duckdb_create_*_type makes one) and Values to count. Covered end to end
     # in tests/ffi_roundtrip.rs and tests/ffi_roundtrip/value_nested.rs.
-    "src/value/composite.rs:.*Value::(struct_value|checked_container|map)( |$)",
+    "src/value/composite.rs:.*Value::(struct_value|checked_container|map|validate_composite_item)( |$)",
     # info.rs: only BindInfo::set_error sets the flag, and it calls
     # duckdb_bind_set_error. The with-true mutant is killed by a unit test;
     # the with-false one by tests/ffi_roundtrip/table_cast.rs.
     "src/table/info.rs:.*replace BindInfo::error_reported -> bool with false",
-    # render_guard.rs: Value::renderable and its two helpers read the value's
+    # render_guard.rs: Value::renderable and its helpers read the value's
     # type, payload and children through duckdb_get_* calls. Its pure type
     # predicates stay in the gate. Checked end to end against
     # tests/ffi_roundtrip with a real libduckdb 1.5.5: in the fourth audit,
@@ -222,7 +222,7 @@ exclude_re = [
     # as the guard exists to prevent, the rest by value_temporal.rs and
     # value_nested.rs assertions; in the fifth (AUDIT.md 10.8), after the
     # guard became an allow-list, all 17 of this pattern's mutants caught.
-    "src/value/render_guard.rs:.*Value::(renderable|temporal_payload_in_range|type_contains_unchecked_payload)( |$)",
+    "src/value/render_guard.rs:.*Value::(renderable|renderable_at|struct_child_count_raw|temporal_payload_in_range|type_contains_unchecked_payload)( |$)",
     # construct.rs: LogicalType::try_new compares the type id DuckDB created
     # with the one asked for, which needs duckdb_create_logical_type; with the
     # comparison inverted, every type creation fails end to end.
@@ -286,4 +286,10 @@ exclude_re = [
     # Equivalent: no live allocation can have length == isize::MAX; > vs < and
     # == stay in the gate and are killed by excessive_length_yields_empty_safely.
     "v2/str.rs:.*replace > with >= in v2_str_as_bytes",
+    # Thin 1-line OS process argv/stdout wrappers for the CLI binaries; all logic
+    # lives in `run_with` and `dump_fields_to`, which stay in the mutation gate
+    # and are also exercised end-to-end by tests/{append_metadata,quack_scaffold}_cli.rs.
+    "crates/quack-rs-tools/src/bin/quack_scaffold/main.rs:.*replace (main|run)( |->)",
+    "crates/quack-rs-tools/src/append_metadata/mod.rs:.*replace run ->",
+    "crates/quack-rs-tools/src/append_metadata/footer.rs:.*replace dump_fields with",
 ]

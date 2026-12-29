@@ -150,19 +150,19 @@ impl DbConfig {
         // pointers into its own static tables (no allocation, no free needed).
         let state = unsafe { duckdb_get_config_flag(index, &raw mut name_ptr, &raw mut desc_ptr) };
 
-        if state != DuckDBSuccess {
+        if state != DuckDBSuccess || name_ptr.is_null() || desc_ptr.is_null() {
             return Err(ExtensionError::new(format!(
                 "duckdb_get_config_flag({index}) failed"
             )));
         }
 
-        // SAFETY: DuckDB sets these pointers to valid NUL-terminated strings when
-        // the call succeeds.
+        // SAFETY: DuckDB sets these pointers to valid non-null NUL-terminated
+        // strings when the call succeeds (null checked above).
         let name = unsafe { CStr::from_ptr(name_ptr) }
             .to_string_lossy()
             .into_owned();
-        // SAFETY: DuckDB returned this pointer for an in-range flag index, and it
-        // points at a NUL-terminated string DuckDB owns.
+        // SAFETY: DuckDB returned this non-null pointer for an in-range flag
+        // index, and it points at a NUL-terminated string DuckDB owns.
         let desc = unsafe { CStr::from_ptr(desc_ptr) }
             .to_string_lossy()
             .into_owned();

@@ -75,33 +75,55 @@ newest version, with the default features on and without `loadable-extension`.
 
 Upgrading an extension from quack-rs 0.16? 0.18 has breaking changes; see
 [Upgrading from 0.16 to 0.18](upgrading-0-18.md) for what to change. From 0.18 or 0.19,
-see [Upgrading from 0.18 to 0.20](upgrading-0-20.md).
+see [Upgrading from 0.18 to 0.20](upgrading-0-20.md). From 0.20 or 0.21 to 0.22, see
+[Upgrading from 0.20 to 0.22](upgrading-0-22.md).
 
 ---
 
 ## Cargo features
 
-The default build uses only the C API's stable prefix and works with every DuckDB
+The default `quack-rs` build uses only the C API's stable prefix and works with every DuckDB
 release in the `>=1.4.4, <1.20100` range. Each feature below unlocks more API and raises
 the `libduckdb-sys` version Cargo must resolve. The floors are the ones in the feature
-documentation in quack-rs's `Cargo.toml`.
+documentation in `Cargo.toml`.
+
+### `quack-rs` (SDK crate)
 
 | Feature | Requires | Enables |
 |---------|----------|---------|
 | `duckdb-1-5` | `libduckdb-sys >= 1.10500.0` (DuckDB 1.5.0+) | Scalar bind/init callbacks, [config options](../duckdb-1-5/config-options.md), [copy functions](../functions/copy-functions.md), [catalog and client context](../duckdb-1-5/catalog.md), structured errors, bound expressions, the virtual file system, selection vectors and [vector operations](../duckdb-1-5/vector-ops.md), the instance cache, and more |
-| `duckdb-1-5-3` | `libduckdb-sys >= 1.10503.0` (DuckDB 1.5.3) | `TypeId::Variant` and `TypeId::Geometry`. Implies `duckdb-1-5` |
+| `duckdb-1-5-3` | `libduckdb-sys >= 1.10503.0` (DuckDB 1.5.3+) | `TypeId::Variant` and `TypeId::Geometry`. Implies `duckdb-1-5` |
 | `duckdb-1-5-4` | `libduckdb-sys >= 1.10504.0`; a DuckDB 1.5.0+ engine at run time | The [Arrow interop](../duckdb-1-5/arrow.md) bridge. Implies `duckdb-1-5-3` |
-| `bundled-test` | No floor beyond the crate's own range | `testing::InMemoryDb` for `cargo test`, by compiling DuckDB from C++ source (the `duckdb` crate's `bundled` feature) |
+| `duckdb-2-0` | `libduckdb-sys >= 1.20000.0` (DuckDB 2.0.0+) | DuckDB 2.0 C API v1 additions (548-slot table, `duckdb_get_table_names` / `parse_table_names`, `TypeId::TimestampTzNs`, DuckDB 2.0 interval comparison). Implies `duckdb-1-5-4` |
+| `capi-v2-unstable` | Self-contained (`>=1.4.4, <1.20100`); DuckDB 2.0.1+ at run time | Opt-in C Extension API **v2** (`quack_rs::v2`, `v2_entry_point!`, `C_STRUCT_UNSTABLE`). Truly additive: does not imply `duckdb-2-0` or change v1 ABI defaults |
+
+The DuckDB v1 version features are cumulative: `duckdb-2-0` turns on `duckdb-1-5-4`, which
+turns on `duckdb-1-5-3` and `duckdb-1-5`. There is no `duckdb-1-5-5` or `duckdb-1-5-6`
+feature, because neither release adds C API functions. Enabling a version feature against an
+older `libduckdb-sys` is a compile error, by design.
+
+> **Workspace feature unification:** Cargo unifies enabled features across every member of
+> a Cargo workspace. Enabling `duckdb-1-5*` or `duckdb-2-0` in one workspace member lifts
+> `abi::uses_unstable_api()`, `abi::default_api_version()`, and `abi::min_required_slots()`
+> for sibling v1 extension crates in the same workspace. Pass
+> `EntryPointOptions::api_version("v1.2.0")` per entry point — or place extensions targeting
+> older DuckDB hosts in separate workspaces — if you need distinct ABI floors in one repo.
+> (`capi-v2-unstable` is decoupled from `duckdb-2-0` and never affects sibling v1 crates.)
+
+### `quack-rs-tools` (companion tooling & testing crate)
+
+Since `quack-rs` 0.21.0, the live-DuckDB test features (`bundled-test` and
+`bundled-test-prebuilt`) live on **`quack-rs-tools`**, not `quack-rs`:
+
+| Feature | Requires | Enables |
+|---------|----------|---------|
+| `bundled-test` | No floor beyond the crate's own range | `quack_rs_tools::testing::InMemoryDb` for `cargo test`, by compiling DuckDB from C++ source (the `duckdb` crate's `bundled` feature) |
 | `bundled-test-prebuilt` | `libduckdb-sys >= 1.10503` to find the header directory by itself; older versions need `DUCKDB_INCLUDE_DIR`. The headers must include `duckdb_extension.h` or `duckdb.hpp` | The same as `bundled-test`, but links a prebuilt libduckdb (set `DUCKDB_DOWNLOAD_LIB=1` or `DUCKDB_LIB_DIR`; a 1.x `libduckdb-<platform>.zip` or a 2.0 `duckdb-shared-libs-<platform>.tar.gz`, extracted) |
+| `duckdb-1-5` … `duckdb-2-0`, `capi-v2-unstable` | Same as `quack-rs` | Forwards the matching feature to `quack-rs` and enables feature-gated mock helpers (`MockRegistrar` copy/config methods) |
 
-The DuckDB version features are cumulative: `duckdb-1-5-4` turns on the other two. There
-is no `duckdb-1-5-5` or `duckdb-1-5-6` feature, because neither release adds C API
-functions. Enabling a version feature against an older `libduckdb-sys` is a compile error,
-by design.
-
-Use the test features only under `[dev-dependencies]`; see
-[Development dependencies](#development-dependencies) below. If both are enabled, the
-source build (`bundled-test`) wins.
+Use `quack-rs-tools` and its test features only under `[dev-dependencies]`; see
+[Development dependencies](#development-dependencies) below. If both `bundled-test` and
+`bundled-test-prebuilt` are enabled, the source build (`bundled-test`) wins.
 
 ---
 

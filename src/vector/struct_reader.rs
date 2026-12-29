@@ -36,12 +36,16 @@ use crate::vector::VectorReader;
 /// direct typed reads without repeated `duckdb_struct_vector_get_child` calls.
 #[derive(Debug)]
 pub struct StructReader {
-    vector: duckdb_vector,
+    validity: *const u64,
     fields: Vec<VectorReader>,
+    children: Vec<duckdb_vector>,
 }
 
 impl StructReader {
     /// Creates a new `StructReader` for a STRUCT vector with `field_count` fields.
+    ///
+    /// Caches the parent STRUCT validity bitmap pointer and all child vector
+    /// handles/readers once at construction (`PERF-05`).
     ///
     /// # Safety
     ///
@@ -50,12 +54,26 @@ impl StructReader {
     /// - `row_count` must match the number of rows in the parent chunk.
     /// - The vector must remain valid for the lifetime of this reader.
     pub unsafe fn new(vector: duckdb_vector, field_count: usize, row_count: usize) -> Self {
+        let validity = if vector.is_null() {
+            core::ptr::null()
+        } else {
+            // SAFETY: `vector` is a valid flat STRUCT vector per caller's contract.
+            unsafe { libduckdb_sys::duckdb_vector_get_validity(vector) }.cast_const()
+        };
         let mut fields = Vec::with_capacity(field_count);
+        let mut children = Vec::with_capacity(field_count);
         for idx in 0..field_count {
             // SAFETY: caller guarantees vector is valid STRUCT with field_count fields.
-            fields.push(unsafe { StructVector::field_reader(vector, idx, row_count) });
+            let child = unsafe { StructVector::get_child(vector, idx) };
+            children.push(child);
+            // SAFETY: `child` is a valid child vector with `row_count` rows.
+            fields.push(unsafe { VectorReader::from_vector(child, row_count) });
         }
-        Self { vector, fields }
+        Self {
+            validity,
+            fields,
+            children,
+        }
     }
 
     /// Returns the number of fields in this struct reader.
@@ -84,6 +102,10 @@ impl StructReader {
     /// [`ListVector::get_entry`][crate::vector::complex::ListVector::get_entry] or
     /// [`ListVector::child_reader`][crate::vector::complex::ListVector::child_reader].
     ///
+    /// # Panics
+    ///
+    /// Panics if `field_idx >= field_count`.
+    ///
     /// # Safety
     ///
     /// - `field_idx` must be a valid field index (0 ≤ `field_idx` < `field_count`).
@@ -92,15 +114,12 @@ impl StructReader {
     #[must_use]
     #[inline]
     pub unsafe fn child_vector(&self, field_idx: usize) -> duckdb_vector {
-        // SAFETY: `StructVector::get_child` needs a live STRUCT vector and a field
-        // index below its field count. `new`'s contract makes `self.vector` a valid
-        // STRUCT vector with `field_count` fields for this reader's lifetime, and
-        // this function's `# Safety` clause requires `field_idx < field_count`.
-        unsafe { StructVector::get_child(self.vector, field_idx) }
+        self.children[field_idx]
     }
 
     /// Returns `true` if the STRUCT value itself at `row` is not NULL
-    /// (checking the parent STRUCT vector's validity bitmap).
+    /// (checking the cached parent STRUCT validity bitmap without FFI,
+    /// `PERF-05`).
     ///
     /// Note that a non-NULL STRUCT row can still contain individual NULL fields
     /// (checked via [`is_valid`][Self::is_valid]).
@@ -109,17 +128,13 @@ impl StructReader {
     ///
     /// `row` must be less than the row count.
     #[inline]
-    pub unsafe fn is_row_valid(&self, row: usize) -> bool {
-        if self.vector.is_null() {
+    pub const unsafe fn is_row_valid(&self, row: usize) -> bool {
+        if self.validity.is_null() {
             return true;
         }
-        // SAFETY: `self.vector` is a valid STRUCT vector per `new`'s contract.
-        let validity = unsafe { libduckdb_sys::duckdb_vector_get_validity(self.vector) };
-        if validity.is_null() {
-            return true;
-        }
-        // SAFETY: `row` is below `row_count` per caller's contract.
-        unsafe { (*validity.add(row >> 6) >> (row & 63)) & 1 != 0 }
+        // SAFETY: `self.validity` is the cached validity bitmap for `self.vector`
+        // and `row` is below `row_count` per caller's contract.
+        unsafe { (*self.validity.add(row >> 6) >> (row & 63)) & 1 != 0 }
     }
 
     /// Returns `true` if the value at `row` in field `field_idx` is not NULL.
@@ -563,17 +578,37 @@ mod tests {
     #[test]
     fn struct_reader_field_count() {
         let sr = StructReader {
-            vector: std::ptr::null_mut(),
+            validity: std::ptr::null(),
             fields: Vec::new(),
+            children: Vec::new(),
         };
         assert_eq!(sr.field_count(), 0);
+        // SAFETY: null validity pointer treats all rows as valid without FFI.
+        assert!(unsafe { sr.is_row_valid(0) });
+    }
+
+    #[test]
+    fn struct_reader_cached_validity_bitmap_reads_without_ffi() {
+        // Row 0 valid, row 1 NULL, row 2 valid.
+        let mask: u64 = 0b101;
+        let sr = StructReader {
+            validity: &raw const mask,
+            fields: Vec::new(),
+            children: Vec::new(),
+        };
+        // SAFETY: `mask` covers rows 0..64.
+        unsafe {
+            assert!(sr.is_row_valid(0));
+            assert!(!sr.is_row_valid(1));
+            assert!(sr.is_row_valid(2));
+        }
     }
 
     #[test]
     fn size_of_struct_reader() {
         assert_eq!(
             std::mem::size_of::<StructReader>(),
-            4 * std::mem::size_of::<usize>() // vector ptr + Vec (ptr + len + cap)
+            7 * std::mem::size_of::<usize>() // validity ptr + fields Vec (3) + children Vec (3)
         );
     }
 }

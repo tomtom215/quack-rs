@@ -34,8 +34,10 @@ pub const WASM_SECTION_HEADER: [u8; 22] = [
 /// extension-ci-tools' `padded_byte_string` pads to exactly 32.
 pub fn make_field(s: &str) -> Result<[u8; FIELD_SIZE], String> {
     let b = s.as_bytes();
-    if !b.iter().all(u8::is_ascii) {
-        return Err(format!("field {s:?} contains non-ASCII bytes"));
+    if !b.iter().all(|&c| (0x20..=0x7E).contains(&c)) {
+        return Err(format!(
+            "field {s:?} contains non-printable or non-ASCII bytes (only printable ASCII 0x20..=0x7E is allowed)"
+        ));
     }
     if b.len() > FIELD_SIZE {
         return Err(format!(
@@ -74,10 +76,11 @@ pub fn build_metadata(
     Ok(block)
 }
 
-/// The text of footer field `index` (NUL-terminated within its 32 bytes).
+/// The text of footer field `index`, stripping only trailing NUL bytes so it
+/// matches `DuckDB`'s `FilterZeroAtEnd` (`extension_load.cpp`, `MED-12`).
 pub fn field_text(footer: &[u8], index: usize) -> &str {
     let field = &footer[index * FIELD_SIZE..(index + 1) * FIELD_SIZE];
-    let end = field.iter().position(|&b| b == 0).unwrap_or(FIELD_SIZE);
+    let end = field.iter().rposition(|&b| b != 0).map_or(0, |p| p + 1);
     std::str::from_utf8(&field[..end]).unwrap_or("(invalid utf-8)")
 }
 
@@ -88,8 +91,9 @@ pub fn field_text(footer: &[u8], index: usize) -> &str {
 /// A footer is recognised the way `DuckDB` recognises it (magic field `"4"`)
 /// plus a known ABI type in field 3 — or an empty one, which `DuckDB` reads as
 /// `CPP` (`ParseExtensionMetaData`, `extension_load.cpp`), so a file stamped
-/// that way by other tooling is recognised too. 64 specific bytes matching by
-/// chance at the end of a real library is not a practical concern.
+/// that way by other tooling is recognised too. Because [`field_text`] strips
+/// only trailing NULs, a corrupted field starting with `b"\0JUNK"` is not
+/// misidentified as an empty `CPP` ABI field (`MED-12`).
 pub fn existing_stamp_len(data: &[u8]) -> Option<usize> {
     let footer = data.get(data.len().checked_sub(METADATA_SIZE)?..)?;
     let magic = &footer[7 * FIELD_SIZE..8 * FIELD_SIZE];
@@ -113,6 +117,13 @@ pub fn existing_stamp_len(data: &[u8]) -> Option<usize> {
 }
 
 pub fn dump_fields(metadata: &[u8; METADATA_SIZE]) {
+    let _ = dump_fields_to(metadata, &mut std::io::stdout());
+}
+
+pub(super) fn dump_fields_to(
+    metadata: &[u8; METADATA_SIZE],
+    out: &mut impl std::io::Write,
+) -> std::io::Result<()> {
     const FIELD_NAMES: [&str; NUM_FIELDS] = [
         "reserved",
         "reserved",
@@ -123,8 +134,13 @@ pub fn dump_fields(metadata: &[u8; METADATA_SIZE]) {
         "platform",
         "magic",
     ];
-    println!("\nMetadata fields (on-disk order):");
+    writeln!(out, "\nMetadata fields (on-disk order):")?;
     for (i, name) in FIELD_NAMES.iter().enumerate() {
-        println!("  Field {i} [{name:20}]: {:?}", field_text(metadata, i));
+        writeln!(
+            out,
+            "  Field {i} [{name:20}]: {:?}",
+            field_text(metadata, i)
+        )?;
     }
+    Ok(())
 }

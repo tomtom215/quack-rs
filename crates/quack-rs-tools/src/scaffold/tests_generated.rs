@@ -290,3 +290,115 @@ fn makefile_explains_a_missing_extension_ci_tools_checkout() {
         "{makefile}"
     );
 }
+
+#[test]
+fn med14_rejects_windows_reserved_names_and_rust_keywords() {
+    for bad in ["con", "nul", "aux", "prn", "com1", "lpt9"] {
+        let cfg = ScaffoldConfig {
+            name: bad.to_string(),
+            ..valid_config()
+        };
+        let err = generate_scaffold(&cfg).unwrap_err();
+        assert!(err.as_str().contains("Windows reserved"), "{bad}: {err}");
+    }
+    for kw in ["match", "self", "type", "fn", "async", "try"] {
+        let cfg = ScaffoldConfig {
+            name: kw.to_string(),
+            ..valid_config()
+        };
+        let err = generate_scaffold(&cfg).unwrap_err();
+        assert!(err.as_str().contains("Rust keyword"), "{kw}: {err}");
+    }
+}
+
+#[test]
+fn med14_scaffolds_duckdb_2_0_and_capi_v2_unstable_projects() {
+    let v2_v1 = ScaffoldConfig {
+        use_duckdb_2_0: true,
+        target_duckdb_version: quack_rs::DUCKDB_API_VERSION_1_5_6.to_string(),
+        ..valid_config()
+    };
+    let scaffold = generate_scaffold_with_warnings(&v2_v1).unwrap();
+    assert!(scaffold.warnings.is_empty(), "{:?}", scaffold.warnings);
+    let cargo = file(&scaffold.files, "Cargo.toml");
+    assert!(cargo.contains("features = [\"duckdb-2-0\"]"), "{cargo}");
+    assert!(cargo.contains("version = \"~1.20001.0\""), "{cargo}");
+    let mk = file(&scaffold.files, "Makefile");
+    assert!(mk.contains("USE_UNSTABLE_C_API=0"), "{mk}");
+    assert!(mk.contains("TARGET_DUCKDB_VERSION=v1.5.6"), "{mk}");
+    assert!(
+        mk.contains("QUACK_RS_TARGET_DUCKDB_VERSION = v2.0.1"),
+        "{mk}"
+    );
+
+    let capi_v2 = ScaffoldConfig {
+        use_c_api_v2: true,
+        target_duckdb_version: DISTRIBUTION_DUCKDB_VERSION.to_string(),
+        ..valid_config()
+    };
+    let scaffold_v2 = generate_scaffold_with_warnings(&capi_v2).unwrap();
+    assert!(
+        scaffold_v2
+            .warnings
+            .iter()
+            .any(|w| w.starts_with("use_c_api_v2:")),
+        "{:?}",
+        scaffold_v2.warnings
+    );
+    let cargo_v2 = file(&scaffold_v2.files, "Cargo.toml");
+    assert!(
+        cargo_v2.contains("features = [\"capi-v2-unstable\"]"),
+        "{cargo_v2}"
+    );
+    assert!(cargo_v2.contains("version = \"~1.20001.0\""), "{cargo_v2}");
+    assert!(cargo_v2.contains("# Pinned to the bindings"), "{cargo_v2}");
+    assert!(cargo.contains("# Pinned to the DuckDB"), "{cargo}");
+    let lib_v2 = file(&scaffold_v2.files, "src/lib.rs");
+    assert!(lib_v2.contains("quack_rs::v2_entry_point!"), "{lib_v2}");
+    assert!(lib_v2.contains("my_analytics_init_c_api_v2"), "{lib_v2}");
+    // Short name (<= 60 arg chars) stays single-line; long name (> 60) wraps multiline.
+    assert!(
+        lib_v2.contains(
+            "quack_rs::v2_entry_point!(my_analytics_init_c_api_v2, |ext, ctx| register(ext, ctx));"
+        ),
+        "{lib_v2}"
+    );
+    let long_v2 = generate_scaffold_with_warnings(&ScaffoldConfig {
+        name: "very_long_extension_name".to_string(),
+        ..capi_v2
+    })
+    .unwrap();
+    let long_lib_v2 = file(&long_v2.files, "src/lib.rs");
+    assert!(
+        long_lib_v2.contains(
+            "quack_rs::v2_entry_point!(\n    very_long_extension_name_init_c_api_v2,\n    |ext, ctx| register(ext, ctx)\n);"
+        ),
+        "{long_lib_v2}"
+    );
+    let mk_v2 = file(&scaffold_v2.files, "Makefile");
+    assert!(mk_v2.contains("USE_UNSTABLE_C_API=1"), "{mk_v2}");
+    assert!(mk_v2.contains("TARGET_DUCKDB_VERSION=v2.0.1"), "{mk_v2}");
+    assert!(file(&scaffold_v2.files, ".gitmodules").contains("\tbranch = v2.0-cyanoptera\n"));
+
+    // Generated crate name & linked DuckDB host library collisions.
+    for crate_name in ["std", "quack_rs", "libduckdb_sys"] {
+        let err = generate_scaffold(&ScaffoldConfig {
+            name: crate_name.to_string(),
+            ..valid_config()
+        })
+        .unwrap_err();
+        assert!(
+            err.as_str().contains("generated Rust crate name"),
+            "{crate_name}: {err}"
+        );
+    }
+    let duckdb_err = generate_scaffold(&ScaffoldConfig {
+        name: "duckdb".to_string(),
+        ..valid_config()
+    })
+    .unwrap_err();
+    assert!(
+        duckdb_err.as_str().contains("libduckdb"),
+        "duckdb: {duckdb_err}"
+    );
+}

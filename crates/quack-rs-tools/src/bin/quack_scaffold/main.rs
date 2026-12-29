@@ -30,13 +30,21 @@ use cli::Command;
 
 fn run() -> Result<(), String> {
     let raw: Vec<_> = std::env::args_os().collect();
+    run_with(&raw, &mut std::io::stdout(), &mut std::io::stderr())
+}
+
+fn run_with(
+    raw: &[std::ffi::OsString],
+    out: &mut impl std::io::Write,
+    err: &mut impl std::io::Write,
+) -> Result<(), String> {
     let prog = raw
         .first()
         .and_then(|p| Path::new(p).file_name())
         .map_or_else(|| "quack_scaffold".into(), |p| p.to_string_lossy());
     let args = match cli::parse(raw.get(1..).unwrap_or_default()) {
         Ok(Command::Help) => {
-            println!("{}", cli::help(&prog));
+            let _ = writeln!(out, "{}", cli::help(&prog));
             return Ok(());
         }
         Ok(Command::Run(args)) => args,
@@ -45,10 +53,14 @@ fn run() -> Result<(), String> {
 
     let scaffold = generate_scaffold_with_warnings(&args.config).map_err(|e| e.to_string())?;
     for warning in &scaffold.warnings {
-        eprintln!("warning: {warning}");
+        let _ = writeln!(err, "warning: {warning}");
     }
     write::write_project(&args.dir, &scaffold.files, args.force)?;
-    println!("{}", next_steps(&args.config, &args.dir, &scaffold.files));
+    let _ = writeln!(
+        out,
+        "{}",
+        next_steps(&args.config, &args.dir, &scaffold.files)
+    );
     Ok(())
 }
 
@@ -66,7 +78,7 @@ fn next_steps(config: &ScaffoldConfig, dir: &Path, files: &[GeneratedFile]) -> S
                 .find_map(|l| l.trim().strip_prefix("branch = "))
         })
         .unwrap_or(quack_rs_tools::scaffold::DISTRIBUTION_CI_TOOLS_REF);
-    let abi = if config.use_unstable_c_api {
+    let abi = if config.use_unstable_c_api || config.use_c_api_v2 {
         "C_STRUCT_UNSTABLE"
     } else {
         "C_STRUCT"

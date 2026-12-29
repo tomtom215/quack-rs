@@ -58,6 +58,26 @@ impl Value {
                 fields.len()
             )));
         }
+        // SAFETY: `struct_type` is a live logical type.
+        if unsafe { struct_type.try_get_type_id() } == Some(crate::types::TypeId::Struct) {
+            for (idx, field) in fields.iter().enumerate() {
+                // SAFETY: `idx < expected` for this `STRUCT` type.
+                let raw_child = unsafe {
+                    libduckdb_sys::duckdb_struct_type_child_type(
+                        struct_type.as_raw(),
+                        idx as libduckdb_sys::idx_t,
+                    )
+                };
+                if raw_child.is_null() {
+                    return Err(ExtensionError::new(
+                        "Value::struct_value: failed to inspect target field type",
+                    ));
+                }
+                // SAFETY: `raw_child` is a non-null owned logical type.
+                let child_ty = unsafe { crate::types::LogicalType::from_raw(raw_child) };
+                field.validate_composite_item(&child_ty, "Value::struct_value")?;
+            }
+        }
         let mut raws: Vec<duckdb_value> = fields.iter().map(Self::as_raw).collect();
         // SAFETY: `raws` has exactly `expected` entries, which is what DuckDB
         // reads; every entry is a live handle owned by `fields`, and DuckDB
@@ -95,6 +115,9 @@ impl Value {
         element_type: &crate::types::LogicalType,
         items: &[Self],
     ) -> Result<Self, ExtensionError> {
+        for item in items {
+            item.validate_composite_item(element_type, "Value::list_value")?;
+        }
         let mut raws: Vec<duckdb_value> = items.iter().map(Self::as_raw).collect();
         // SAFETY: the count is passed explicitly and matches `raws`; every entry
         // is a live handle owned by `items`.
@@ -141,6 +164,9 @@ impl Value {
                 "Value::array_value: an ARRAY needs at least one element, as in SQL",
             ));
         }
+        for item in items {
+            item.validate_composite_item(element_type, "Value::array_value")?;
+        }
         let mut raws: Vec<duckdb_value> = items.iter().map(Self::as_raw).collect();
         // SAFETY: as in `list_value`.
         let raw = unsafe {
@@ -157,6 +183,35 @@ impl Value {
             "array_value",
             "duckdb_create_array_value",
         )
+    }
+
+    /// Validates an item passed into a composite `Value` constructor before
+    /// `DuckDB` can implicitly cast it (`HIGH-01`).
+    ///
+    /// Same-type values and SQL `NULL`s are copied unchanged by `DuckDB`.
+    /// Heterogeneous values undergo `DefaultCastAs` inside `DuckDB`, so their
+    /// payloads must pass [`payload_casts_safely`][Self::payload_casts_safely]
+    /// (preventing silent sign-flip corruption on out-of-width `DECIMAL`s and
+    /// throwing temporal conversions).
+    fn validate_composite_item(
+        &self,
+        target: &crate::types::LogicalType,
+        method: &str,
+    ) -> Result<(), ExtensionError> {
+        if self.is_null() {
+            return Err(ExtensionError::new(format!(
+                "{method}: cannot construct a composite value from a null value handle"
+            )));
+        }
+        if !self.is_sql_null()
+            && !self.has_exact_logical_type(target)
+            && !self.payload_casts_safely(target)
+        {
+            return Err(ExtensionError::new(format!(
+                "{method}: item payload cannot be safely cast to the target child type"
+            )));
+        }
+        Ok(())
     }
 
     /// Like [`checked`][Self::checked], but when `DuckDB` refused a container
@@ -251,6 +306,36 @@ impl Value {
                 keys.len(),
                 values.len()
             )));
+        }
+        // SAFETY: `map_type` is a live logical type.
+        if unsafe { map_type.try_get_type_id() } == Some(crate::types::TypeId::Map) {
+            // SAFETY: `map_type` is a live MAP logical type.
+            let raw_k = unsafe { libduckdb_sys::duckdb_map_type_key_type(map_type.as_raw()) };
+            // SAFETY: as above.
+            let raw_v = unsafe { libduckdb_sys::duckdb_map_type_value_type(map_type.as_raw()) };
+            if raw_k.is_null() || raw_v.is_null() {
+                if !raw_k.is_null() {
+                    // SAFETY: owned non-null handle.
+                    drop(unsafe { crate::types::LogicalType::from_raw(raw_k) });
+                }
+                if !raw_v.is_null() {
+                    // SAFETY: owned non-null handle.
+                    drop(unsafe { crate::types::LogicalType::from_raw(raw_v) });
+                }
+                return Err(ExtensionError::new(
+                    "Value::map: failed to inspect target key/value types",
+                ));
+            }
+            // SAFETY: non-null owned logical types.
+            let k_ty = unsafe { crate::types::LogicalType::from_raw(raw_k) };
+            // SAFETY: as above.
+            let v_ty = unsafe { crate::types::LogicalType::from_raw(raw_v) };
+            for key in keys {
+                key.validate_composite_item(&k_ty, "Value::map")?;
+            }
+            for val in values {
+                val.validate_composite_item(&v_ty, "Value::map")?;
+            }
         }
         let mut key_raws: Vec<duckdb_value> = keys.iter().map(Self::as_raw).collect();
         let mut val_raws: Vec<duckdb_value> = values.iter().map(Self::as_raw).collect();

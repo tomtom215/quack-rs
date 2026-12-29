@@ -24,6 +24,13 @@
 //! cross-release portability across `DuckDB` 1.5.6 and 2.0.x should continue
 //! using the C API v1 entry point ([`mod@crate::entry_point`]).
 //!
+//! > **Naming note**: [`crate::v2_entry_point!`] and [`init_extension_v2`] in
+//! > this module target `DuckDB`'s **C API v2** (`<name>_init_c_api_v2`). By
+//! > contrast, [`crate::entry_point_v2!`] and
+//! > [`crate::entry_point::init_extension_v2`] target **C API v1**
+//! > (`<name>_init_c_api`) using `quack-rs`'s second-generation `&Connection`
+//! > facade.
+//!
 //! # Provided Building Blocks
 //!
 //! - [`entry_point`]: `DUCKDB_V2_API_VERSION` (`"v2.0.0"`),
@@ -47,6 +54,8 @@ pub mod handles;
 pub mod static_ext;
 pub mod str;
 
+#[doc(hidden)]
+pub use entry_point::__v2_entry_point;
 pub use entry_point::{init_extension_v2, RawExtensionInput, DUCKDB_V2_API_VERSION};
 pub use error::{check_v2, write_load_error, ErrorInfo, V2Error};
 pub use ffi::DUCKDB_V2_ERROR;

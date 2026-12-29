@@ -15,8 +15,8 @@ the wrong slot.
 
 | Region | Slots | Guarantee |
 |--------|-------|-----------|
-| Stable | `0 .. 357` | Frozen since DuckDB v1.2.0 — same slots, same order, same signatures in every release through v2.0.0 (two slots, 114 and 138, were renamed `varint` → `bignum` in v1.4.0 with an identical struct layout) |
-| Unstable | `357 ..` | Before v1.5.6, DuckDB twice **inserted** new entries in the middle, shifting every later slot; v2.0.0 only appended |
+| Stable | `0 .. 357` | Frozen since DuckDB v1.2.0 — same slots, same order, same signatures in every release through v2.0.1 (two slots, 114 and 138, were renamed `varint` → `bignum` in v1.4.0 with an identical struct layout) |
+| Unstable | `357 ..` | Before v1.5.6, DuckDB twice **inserted** new entries in the middle, shifting every later slot; v2.0.0 – v2.0.1 only appended |
 
 The stable prefix is what makes "build once, load anywhere" possible. The
 unstable tail has not always been append-only:
@@ -28,13 +28,14 @@ unstable tail has not always been append-only:
 | v1.4.0 – v1.4.5 | 459 | `duckdb_create_varint` → `duckdb_create_bignum`; appended |
 | v1.5.0 – v1.5.1 | 545 | `duckdb_appender_clear` **inserted** at slot 410 |
 | v1.5.2 – v1.5.6 | 546 | `duckdb_geometry_type_get_crs` **inserted** at slot 493 |
-| v2.0.0 | 548 | `duckdb_create_timestamp_tz_ns`, `duckdb_get_timestamp_tz_ns` appended |
+| v2.0.0 – v2.0.1 | 548 | `duckdb_create_timestamp_tz_ns`, `duckdb_get_timestamp_tz_ns` appended |
 
 DuckDB v1.5.6 declares all 546 slots stable for extensions that target C API
 v1.5.6 (earlier releases declared only the first 357 stable). The layout itself
-is unchanged from v1.5.2. DuckDB v2.0.0 still declares C API v1.5.6 for this
-struct, and its other 546 declarations are textually identical to v1.5.6's, so a
-build against the v1.5.2 – v1.5.6 bindings dispatches correctly on v2.0.0.
+is unchanged from v1.5.2. DuckDB v2.0.0 and v2.0.1 still declare C API v1.5.6
+for this struct, and their first 546 declarations are textually identical to
+v1.5.6's, so a build against the v1.5.2 – v1.5.6 bindings dispatches correctly
+on v2.0.0 – v2.0.1.
 `scripts/check-abi-table.py` derives this table from each release's
 `duckdb_extension.h`.
 
@@ -48,11 +49,11 @@ aggregate, table and cast functions, vectors, data chunks, values, SQL macros,
 replacement scans, the [`query`](../data/values-and-parameters.md) API and the
 `datetime` conversions.
 
-The `duckdb-1-5`, `duckdb-1-5-3` and `duckdb-1-5-4` features wrap the unstable
-half — 130 of its 189 functions, covering scalar bind/init, copy functions in both
+The `duckdb-1-5`, `duckdb-1-5-3`, `duckdb-1-5-4` and `duckdb-2-0` features wrap
+the unstable half — covering scalar bind/init, copy functions in both
 directions, the Arrow C Data Interface bridge, catalog access, `ErrorData`,
 `FileSystem`, `Expression`, `SelectionVector`, config options, table descriptions,
-`TIME_NS` values and the client context.
+`TIME_NS` values, `TIMESTAMPTZ_NS` (`duckdb-2-0`), and the client context.
 
 `abi::uses_unstable_api()` reports which half a build uses. The book's own test
 build enables `duckdb-1-5-4` (and therefore `duckdb-1-5`), so this block is

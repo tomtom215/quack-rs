@@ -198,7 +198,7 @@ destroyed ungrouped; 10 or 11 initialised and 3 or 4 destroyed grouped), not wit
 one thread, and not on 2.0.0. The behaviour is pinned by
 `aggregate_states_are_not_all_destroyed_when_finalize_fails` and
 `aggregate_states_after_update_and_combine_errors` in
-`tests/ffi_roundtrip/lifecycle.rs`.
+`crates/quack-rs-tools/tests/ffi_roundtrip/lifecycle.rs`.
 
 ### Ungrouped aggregate initialization failure can skip cleanup
 
@@ -246,7 +246,7 @@ over a 5000-row window, 5000 states on every release from 1.4.4 to 1.5.6
 (`right_part->Destroy` in `WindowSegmentTreeLocalState::Evaluate`). The answer is right; as above, a small `FfiState<T>` leaks only
 what `T` owns on the heap. See `docs/upstream-duckdb-reports.md`, item 35;
 pinned by `a_window_frame_with_exclude_leaves_states_undestroyed` in
-`tests/ffi_roundtrip/agg_states.rs`.
+`crates/quack-rs-tools/tests/ffi_roundtrip/agg_states.rs`.
 
 ### A failing state initialiser in a window frame crashes the host (DuckDB defect)
 
@@ -288,7 +288,7 @@ open there, where 1.x ran it and ended the stream. Finish or drop a stream
 before using its connection for anything else. Both engines' behaviour is
 pinned by `an_abandoned_stream_keeps_its_table_state_until_the_next_statement`
 and `another_statement_on_the_connection_ends_a_stream_with_an_error` in
-`tests/ffi_roundtrip/query_stream.rs`.
+`crates/quack-rs-tools/tests/ffi_roundtrip/query_stream.rs`.
 
 ### Running out of memory inside a callback aborts the process
 
@@ -373,8 +373,9 @@ functions, through its own C++ classes rather than a function of that name.
 **What this means for your extension:**
 
 A custom window operator requires a C++ extension. An ordinary aggregate can be
-used *as* a window (`agg(x) OVER (...)`), but see the next section before
-recommending that to your users: two of those shapes crash every aggregate
+used *as* a window (`agg(x) OVER (...)`), but see the earlier section
+([Aggregates crash under `OVER ()` and `ORDER BY`](#aggregates-crash-under-over--and-order-by-duckdb-defect-pitfall-l11))
+before recommending that to your users: two of those shapes crash every aggregate
 registered through the C API.
 
 If DuckDB exposes window registration in a future C API version, `quack-rs`
@@ -402,7 +403,7 @@ Checked by searching the 1.5.6 and 2.0.0 `duckdb.h`, `duckdb_extension.h` and, f
   in either C API), has no progress callback, and receives no filters (no filter pushdown
   in v1);
 - the only logging functions are the log *storage* (sink) functions, such as
-  `duckdb_register_log_storage` (see the entry on its double free below); nothing writes a log
+  `duckdb_register_log_storage` (see the entry on its double free above); nothing writes a log
   record. There is no function that reads a secret. quack-rs offers `list_duckdb_secrets`,
   which asks SQL (`duckdb_secrets()`) and redacts the value;
 - `COPY` has no column names, option schema or file extension (see below).

@@ -38,10 +38,34 @@ fn kind(function_type: &str) -> String {
 /// message. `None` when it shows none, or cannot be read (the caller then
 /// falls back to the generic hint).
 ///
+/// Inside `Registration::Transactional` on `DuckDB` 2.0+, a failed aggregate
+/// registration aborts the transaction on `con`, so querying `con` directly
+/// fails; when `con` cannot be queried and belongs to an active registration
+/// scope, this opens a short-lived probe connection on the same database so the
+/// `"already exists"` diagnostic is preserved (`MED-05`).
+///
 /// # Safety
 ///
 /// `con` must be a valid, open connection.
 pub(super) unsafe fn taken_name_reason(con: duckdb_connection, name: &str) -> Option<String> {
+    // SAFETY: `con` is valid per this function's contract.
+    if let Some(reason) = unsafe { query_taken_name(con, name) } {
+        return Some(reason);
+    }
+    let db = crate::entry_point::registration_database(con)?;
+    // SAFETY: the entry point keeps `db` valid for the entire registration scope.
+    let probe = unsafe { crate::query::OwnedConnection::open(db) }.ok()?;
+    // SAFETY: `probe` is a freshly opened live connection on `db`.
+    unsafe { query_taken_name(probe.as_raw(), name) }
+}
+
+/// Queries `system.main.duckdb_functions()` on `con` for an entry colliding
+/// with `name`.
+///
+/// # Safety
+///
+/// `con` must be a valid, open connection.
+unsafe fn query_taken_name(con: duckdb_connection, name: &str) -> Option<String> {
     let sql = "SELECT function_name, function_type \
                FROM system.main.duckdb_functions() \
                WHERE database_name = 'system' AND schema_name = 'main' \

@@ -423,7 +423,7 @@ lines 92-111) still passes the state vector's data pointer as it is.
 **Status**: Documented on `NullHandling`, `UpdateFn` and both aggregate builders'
 `null_handling`. Pinned by
 `aggregate_update_receives_null_rows_under_either_null_handling` in
-`tests/ffi_roundtrip/lifecycle.rs`.
+`crates/quack-rs-tools/tests/ffi_roundtrip/lifecycle.rs`.
 
 **Symptom**: An aggregate that reads every row — `state.sum += reader.read_i64(row)`
 — returns a wrong answer, with no error, as soon as its input column contains a
@@ -462,7 +462,7 @@ under either setting, and DuckDB rewrites the NULL to 0 only for its own
 **Status**: Fixed in quack-rs: every aggregate builder registers a destructor,
 a no-op when none is given. Pinned by
 `an_aggregate_without_a_destructor_is_right_in_a_running_window` in
-`tests/ffi_roundtrip/agg_window.rs`. Reported in
+`crates/quack-rs-tools/tests/ffi_roundtrip/agg_window.rs`. Reported in
 `docs/upstream-duckdb-reports.md`, item 7.
 
 **Symptom**: `agg(x) OVER (ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)`
@@ -516,7 +516,7 @@ Test against the oldest release a build can load into, not only the pinned one.
 ## L15: `combine` must leave its source states unchanged
 
 **Status**: Documented on `CombineFn` and in the aggregate chapter; pinned by
-`combine_must_leave_its_source_unchanged` (`tests/ffi_roundtrip/agg_window.rs`).
+`combine_must_leave_its_source_unchanged` (`crates/quack-rs-tools/tests/ffi_roundtrip/agg_window.rs`).
 Not preventable by the SDK: `combine` receives raw state pointers.
 
 **Symptom**: an aggregate is right in `GROUP BY` and wrong in a sliding window
@@ -539,7 +539,7 @@ requires `Sync` for the same reason.
 
 **Status**: Fixed in quack-rs: `data_chunk_from_arrow` walks the array with its
 schema and refuses the layouts `DuckDB` 1.4.4 to 1.5.5 mishandles
-(`src/arrow/import_layout.rs`, `tests/ffi_roundtrip/arrow_layout.rs`;
+(`src/arrow/import_layout.rs`, `crates/quack-rs-tools/tests/ffi_roundtrip/arrow_layout.rs`;
 `docs/upstream-duckdb-reports.md`, items 9, 24 to 29 and 31 to 33).
 
 **Symptom**: an array that arrow-rs or another producer built, valid by the
@@ -564,7 +564,7 @@ refuse what the engine cannot import rather than return wrong values.
 **Status**: Refused for typed table functions (their bind fails with a
 message); documented for raw ones on `CopyFunctionBuilder::copy_from` and
 `BindInfo::add_result_column`. Pinned by
-`tests/ffi_roundtrip/copy_from_columns.rs`;
+`crates/quack-rs-tools/tests/ffi_roundtrip/copy_from_columns.rs`;
 `docs/upstream-duckdb-reports.md`, item 37.
 
 **Symptom**: on a `DuckDB` built with assertions, `COPY t FROM …` fails with
@@ -587,7 +587,7 @@ enforces it.
 **Status**: Documented in the `# Safety` sections of `VectorWriter::from_vector`,
 `StructWriter::new`, `StructVector::field_writer` and
 `ValidityBitmap::ensure_writable`; measured by
-`tests/ffi_roundtrip/nested_reserve.rs`.
+`crates/quack-rs-tools/tests/ffi_roundtrip/nested_reserve.rs`.
 
 **Symptom**: a writer on a STRUCT field of a list's elements writes into freed
 memory after the list is grown, although it was never a direct child of the
