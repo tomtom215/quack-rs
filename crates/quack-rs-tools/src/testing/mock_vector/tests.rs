@@ -619,4 +619,58 @@ fn checked_mock_reads_report_row_and_actual_type() {
     check!(read_i64_checked, "BIGINT");
     check!(read_f64_checked, "DOUBLE");
     check!(read_str_checked, "VARCHAR");
+
+    assert!(MockReadError::OutOfBounds { row: 2, len: 2 }
+        .to_string()
+        .contains("out of bounds"));
+    assert!(MockReadError::Null { row: 1 }.to_string().contains("NULL"));
+    assert!(MockReadError::WrongType {
+        row: 0,
+        expected: "BIGINT",
+        actual: "BOOLEAN"
+    }
+    .to_string()
+    .contains("expected BIGINT"));
+}
+
+#[test]
+fn writer_write_str_and_canonical_bignum_edges() {
+    let mut w = MockVectorWriter::new(4);
+    w.write_str(0, "hello");
+    assert_eq!(w.try_get_str(0), Some("hello"));
+
+    // Positive zero: negative == false, first == mask (0), count == 1 -> valid.
+    assert!(w.try_write_bignum(0, &[0x80, 0x00, 0x01, 0x00]).is_ok());
+    // Positive single non-zero byte.
+    assert!(w.try_write_bignum(1, &[0x80, 0x00, 0x01, 0x05]).is_ok());
+    // Positive multi-byte with non-zero mid header byte (256-byte magnitude).
+    let mut pos_256 = vec![0x80, 0x01, 0x00];
+    pos_256.push(0x01);
+    pos_256.resize(3 + 256, 0x00);
+    assert!(w.try_write_bignum(2, &pos_256).is_ok());
+    // Positive multi-byte with leading zero is non-canonical.
+    assert!(w
+        .try_write_bignum(3, &[0x80, 0x00, 0x02, 0x00, 0x05])
+        .is_err());
+
+    // Negative -1: hi=0x7f, mid=0xff, lo=0xfe (count=1), first=0xfe (!= 0xff) -> valid.
+    assert!(w.try_write_bignum(0, &[0x7f, 0xff, 0xfe, 0xfe]).is_ok());
+    // Negative with first == 0xff (leading zero in ones'-complement) -> invalid even for count==1.
+    assert!(w.try_write_bignum(1, &[0x7f, 0xff, 0xfe, 0xff]).is_err());
+    // Negative 256-byte magnitude: !(0x0100) & 0x7fffff -> hi=0x7f, mid=0xfe, lo=0xff.
+    let mut neg_256 = vec![0x7f, 0xfe, 0xff];
+    neg_256.push(0xfe);
+    neg_256.resize(3 + 256, 0xff);
+    assert!(w.try_write_bignum(2, &neg_256).is_ok());
+    // Negative 65536-byte magnitude exercises hi ^ mask (hi = 0x7e, mid = 0xff, lo = 0xff).
+    let mut neg_65536 = vec![0x7e, 0xff, 0xff];
+    neg_65536.push(0xfe);
+    neg_65536.resize(3 + 65_536, 0xff);
+    assert!(w.try_write_bignum(3, &neg_65536).is_ok());
+    // Header length mismatch and < 4 bytes rejected.
+    assert!(w.try_write_bignum(0, &[0x80, 0x00, 0x02, 0x01]).is_err());
+    assert!(w
+        .try_write_bignum(0, &[0x80, 0x00, 0x01, 0x01, 0x02])
+        .is_err());
+    assert!(w.try_write_bignum(0, &[0x80, 0x00, 0x00]).is_err());
 }

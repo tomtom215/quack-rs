@@ -259,16 +259,29 @@ fn crit02_time_ns_sub_microsecond_boundary_is_safe_on_default_features() {
     let _ = fx.query("SELECT * FROM audit_probe_time_ns(TIME_NS '23:59:59.999999999')");
     let observed = *OBSERVED.lock().expect("lock");
     assert_ne!(observed, Probe::NotRun, "bind callback must have run");
-    // On DuckDB 2.x, TIME_NS -> TIME rounds to 24:00:00 (86_400_000_000 µs);
-    // on DuckDB 1.5.x, the guard cleanly refuses the rounding overflow
-    // instead of letting DuckDB abort the process.
-    if fx.engine_major() >= 2 {
-        assert!(matches!(
-            observed,
-            Probe::Micros(86_400_000_000) | Probe::Refused
-        ));
-    } else {
-        assert_eq!(observed, Probe::Refused);
+    // Valid TIME_NS '23:59:59.999999999' (86_399_999_999_999 ns) is in range
+    // on both DuckDB 1.5.x and 2.x; casting to TIME rounds it to 24:00:00
+    // (86_400_000_000 µs), which is valid on both engine lines.
+    assert_eq!(observed, Probe::Micros(86_400_000_000));
+
+    // Actual CRIT-02 out-of-range payloads (-1, -499, 86_400_000_000_001,
+    // 86_400_000_000_499) round to 0 µs or 24:00:00 µs under TIME_NS -> TIME
+    // and previously caused SIGABRT on `as_str()` or silently returned `Some`
+    // on `as_time()`. Verify both `as_time()` and `as_str()` refuse them cleanly.
+    #[cfg(feature = "duckdb-1-5")]
+    {
+        for bad_nanos in [-1i64, -499, 86_400_000_000_001, 86_400_000_000_499] {
+            let val = unsafe {
+                Value::from_raw(libduckdb_sys::duckdb_create_time_ns(
+                    libduckdb_sys::duckdb_time_ns { nanos: bad_nanos },
+                ))
+            };
+            assert_eq!(val.as_time(), None, "nanos={bad_nanos} must be refused");
+            assert!(
+                val.as_str().is_err(),
+                "nanos={bad_nanos} as_str must return Err without SIGABRT"
+            );
+        }
     }
 }
 

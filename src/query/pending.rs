@@ -230,8 +230,8 @@ impl<'con> PreparedStatement<'con> {
     /// [`PendingResult`] that can be stepped via
     /// [`PendingResult::execute_task`].
     ///
-    /// Like [`execute`][Self::execute] and
-    /// [`execute_streaming`][Self::execute_streaming], the returned
+    /// Like [`execute`][Self::execute] and `execute_streaming` (when the
+    /// `duckdb-1-5` feature is enabled), the returned
     /// `PendingResult` borrows the underlying connection (`'con`) rather than
     /// `&self`, so this `PreparedStatement` may be dropped while the pending
     /// query or its final [`QueryResult`] is still in flight.

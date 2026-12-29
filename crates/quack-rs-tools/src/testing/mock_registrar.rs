@@ -1140,9 +1140,19 @@ mod tests {
 
             mock.register_aggregate(aggregate("MyAgg")).unwrap();
             assert!(mock.has_aggregate("myagg"));
+            assert_eq!(mock.aggregate_signatures().len(), 1);
+            assert_eq!(mock.aggregate_signatures()[0].name, "MyAgg");
+            // Duplicate aggregate name collides case-insensitively.
+            assert!(mock
+                .register_aggregate(aggregate("myagg"))
+                .unwrap_err()
+                .as_str()
+                .contains("collides"));
 
             mock.register_table(table("MyTbl")).unwrap();
             assert!(mock.has_table("mytbl"));
+            assert_eq!(mock.table_signatures().len(), 1);
+            assert_eq!(mock.table_signatures()[0].name, "MyTbl");
 
             // Offline validation runs before aggregate-name collision checks.
             let invalid_scalar = ScalarFunctionBuilder::new("MyAgg");

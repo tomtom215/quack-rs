@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Copyright 2026 Tom F. <https://github.com/tomtom215/>
 
-use super::footer::{field_text, make_field, METADATA_SIZE, VALID_ABI_TYPES};
+use super::footer::{dump_fields, field_text, make_field, METADATA_SIZE, VALID_ABI_TYPES};
 use super::*;
 use std::fs;
 use std::io::Write as _;
@@ -797,4 +797,325 @@ fn med12_footer_control_bytes_and_cli_validation() {
     ));
     assert!(!cli::is_commit_hash_unstable("C_STRUCT_UNSTABLE", "v2.0.1"));
     assert!(!cli::is_commit_hash_unstable("C_STRUCT", "v1.5.6"));
+
+    // Positional containing `=` is not split as a `--flag=value`, and single-dash `-h=1`
+    // is NOT split into `-h` (Help) because only `--flag=value` splits on `=`.
+    let eq_args = parse_ok("a=b.so out.duckdb_extension --platform linux_amd64 --dump");
+    assert_eq!(eq_args.input, std::path::PathBuf::from("a=b.so"));
+    assert!(eq_args.dump);
+    let short_eq_err = parse_err("in.so out.ext -h=1");
+    assert!(
+        short_eq_err.contains("unknown flag: -h=1"),
+        "{short_eq_err}"
+    );
+
+    // `--version` produces the dedicated hint instead of "unknown flag".
+    let ver_err = parse_err("in.so out.ext --version v1.0.0");
+    assert!(ver_err.contains("--extension-version"), "{ver_err}");
+}
+
+/// Builds a minimal valid 64-bit little-endian ELF shared object containing the
+/// given `(name, st_info, st_shndx)` dynamic symbol entries.
+fn minimal_elf64(syms: &[(&str, u8, u16)]) -> Vec<u8> {
+    let mut dynstr = vec![0u8];
+    let mut name_offsets = Vec::with_capacity(syms.len());
+    for &(name, _, _) in syms {
+        name_offsets.push(u32::try_from(dynstr.len()).unwrap());
+        dynstr.extend_from_slice(name.as_bytes());
+        dynstr.push(0);
+    }
+
+    let mut dynsym = vec![0u8; 24]; // STN_UNDEF
+    for (&(_, info, shndx), &name_off) in syms.iter().zip(&name_offsets) {
+        dynsym.extend_from_slice(&name_off.to_le_bytes());
+        dynsym.push(info);
+        dynsym.push(0); // STV_DEFAULT
+        dynsym.extend_from_slice(&shndx.to_le_bytes());
+        dynsym.extend_from_slice(&0u64.to_le_bytes()); // st_value
+        dynsym.extend_from_slice(&0u64.to_le_bytes()); // st_size
+    }
+
+    let shoff: u64 = 64;
+    let text_off: u64 = 64 + 4 * 64;
+    let dynstr_off: u64 = text_off + 16;
+    let dynsym_off: u64 = (dynstr_off + dynstr.len() as u64 + 7) & !7;
+
+    let mut buf = Vec::new();
+    // ELF64 header (64 bytes)
+    buf.extend_from_slice(b"\x7fELF");
+    buf.extend_from_slice(&[2, 1, 1, 0]); // 64-bit, LE, v1, SysV
+    buf.extend_from_slice(&[0; 8]);
+    buf.extend_from_slice(&3u16.to_le_bytes()); // ET_DYN
+    buf.extend_from_slice(&62u16.to_le_bytes()); // EM_X86_64
+    buf.extend_from_slice(&1u32.to_le_bytes()); // e_version
+    buf.extend_from_slice(&0u64.to_le_bytes()); // e_entry
+    buf.extend_from_slice(&0u64.to_le_bytes()); // e_phoff
+    buf.extend_from_slice(&shoff.to_le_bytes());
+    buf.extend_from_slice(&0u32.to_le_bytes()); // e_flags
+    buf.extend_from_slice(&64u16.to_le_bytes()); // e_ehsize
+    buf.extend_from_slice(&0u16.to_le_bytes()); // e_phentsize
+    buf.extend_from_slice(&0u16.to_le_bytes()); // e_phnum
+    buf.extend_from_slice(&64u16.to_le_bytes()); // e_shentsize
+    buf.extend_from_slice(&4u16.to_le_bytes()); // e_shnum
+    buf.extend_from_slice(&2u16.to_le_bytes()); // e_shstrndx (points to SHT_STRTAB)
+
+    let push_shdr = |buf: &mut Vec<u8>,
+                     sh_type: u32,
+                     sh_flags: u64,
+                     sh_offset: u64,
+                     sh_size: u64,
+                     sh_link: u32,
+                     sh_entsize: u64| {
+        buf.extend_from_slice(&0u32.to_le_bytes()); // sh_name
+        buf.extend_from_slice(&sh_type.to_le_bytes());
+        buf.extend_from_slice(&sh_flags.to_le_bytes());
+        buf.extend_from_slice(&0u64.to_le_bytes()); // sh_addr
+        buf.extend_from_slice(&sh_offset.to_le_bytes());
+        buf.extend_from_slice(&sh_size.to_le_bytes());
+        buf.extend_from_slice(&sh_link.to_le_bytes());
+        buf.extend_from_slice(&0u32.to_le_bytes()); // sh_info
+        buf.extend_from_slice(&8u64.to_le_bytes()); // sh_addralign
+        buf.extend_from_slice(&sh_entsize.to_le_bytes());
+    };
+    push_shdr(&mut buf, 0, 0, 0, 0, 0, 0); // NULL
+    push_shdr(&mut buf, 1, 6, text_off, 16, 0, 0); // .text (SHT_PROGBITS, ALLOC|EXECINSTR)
+    push_shdr(&mut buf, 3, 2, dynstr_off, dynstr.len() as u64, 0, 0); // .dynstr
+    push_shdr(&mut buf, 11, 2, dynsym_off, dynsym.len() as u64, 2, 24); // .dynsym
+
+    buf.resize(usize::try_from(dynstr_off).unwrap(), 0);
+    buf.extend_from_slice(&dynstr);
+    buf.resize(usize::try_from(dynsym_off).unwrap(), 0);
+    buf.extend_from_slice(&dynsym);
+    buf
+}
+
+/// Builds a minimal valid 64-bit little-endian Mach-O dylib with a single
+/// export-trie symbol.
+fn minimal_macho64(export_name: &str) -> Vec<u8> {
+    let mut trie = Vec::new();
+    let edge = format!("{export_name}\0");
+    // Root node: terminal_size=0, child_count=1, edge cstr, child_offset (1-byte ULEB128)
+    let child_off = u8::try_from(2 + edge.len() + 1).unwrap();
+    trie.push(0); // terminal_size
+    trie.push(1); // child_count
+    trie.extend_from_slice(edge.as_bytes());
+    trie.push(child_off);
+    // Leaf node: terminal_size=2, flags=0, addr=0, child_count=0
+    trie.push(2);
+    trie.push(0);
+    trie.push(0);
+    trie.push(0);
+
+    let mut buf = Vec::new();
+    // mach_header_64 (32 bytes)
+    buf.extend_from_slice(&0xfeed_facfu32.to_le_bytes()); // MH_MAGIC_64
+    buf.extend_from_slice(&0x0100_0007u32.to_le_bytes()); // CPU_TYPE_X86_64
+    buf.extend_from_slice(&3u32.to_le_bytes()); // CPU_SUBTYPE_X86_64_ALL
+    buf.extend_from_slice(&6u32.to_le_bytes()); // MH_DYLIB
+    buf.extend_from_slice(&1u32.to_le_bytes()); // ncmds
+    buf.extend_from_slice(&16u32.to_le_bytes()); // sizeofcmds
+    buf.extend_from_slice(&0u32.to_le_bytes()); // flags
+    buf.extend_from_slice(&0u32.to_le_bytes()); // reserved
+                                                // LC_DYLD_EXPORTS_TRIE (0x80000033, 16 bytes)
+    buf.extend_from_slice(&0x8000_0033u32.to_le_bytes());
+    buf.extend_from_slice(&16u32.to_le_bytes());
+    buf.extend_from_slice(&48u32.to_le_bytes()); // dataoff
+    buf.extend_from_slice(&u32::try_from(trie.len()).unwrap().to_le_bytes());
+    buf.extend_from_slice(&trie);
+    buf
+}
+
+#[test]
+fn entry_point_note_for_abi_verifies_elf_macho_and_commit_hash_exports() {
+    use std::path::Path;
+    const GLOBAL_FUNC: u8 = (1 << 4) | 2;
+    const GLOBAL_OBJ: u8 = (1 << 4) | 1;
+    const LOCAL_FUNC: u8 = 2;
+
+    let out = Path::new("my_ext.duckdb_extension");
+    // ELF with one valid export plus symbols that must be filtered out:
+    // undefined (shndx=0), non-text (GLOBAL_OBJ), local scope (LOCAL_FUNC),
+    // and empty stem ("_init_c_api").
+    let elf_v1 = minimal_elf64(&[
+        ("my_ext_init_c_api", GLOBAL_FUNC, 1),
+        ("undef_init_c_api", GLOBAL_FUNC, 0),
+        ("obj_init_c_api", GLOBAL_OBJ, 1),
+        ("local_init_c_api", LOCAL_FUNC, 1),
+        ("_init_c_api", GLOBAL_FUNC, 1),
+    ]);
+    assert_eq!(
+        entry::entry_point_note_for_abi(&elf_v1, out, "C_STRUCT", "v1.2.0"),
+        None
+    );
+    // Filtered symbols must NOT appear as valid exports for any extension name.
+    let wrong_name = entry::entry_point_note_for_abi(
+        &elf_v1,
+        Path::new("other.duckdb_extension"),
+        "C_STRUCT",
+        "v1.2.0",
+    )
+    .expect("other is not exported");
+    assert!(
+        wrong_name.starts_with("the input exports `my_ext_init_c_api`,"),
+        "{wrong_name}"
+    );
+    assert!(!wrong_name.contains("`undef_init_c_api`"), "{wrong_name}");
+    assert!(!wrong_name.contains("`obj_init_c_api`"), "{wrong_name}");
+    assert!(!wrong_name.contains("`local_init_c_api`"), "{wrong_name}");
+    assert!(!wrong_name.contains("`_init_c_api`"), "{wrong_name}");
+    for ignored in ["undef", "obj", "local"] {
+        assert!(
+            entry::entry_point_note_for_abi(
+                &elf_v1,
+                Path::new(&format!("{ignored}.duckdb_extension")),
+                "C_STRUCT",
+                "v1.2.0",
+            )
+            .is_some(),
+            "{ignored} must not count as a valid export"
+        );
+    }
+
+    // Commit-hash C_STRUCT_UNSTABLE accepts either v1 or v2 matching export.
+    assert_eq!(
+        entry::entry_point_note_for_abi(&elf_v1, out, "C_STRUCT_UNSTABLE", "abcdef1234"),
+        None
+    );
+    let elf_v2 = minimal_elf64(&[("my_ext_init_c_api_v2", GLOBAL_FUNC, 1)]);
+    assert_eq!(
+        entry::entry_point_note_for_abi(&elf_v2, out, "C_STRUCT_UNSTABLE", "abcdef1234"),
+        None
+    );
+    // Mixed binary: v1 matches `my_ext` while v2 exports a different name; must still pass (`||`).
+    let elf_mixed = minimal_elf64(&[
+        ("my_ext_init_c_api", GLOBAL_FUNC, 1),
+        ("other_init_c_api_v2", GLOBAL_FUNC, 1),
+    ]);
+    assert_eq!(
+        entry::entry_point_note_for_abi(&elf_mixed, out, "C_STRUCT_UNSTABLE", "abcdef1234"),
+        None
+    );
+    // Commit-hash mismatch reports the mismatched v2 or v1 symbol, or neither.
+    let other_out = Path::new("other.duckdb_extension");
+    let note_v2 =
+        entry::entry_point_note_for_abi(&elf_v2, other_out, "C_STRUCT_UNSTABLE", "abcdef1234")
+            .unwrap();
+    assert!(note_v2.contains("`my_ext_init_c_api_v2`"), "{note_v2}");
+    let note_v1 =
+        entry::entry_point_note_for_abi(&elf_v1, other_out, "C_STRUCT_UNSTABLE", "abcdef1234")
+            .unwrap();
+    assert!(note_v1.contains("`my_ext_init_c_api`"), "{note_v1}");
+    let elf_none = minimal_elf64(&[("unrelated", GLOBAL_FUNC, 1)]);
+    let note_none =
+        entry::entry_point_note_for_abi(&elf_none, out, "C_STRUCT_UNSTABLE", "abcdef1234").unwrap();
+    assert!(note_none.contains("neither"), "{note_none}");
+    let note_bad =
+        entry::entry_point_note_for_abi(b"not-a-binary", out, "C_STRUCT_UNSTABLE", "abcdef1234")
+            .unwrap();
+    assert!(note_bad.contains("cannot verify exports"), "{note_bad}");
+
+    // Mach-O strips leading `_` from export names.
+    let macho = minimal_macho64("_my_ext_init_c_api");
+    assert_eq!(
+        entry::entry_point_note_for_abi(&macho, out, "C_STRUCT", "v1.2.0"),
+        None
+    );
+}
+
+#[test]
+fn run_with_exercises_help_warnings_export_check_wasm_cpp_and_dump() {
+    use std::ffi::OsString;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let elf_ok = minimal_elf64(&[("demo_init_c_api", (1 << 4) | 2, 1)]);
+    let elf_wrong = minimal_elf64(&[("other_init_c_api", (1 << 4) | 2, 1)]);
+    let in_ok = dir.path().join("libdemo.so");
+    let in_wrong = dir.path().join("libother.so");
+    std::fs::write(&in_ok, &elf_ok).unwrap();
+    std::fs::write(&in_wrong, &elf_wrong).unwrap();
+
+    let args = |xs: &[&str]| -> Vec<OsString> { xs.iter().map(OsString::from).collect() };
+
+    // --help prints usage.
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    super::run_with(&args(&["append_metadata", "--help"]), &mut out, &mut err).unwrap();
+    assert!(String::from_utf8(out).unwrap().contains("--abi-type"));
+
+    // Matching ELF + .duckdb_extension + --dump: no warnings, dumps fields.
+    let out_ext = dir.path().join("demo.duckdb_extension");
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    super::run_with(
+        &args(&[
+            "append_metadata",
+            in_ok.to_str().unwrap(),
+            out_ext.to_str().unwrap(),
+            "--platform",
+            "linux_amd64",
+            "--dump",
+        ]),
+        &mut out,
+        &mut err,
+    )
+    .unwrap();
+    let stdout = String::from_utf8(out).unwrap();
+    let stderr = String::from_utf8(err).unwrap();
+    assert!(stdout.contains("Metadata fields"), "{stdout}");
+    assert!(stdout.contains("C_STRUCT"), "{stdout}");
+    assert!(stderr.is_empty(), "expected no warnings, got: {stderr}");
+
+    // Mismatched ELF + non-.duckdb_extension suffix: emits BOTH warnings.
+    let out_bad_ext = dir.path().join("demo.bin");
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    super::run_with(
+        &args(&[
+            "append_metadata",
+            in_wrong.to_str().unwrap(),
+            out_bad_ext.to_str().unwrap(),
+            "--platform",
+            "linux_amd64",
+        ]),
+        &mut out,
+        &mut err,
+    )
+    .unwrap();
+    let stderr = String::from_utf8(err).unwrap();
+    assert!(stderr.contains(".duckdb_extension suffix"), "{stderr}");
+    assert!(stderr.contains("`other_init_c_api`"), "{stderr}");
+
+    // CPP and --wasm skip entry-point export checks.
+    let out_cpp = dir.path().join("cpp.duckdb_extension");
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    super::run_with(
+        &args(&[
+            "append_metadata",
+            in_wrong.to_str().unwrap(),
+            out_cpp.to_str().unwrap(),
+            "--abi-type",
+            "CPP",
+            "--duckdb-version",
+            "v1.5.6",
+            "--platform",
+            "linux_amd64",
+        ]),
+        &mut out,
+        &mut err,
+    )
+    .unwrap();
+    assert_eq!(String::from_utf8(err).unwrap(), "");
+
+    let out_wasm = dir.path().join("w.duckdb_extension");
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    super::run_with(
+        &args(&[
+            "append_metadata",
+            in_wrong.to_str().unwrap(),
+            out_wasm.to_str().unwrap(),
+            "--wasm",
+            "--platform",
+            "wasm_mvp",
+        ]),
+        &mut out,
+        &mut err,
+    )
+    .unwrap();
+    assert_eq!(String::from_utf8(err).unwrap(), "");
 }

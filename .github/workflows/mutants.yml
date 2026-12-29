@@ -73,22 +73,20 @@ jobs:
         run: |
           echo "::group::cargo-mutants execution log"
 
-          # `--output` names the PARENT directory: cargo-mutants writes its
-          # results to `<output>/mutants.out/`. Passing `mutants.out` put them
-          # in `mutants.out/mutants.out/`, where the report step below never
-          # looked -- so every count read 0, the score printed 100%, and the
-          # job passed green no matter how many mutants survived.
+          # Run cargo-mutants per workspace package with each package's own valid
+          # feature set (`quack-rs` does not define `bundled-test-prebuilt`, so
+          # passing it to `--workspace` makes every `quack-rs` mutant unviable).
+          # `--output .` writes merged results to `./mutants.out/` for
+          # `scripts/mutants-report.sh` and preserves per-package outputs under
+          # `./mutants.out/packages/<pkg>/`.
           set +e
-          cargo mutants \
-            --workspace \
-            --features duckdb-2-0,capi-v2-unstable,bundled-test-prebuilt \
+          python3 scripts/run-workspace-mutants.py \
+            --mode full \
             --output . \
             --timeout 120 \
-            --jobs 4 2>&1 | tee /tmp/mutants-run.log
-          # `${PIPESTATUS[0]}`, not `$?`: these steps run under the default
-          # shell (`bash -e`, no `pipefail`), so `$?` after a pipeline is
-          # `tee`'s status -- always 0 -- and never cargo-mutants'.
-          MUTANTS_EXIT=${PIPESTATUS[0]}
+            --jobs 4 \
+            --log-file /tmp/mutants-run.log
+          MUTANTS_EXIT=$?
           set -e
 
           echo "::endgroup::"
@@ -218,69 +216,33 @@ jobs:
         run: |
           echo "::group::cargo-mutants execution log"
 
-          # `--file` for each changed source file.
+          # Partition changed files by package and run cargo-mutants per package
+          # with each package's valid feature set (`quack-rs` has
+          # `duckdb-2-0,capi-v2-unstable` and `--lib`; `quack-rs-tools` adds
+          # `bundled-test-prebuilt` and `--bins`).
+          #
           # CHANGED_FILES arrives through `env:`, NOT through workflow
           # expression interpolation. An interpolated value is substituted into
           # the script before bash parses it, so a PR adding `src/x$(...).rs`
           # would execute that on the runner. Git does not quote `$`, a
           # backtick, `;` or `&` in a path.
-          IFS=',' read -ra CHANGED <<< "$CHANGED_FILES"
-          ARGS=()
-          for f in "${CHANGED[@]}"; do
-            [ -n "$f" ] && ARGS+=(--file "$f")
-          done
-
-          # Re-apply .cargo/mutants.toml `exclude_globs` and `exclude_re` as CLI
-          # flags using Python's stdlib `tomllib` (avoiding brittle sed/grep on
-          # TOML arrays). `--file` bypasses config excludes, so without this an
-          # edit to an excluded module (test helper / FFI wrapper) gets mutated
-          # and reports unkillable "missed" mutants. `.cargo/mutants.toml` stays
-          # the single source of truth — including its surgical `ErrorData` FFI
-          # method exclusions (rather than a blanket `--exclude-re ErrorData`).
-          while IFS= read -r glob; do
-            [ -n "$glob" ] && ARGS+=(--exclude "$glob")
-          done < <(python3 -c 'import tomllib; cfg = tomllib.load(open(".cargo/mutants.toml", "rb")); print("\n".join(cfg.get("exclude_globs", [])))')
-
-          while IFS= read -r re; do
-            [ -n "$re" ] && ARGS+=(--exclude-re "$re")
-          done < <(python3 -c 'import tomllib; cfg = tomllib.load(open(".cargo/mutants.toml", "rb")); print("\n".join(cfg.get("exclude_re", [])))')
-
-          # `--features duckdb-2-0,capi-v2-unstable` is explicit as well as in
-          # .cargo/mutants.toml: until the config moved there (Sept 2026)
-          # cargo-mutants never read it, and the flag keeps the job correct if
-          # it moves again. Without it the duckdb-1-5 / duckdb-2-0 /
-          # capi-v2-unstable-gated code (type_id's 1.5 type arms, error_data,
-          # arrow bridge, v2 entry point and handles) is cfg'd out — its
-          # mutations would be inert and reported as false "missed".
           #
-          # Library and binary unit tests kill mutants with FAST, deterministic *unit*
-          # tests: the bundled-DuckDB integration suite is slow, and run
-          # per-mutant under --jobs its contention misclassifies caught mutants.
-          # `--output` names the PARENT directory: cargo-mutants writes its
-          # results to `<output>/mutants.out/`. Passing `mutants.out` put them
-          # in `mutants.out/mutants.out/`, where the report step below never
-          # looked -- so every count read 0, the score printed 100%, and the
-          # job passed green no matter how many mutants survived.
-          # `--shard k/n` with `--sharding round-robin`: mutant i goes to shard
-          # i % n, which spreads the slow files over all shards. (The default,
-          # `slice`, hands each shard a consecutive run of mutants in file
-          # order.) A shard with no mutants -- more shards than mutants, on a
-          # small pull request -- finds nothing to test and exits 0, which the
-          # report below accepts for an incremental run.
+          # `scripts/run-workspace-mutants.py` also re-applies `.cargo/mutants.toml`
+          # `exclude_globs` and `exclude_re` via Python's stdlib `tomllib` (since
+          # `--file` bypasses config excludes), applies round-robin sharding
+          # (`--shard k/n --sharding round-robin`) to each active package, merges
+          # results into `./mutants.out/`, and combines exit codes for
+          # `scripts/mutants-report.sh`.
           set +e
-          cargo mutants "${ARGS[@]}" \
-            --workspace \
-            --features duckdb-2-0,capi-v2-unstable,bundled-test-prebuilt \
-            --cargo-arg=--lib --cargo-arg=--bins \
+          python3 scripts/run-workspace-mutants.py \
+            --mode incremental \
+            --files-csv "$CHANGED_FILES" \
             --output . \
             --shard "${SHARD}/${SHARDS}" \
-            --sharding round-robin \
             --timeout 120 \
-            --jobs 4 2>&1 | tee /tmp/mutants-run.log
-          # `${PIPESTATUS[0]}`, not `$?`: these steps run under the default
-          # shell (`bash -e`, no `pipefail`), so `$?` after a pipeline is
-          # `tee`'s status -- always 0 -- and never cargo-mutants'.
-          MUTANTS_EXIT=${PIPESTATUS[0]}
+            --jobs 4 \
+            --log-file /tmp/mutants-run.log
+          MUTANTS_EXIT=$?
           set -e
 
           echo "::endgroup::"

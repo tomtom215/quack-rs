@@ -623,3 +623,88 @@ fn med13_yaml_escaped_trailing_space_and_merge_key_parity() {
         parsed.warnings
     );
 }
+
+#[test]
+fn med13_yaml_merge_sequences_chained_anchors_and_depth_boundaries() {
+    use core::fmt::Write as _;
+
+    // Anchor resolving to sequence of mappings is valid for `<<: *s`, whereas a
+    // sequence containing a non-mapping scalar must be rejected.
+    let valid_merge_seq = "extension:\n  name: ext\n  description: d\n  language: Rust\n  \
+                           build: cargo\n  license: MIT\n  maintainers:\n    - alice\n\
+                           repo:\n  github: org/ext\n  ref: main\n\
+                           docs:\n  a: &seq_maps [{k: 1}]\n  b:\n    <<: *seq_maps\n";
+    assert!(
+        super::parse_description_yml(valid_merge_seq).is_ok(),
+        "sequence of mappings alias must be accepted by merge key"
+    );
+    let invalid_merge_seq = "extension:\n  name: ext\n  description: d\n  language: Rust\n  \
+                             build: cargo\n  license: MIT\n  maintainers:\n    - alice\n\
+                             repo:\n  github: org/ext\n  ref: main\n\
+                             docs:\n  a: &seq_mixed [{k: 1}, 2]\n  b:\n    <<: *seq_mixed\n";
+    assert!(
+        super::parse_description_yml(invalid_merge_seq).is_err(),
+        "sequence containing non-mapping alias must be rejected by merge key"
+    );
+
+    // Multiline distinct-name anchor (`&a\n  &b 1`) and multiline anchor-to-alias (`&a\n  *a`)
+    // must be rejected via the `anchored` guard even at shallow depth.
+    for chained in ["docs:\n  x: &a\n    &b 1\n", "docs:\n  x: &a\n    *a\n"] {
+        let full = format!(
+            "extension:\n  name: ext\n  description: d\n  language: Rust\n  \
+             build: cargo\n  license: MIT\n  maintainers:\n    - alice\n\
+             repo:\n  github: org/ext\n  ref: main\n{chained}"
+        );
+        let err = super::parse_description_yml(&full).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("cannot be another anchor or an alias"),
+            "{chained:?}: {err}"
+        );
+    }
+
+    // Exact MAX_DEPTH (64) boundary for flow anchor, block anchor, and next-line scalar.
+    let prefix = "extension:\n  name: ext\n  description: d\n  language: Rust\n  \
+                  build: cargo\n  license: MIT\n  maintainers:\n    - alice\n\
+                  repo:\n  github: org/ext\n  ref: main\ndocs:\n";
+    // Flow: root(0) -> docs(1) -> k(2) -> 62 nested `[` -> depth 64; `&a 1` calls node(65) > 64.
+    let flow_deep = format!("{prefix}  k: {}&a 1{}\n", "[".repeat(62), "]".repeat(62));
+    assert!(
+        super::parse_description_yml(&flow_deep).is_err(),
+        "flow anchor at MAX_DEPTH must fail depth check"
+    );
+    // Block mapping nested to the exact depth where a plain scalar leaf is STILL accepted
+    // (depth == MAX_DEPTH), so adding `+ 1` in `parse_anchor_value` or `on_following_lines`
+    // crosses `MAX_DEPTH` while `depth - 1` or `depth * 1` would wrongly succeed.
+    let mut exact_depth = None;
+    for levels in 55..=66 {
+        let mut candidate = String::from(prefix);
+        for lvl in 1..=levels {
+            let indent = " ".repeat(lvl * 2);
+            let _ = writeln!(candidate, "{indent}k{lvl}:");
+        }
+        let leaf_indent = " ".repeat((levels + 1) * 2);
+        let plain_ok =
+            super::parse_description_yml(&format!("{candidate}{leaf_indent}leaf: 1\n")).is_ok();
+        let deeper_err = super::parse_description_yml(&format!(
+            "{candidate}{leaf_indent}k_extra:\n{leaf_indent}  leaf: 1\n"
+        ))
+        .is_err();
+        if plain_ok && deeper_err {
+            exact_depth = Some((candidate, leaf_indent));
+            break;
+        }
+    }
+    let (nested, leaf_indent) =
+        exact_depth.expect("must locate exact MAX_DEPTH boundary for block mappings");
+    let block_anchor_deep = format!("{nested}{leaf_indent}leaf: &a 1\n");
+    assert!(
+        super::parse_description_yml(&block_anchor_deep).is_err(),
+        "block anchor at exact MAX_DEPTH must fail depth check"
+    );
+    let next_line_scalar_deep = format!("{nested}{leaf_indent}leaf:\n{leaf_indent}  \"v\"\n");
+    assert!(
+        super::parse_description_yml(&next_line_scalar_deep).is_err(),
+        "next-line scalar at exact MAX_DEPTH must fail depth check"
+    );
+}

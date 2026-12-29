@@ -611,8 +611,7 @@ static CACHED_ENGINE_VERSION: core::sync::atomic::AtomicU64 = core::sync::atomic
 /// succeeded but returned a string without a parseable `vX.Y.Z` prefix,
 /// preventing repeated `catch_unwind` + FFI probes on every temporal check
 /// (`MED-10`).
-#[cfg(not(test))]
-const UNPARSEABLE_VERSION_SENTINEL: u64 = 2_u64 << 56;
+const UNPARSEABLE_VERSION_SENTINEL: u64 = u64::from_be_bytes([2, 0, 0, 0, 0, 0, 0, 0]);
 
 /// Parses a `vX.Y.Z` prefix, stripping optional `-dev...` / `+build...`
 /// suffixes (used only for runtime capability detection in
@@ -1691,11 +1690,14 @@ mod tests {
     fn pack_and_unpack_engine_version_roundtrips_all_components() {
         assert_eq!(unpack_engine_version(0), None);
         assert_eq!(unpack_engine_version(0x00FF_FFFF_FFFF_FFFF), None);
+        assert_ne!(UNPARSEABLE_VERSION_SENTINEL, 0);
+        assert_eq!(unpack_engine_version(UNPARSEABLE_VERSION_SENTINEL), None);
 
         for (ma, mi, pa) in [(0, 0, 0), (1, 5, 6), (2, 0, 1), (0x1234, 0x5678, 0x9ABC)] {
             let packed = pack_engine_version(ma, mi, pa);
             assert_ne!(packed, 0);
             assert_ne!(packed, 1);
+            assert_ne!(packed, UNPARSEABLE_VERSION_SENTINEL);
             assert_eq!(unpack_engine_version(packed), Some((ma, mi, pa)));
         }
 

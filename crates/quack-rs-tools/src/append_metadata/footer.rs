@@ -117,6 +117,13 @@ pub fn existing_stamp_len(data: &[u8]) -> Option<usize> {
 }
 
 pub fn dump_fields(metadata: &[u8; METADATA_SIZE]) {
+    let _ = dump_fields_to(metadata, &mut std::io::stdout());
+}
+
+pub(super) fn dump_fields_to(
+    metadata: &[u8; METADATA_SIZE],
+    out: &mut impl std::io::Write,
+) -> std::io::Result<()> {
     const FIELD_NAMES: [&str; NUM_FIELDS] = [
         "reserved",
         "reserved",
@@ -127,8 +134,13 @@ pub fn dump_fields(metadata: &[u8; METADATA_SIZE]) {
         "platform",
         "magic",
     ];
-    println!("\nMetadata fields (on-disk order):");
+    writeln!(out, "\nMetadata fields (on-disk order):")?;
     for (i, name) in FIELD_NAMES.iter().enumerate() {
-        println!("  Field {i} [{name:20}]: {:?}", field_text(metadata, i));
+        writeln!(
+            out,
+            "  Field {i} [{name:20}]: {:?}",
+            field_text(metadata, i)
+        )?;
     }
+    Ok(())
 }

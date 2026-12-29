@@ -351,11 +351,54 @@ fn med14_scaffolds_duckdb_2_0_and_capi_v2_unstable_projects() {
         "{cargo_v2}"
     );
     assert!(cargo_v2.contains("version = \"~1.20001.0\""), "{cargo_v2}");
+    assert!(cargo_v2.contains("# Pinned to the bindings"), "{cargo_v2}");
+    assert!(cargo.contains("# Pinned to the DuckDB"), "{cargo}");
     let lib_v2 = file(&scaffold_v2.files, "src/lib.rs");
     assert!(lib_v2.contains("quack_rs::v2_entry_point!"), "{lib_v2}");
     assert!(lib_v2.contains("my_analytics_init_c_api_v2"), "{lib_v2}");
+    // Short name (<= 60 arg chars) stays single-line; long name (> 60) wraps multiline.
+    assert!(
+        lib_v2.contains(
+            "quack_rs::v2_entry_point!(my_analytics_init_c_api_v2, |ext, ctx| register(ext, ctx));"
+        ),
+        "{lib_v2}"
+    );
+    let long_v2 = generate_scaffold_with_warnings(&ScaffoldConfig {
+        name: "very_long_extension_name".to_string(),
+        ..capi_v2
+    })
+    .unwrap();
+    let long_lib_v2 = file(&long_v2.files, "src/lib.rs");
+    assert!(
+        long_lib_v2.contains(
+            "quack_rs::v2_entry_point!(\n    very_long_extension_name_init_c_api_v2,\n    |ext, ctx| register(ext, ctx)\n);"
+        ),
+        "{long_lib_v2}"
+    );
     let mk_v2 = file(&scaffold_v2.files, "Makefile");
     assert!(mk_v2.contains("USE_UNSTABLE_C_API=1"), "{mk_v2}");
     assert!(mk_v2.contains("TARGET_DUCKDB_VERSION=v2.0.1"), "{mk_v2}");
     assert!(file(&scaffold_v2.files, ".gitmodules").contains("\tbranch = v2.0-cyanoptera\n"));
+
+    // Generated crate name & linked DuckDB host library collisions.
+    for crate_name in ["std", "quack_rs", "libduckdb_sys"] {
+        let err = generate_scaffold(&ScaffoldConfig {
+            name: crate_name.to_string(),
+            ..valid_config()
+        })
+        .unwrap_err();
+        assert!(
+            err.as_str().contains("generated Rust crate name"),
+            "{crate_name}: {err}"
+        );
+    }
+    let duckdb_err = generate_scaffold(&ScaffoldConfig {
+        name: "duckdb".to_string(),
+        ..valid_config()
+    })
+    .unwrap_err();
+    assert!(
+        duckdb_err.as_str().contains("libduckdb"),
+        "duckdb: {duckdb_err}"
+    );
 }

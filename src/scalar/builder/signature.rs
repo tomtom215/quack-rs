@@ -271,17 +271,13 @@ fn first_overlap(shapes: &[Shape<'_>]) -> Option<(usize, usize)> {
     let mut varargs_seen: Vec<usize> = Vec::new();
     for (j, &shape) in shapes.iter().enumerate() {
         if shape.varargs.is_none() {
-            let mut earliest = fixed_seen.get(shape.fixed).copied();
-            for &i in &varargs_seen {
-                if earliest.is_some_and(|e| i >= e) {
-                    break;
-                }
-                if shapes_overlap(shapes[i], shape) {
-                    earliest = Some(i);
-                    break;
-                }
+            if let Some(i) = fixed_seen.get(shape.fixed).copied() {
+                return Some((i, j));
             }
-            if let Some(i) = earliest {
+            if let Some(&i) = varargs_seen
+                .iter()
+                .find(|&&i| shapes_overlap(shapes[i], shape))
+            {
                 return Some((i, j));
             }
             fixed_seen.insert(shape.fixed, j);

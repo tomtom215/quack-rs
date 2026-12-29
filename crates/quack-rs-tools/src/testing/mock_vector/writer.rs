@@ -721,9 +721,6 @@ pub(super) fn canonical_bit(bytes: &[u8]) -> bool {
 
 /// Mirrors `VectorWriter::try_write_bignum`'s `DuckDB` canonical `BIGNUM` check.
 pub(super) const fn canonical_bignum(bytes: &[u8]) -> bool {
-    if bytes.len() > MAX_STRING_LEN {
-        return false;
-    }
     let [hi, mid, lo, first, ..] = *bytes else {
         return false;
     };

@@ -216,4 +216,225 @@ fn med14_cli_supports_double_dash_and_duckdb_2_0_and_capi_v2_flags() {
     let scaffold = generate_scaffold_with_warnings(&args_v2.config).unwrap();
     let text = next_steps(&args_v2.config, &args_v2.dir, &scaffold.files);
     assert!(text.contains("--abi-type C_STRUCT_UNSTABLE"), "{text}");
+
+    // `cli::help` includes program name and flags.
+    let help = cli::help("quack_scaffold");
+    assert!(
+        help.contains("quack_scaffold") && help.contains("--duckdb-2-0"),
+        "{help}"
+    );
+
+    // Non-`--` positional containing `=` is kept intact as `<name>`, and bare `-` is
+    // treated as a positional rather than an unknown flag.
+    let eq_name = parse_ok(&format!("a=b {REQUIRED}"));
+    assert_eq!(eq_name.config.name, "a=b");
+    let dash_name = parse_ok(&format!("- {REQUIRED}"));
+    assert_eq!(dash_name.config.name, "-");
+
+    // `--version` missing value gives the Cargo-package hint.
+    let ver_err = parse_err(&format!("demo {REQUIRED} --version"));
+    assert!(ver_err.contains("Cargo package"), "{ver_err}");
+}
+
+#[test]
+fn write_project_and_helpers_enforce_safety_atomicity_and_overwrites() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let mk_file = |p: &str, c: &str| GeneratedFile {
+        path: p.to_string(),
+        content: c.to_string(),
+    };
+
+    // 1. Fresh non-existent directory succeeds (exercises NotFound on dir and files).
+    let fresh = tmp.path().join("fresh_proj");
+    let files = vec![
+        mk_file("Cargo.toml", "v1"),
+        mk_file("src/lib.rs", "fn a() {}"),
+        mk_file("src/sub/mod.rs", "pub mod x;"),
+    ];
+    write::write_project(&fresh, &files, false).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(fresh.join("Cargo.toml")).unwrap(),
+        "v1"
+    );
+    assert_eq!(
+        std::fs::read_to_string(fresh.join("src/sub/mod.rs")).unwrap(),
+        "pub mod x;"
+    );
+
+    // 2. Target `dir` is a regular file -> refused.
+    let not_a_dir = tmp.path().join("regular_file");
+    std::fs::write(&not_a_dir, b"x").unwrap();
+    let err = write::write_project(&not_a_dir, &files, false).unwrap_err();
+    assert!(err.contains("not a directory"), "{err}");
+
+    // 3. Target file path is an existing directory -> refused BEFORE writing any earlier file.
+    let dir_collision = tmp.path().join("dir_collision");
+    std::fs::create_dir_all(dir_collision.join("Cargo.toml")).unwrap();
+    let two_files = vec![mk_file("first.txt", "nope"), mk_file("Cargo.toml", "v1")];
+    let err = write::write_project(&dir_collision, &two_files, true).unwrap_err();
+    assert!(err.contains("is a directory"), "{err}");
+    assert!(
+        !dir_collision.join("first.txt").exists(),
+        "pre-check must refuse before writing earlier files"
+    );
+
+    // 4. Existing files without force: exact NAMED (5) omits "and N more"; 6 includes "and 1 more".
+    let five_dir = tmp.path().join("five");
+    let six_files: Vec<_> = (0..6)
+        .map(|i| mk_file(&format!("f{i}.txt"), "old"))
+        .collect();
+    write::write_project(&five_dir, &six_files[..5], false).unwrap();
+    let err5 = write::write_project(&five_dir, &six_files[..5], false).unwrap_err();
+    assert!(
+        err5.contains("already has") && !err5.contains("more"),
+        "{err5}"
+    );
+    std::fs::write(five_dir.join("f5.txt"), "old").unwrap();
+    let err6 = write::write_project(&five_dir, &six_files, false).unwrap_err();
+    assert!(err6.contains("and 1 more"), "{err6}");
+
+    // 5. Force overwrite replaces existing files and retries past a colliding temp file.
+    let pid = std::process::id();
+    let colliding_tmp = fresh.join(format!(".quack_scaffold_tmp_{pid}_0_0"));
+    std::fs::write(&colliding_tmp, b"busy").unwrap();
+    let updated = vec![mk_file("Cargo.toml", "v2"), mk_file("new.txt", "added")];
+    write::write_project(&fresh, &updated, true).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(fresh.join("Cargo.toml")).unwrap(),
+        "v2"
+    );
+    assert_eq!(
+        std::fs::read_to_string(fresh.join("new.txt")).unwrap(),
+        "added"
+    );
+    assert!(
+        colliding_tmp.exists(),
+        "colliding sibling must not be clobbered"
+    );
+}
+
+#[test]
+fn write_helpers_refuse_dirs_symlinks_and_io_errors() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let fresh = tmp.path().join("fresh_proj");
+    std::fs::create_dir(&fresh).unwrap();
+    std::fs::write(fresh.join("Cargo.toml"), b"v2").unwrap();
+    let not_a_dir = tmp.path().join("regular_file");
+    std::fs::write(&not_a_dir, b"x").unwrap();
+
+    // 6. Direct `write_file_safely` checks: !force refuses existing file, force refuses dir,
+    //    force creates missing file cleanly, and non-NotFound error propagates.
+    assert!(write::write_file_safely(&fresh.join("Cargo.toml"), b"x", false, 99).is_err());
+    let sub_dir = fresh.join("a_dir");
+    std::fs::create_dir(&sub_dir).unwrap();
+    assert!(write::write_file_safely(&sub_dir, b"x", true, 99)
+        .unwrap_err()
+        .contains("is a directory"));
+    let brand_new = fresh.join("brand_new.txt");
+    write::write_file_safely(&brand_new, b"ok", true, 99).unwrap();
+    assert_eq!(std::fs::read_to_string(&brand_new).unwrap(), "ok");
+
+    // 7. `ensure_parent_dirs` refuses when an intermediate component is a regular file.
+    let blocked = tmp.path().join("blocked");
+    std::fs::create_dir(&blocked).unwrap();
+    std::fs::write(blocked.join("src"), b"not a dir").unwrap();
+    let err = write::ensure_parent_dirs(&blocked, "src/lib.rs").unwrap_err();
+    assert!(err.contains("not a directory"), "{err}");
+
+    // 8. Non-NotFound / non-AlreadyExists error handling in `write_project`, `check_inside`,
+    //    `ensure_parent_dirs`, and `write_file_safely`.
+    let enotdir_err = write::check_inside(&blocked, "src/child.rs").unwrap_err();
+    assert!(enotdir_err.contains("cannot use"), "{enotdir_err}");
+    // Empty file list ensures line 38's `NotFound` guard is tested directly (not via check_inside).
+    let bad_dir_err = write::write_project(&not_a_dir.join("child"), &[], false).unwrap_err();
+    assert!(bad_dir_err.contains("cannot use"), "{bad_dir_err}");
+    // Non-existent parent directory triggers ENOENT (not AlreadyExists) in write_file_safely.
+    let missing_parent_err =
+        write::write_file_safely(&tmp.path().join("no_such_dir/file.txt"), b"x", true, 1)
+            .unwrap_err();
+    assert!(
+        missing_parent_err.contains("cannot create temporary file"),
+        "{missing_parent_err}"
+    );
+    // Nested missing intermediate dir fails `create_dir` with ENOENT (not AlreadyExists) if
+    // parent is a regular file: use `blocked/src` as `dir`? `create_dir_all` fails first; use
+    // read-only directory on Unix to hit `create_dir` EACCES directly.
+
+    // 9. Symlink and read-only checks (Unix).
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let ro_dir = tmp.path().join("readonly");
+        std::fs::create_dir(&ro_dir).unwrap();
+        std::fs::set_permissions(&ro_dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let ro_err = write::ensure_parent_dirs(&ro_dir, "sub/lib.rs").unwrap_err();
+        std::fs::set_permissions(&ro_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(ro_err.contains("cannot create"), "{ro_err}");
+
+        let sym_root = tmp.path().join("sym_root");
+        std::fs::create_dir(&sym_root).unwrap();
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        let link_dir = sym_root.join("src");
+        symlink(&outside, &link_dir).unwrap();
+
+        assert!(write::check_inside(&sym_root, "src/lib.rs")
+            .unwrap_err()
+            .contains("symbolic link"));
+        let sym_files = [GeneratedFile {
+            path: "src/lib.rs".to_string(),
+            content: "fn a() {}".to_string(),
+        }];
+        assert!(write::write_project(&sym_root, &sym_files, true)
+            .unwrap_err()
+            .contains("symbolic link"));
+        assert!(write::ensure_parent_dirs(&sym_root, "src/lib.rs")
+            .unwrap_err()
+            .contains("symbolic link"));
+
+        let link_file = sym_root.join("Cargo.toml");
+        symlink(outside.join("target.toml"), &link_file).unwrap();
+        assert!(write::write_file_safely(&link_file, b"x", true, 5)
+            .unwrap_err()
+            .contains("symbolic link"));
+    }
+}
+
+#[test]
+fn run_with_handles_help_errors_warnings_and_scaffolding() {
+    use std::ffi::OsString;
+    let args = |xs: &[&str]| -> Vec<OsString> { xs.iter().map(OsString::from).collect() };
+
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    run_with(&args(&["quack_scaffold", "--help"]), &mut out, &mut err).unwrap();
+    assert!(String::from_utf8(out).unwrap().contains("quack_scaffold"));
+
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let parse_e = run_with(&args(&["quack_scaffold"]), &mut out, &mut err).unwrap_err();
+    assert!(parse_e.contains("--help"), "{parse_e}");
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let target = tmp.path().join("out_ext");
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    run_with(
+        &args(&[
+            "quack_scaffold",
+            "demo",
+            "--description",
+            "Demo ext",
+            "--maintainer",
+            "Jane Doe",
+            "--github-repo",
+            "janedoe/duckdb-demo",
+            "--capi-v2-unstable",
+            "--dir",
+            target.to_str().unwrap(),
+        ]),
+        &mut out,
+        &mut err,
+    )
+    .unwrap();
+    assert!(target.join("Cargo.toml").exists());
+    assert!(String::from_utf8(out).unwrap().contains("Next steps:"));
+    assert!(String::from_utf8(err).unwrap().contains("warning:"));
 }

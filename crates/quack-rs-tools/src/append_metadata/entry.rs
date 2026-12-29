@@ -47,7 +47,10 @@ fn entry_point_names_with_suffix(data: &[u8], suffix: &[u8]) -> Vec<String> {
                 names.push(name.to_owned());
             }
         }
-        from = end + suffix.len();
+        let Some(next) = end.checked_add(suffix.len()) else {
+            break;
+        };
+        from = next;
     }
     names
 }

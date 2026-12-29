@@ -368,8 +368,14 @@ mod tests {
         let slot = ScanSlot::new(10_i64);
         {
             let mut guard = slot.acquire().expect("uncontended acquire");
+            assert_eq!(slot.state.load(Ordering::Acquire), SLOT_BUSY);
             *guard += 5;
         }
+        assert_eq!(
+            slot.state.load(Ordering::Acquire),
+            SLOT_FREE,
+            "dropping ScanGuard cleanly must release the slot"
+        );
         {
             let guard = slot.acquire().expect("re-acquire after clean drop");
             assert_eq!(*guard, 15);
@@ -380,6 +386,11 @@ mod tests {
             panic!("boom");
         }));
         assert!(panicked.is_err());
+        assert_eq!(
+            slot.state.load(Ordering::Acquire),
+            SLOT_POISONED,
+            "unwinding through ScanGuard must poison the slot"
+        );
         assert!(slot.acquire().is_none(), "slot must poison on panic");
     }
 

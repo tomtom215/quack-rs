@@ -1319,3 +1319,67 @@ fn shape_of_reads_run_end_indices_only_for_run_end_schemas() {
     assert_eq!(list_shape.indices, None);
     drop(list_schema);
 }
+
+#[test]
+fn shape_of_at_enforces_exact_max_type_nesting_boundary() {
+    use crate::arrow::RawArrowSchema;
+    use crate::table::type_check::MAX_TYPE_NESTING;
+    unsafe extern "C" fn noop_schema_release(schema: *mut RawArrowSchema) {
+        if !schema.is_null() {
+            unsafe { (*schema).release = None };
+        }
+    }
+
+    let i32_fmt = c"i";
+    let str_fmt = c"u";
+
+    let mut raw_leaf = RawArrowSchema::empty();
+    raw_leaf.format = i32_fmt.as_ptr();
+    raw_leaf.release = Some(noop_schema_release);
+    // SAFETY: `raw_leaf` lives across `Shape::of_at` and release is a no-op.
+    let leaf_schema = unsafe { ArrowSchema::from_raw(raw_leaf) };
+    assert_eq!(
+        Shape::of_at(&leaf_schema, MAX_TYPE_NESTING).kind,
+        Kind::Leaf
+    );
+    assert_eq!(
+        Shape::of_at(&leaf_schema, MAX_TYPE_NESTING + 1).kind,
+        Kind::TooDeep
+    );
+    assert_eq!(
+        Shape::of_at(&leaf_schema, MAX_TYPE_NESTING + 2).kind,
+        Kind::TooDeep
+    );
+
+    let mut raw_dict_values = RawArrowSchema::empty();
+    raw_dict_values.format = str_fmt.as_ptr();
+    raw_dict_values.release = Some(noop_schema_release);
+    let mut raw_dict = RawArrowSchema::empty();
+    raw_dict.format = i32_fmt.as_ptr();
+    raw_dict.dictionary = std::ptr::from_mut(&mut raw_dict_values);
+    raw_dict.release = Some(noop_schema_release);
+    // SAFETY: `raw_dict` and `raw_dict_values` live across `Shape::of_at`.
+    let dict_schema = unsafe { ArrowSchema::from_raw(raw_dict) };
+    let at_limit = Shape::of_at(&dict_schema, MAX_TYPE_NESTING);
+    assert_eq!(at_limit.kind, Kind::Leaf);
+    assert_eq!(
+        at_limit.dictionary.as_deref().map(|d| d.kind),
+        Some(Kind::TooDeep)
+    );
+
+    let list_fmt = c"+l";
+    let mut child_schema = RawArrowSchema::empty();
+    child_schema.format = i32_fmt.as_ptr();
+    child_schema.release = Some(noop_schema_release);
+    let mut child_ptrs = [std::ptr::from_mut(&mut child_schema)];
+    let mut raw_list = RawArrowSchema::empty();
+    raw_list.format = list_fmt.as_ptr();
+    raw_list.n_children = 1;
+    raw_list.children = child_ptrs.as_mut_ptr();
+    raw_list.release = Some(noop_schema_release);
+    // SAFETY: `raw_list` and `child_schema` stay alive across `Shape::of_at`.
+    let list_schema = unsafe { ArrowSchema::from_raw(raw_list) };
+    let list_at_limit = Shape::of_at(&list_schema, MAX_TYPE_NESTING);
+    assert_eq!(list_at_limit.children.len(), 1);
+    assert_eq!(list_at_limit.children[0].kind, Kind::TooDeep);
+}

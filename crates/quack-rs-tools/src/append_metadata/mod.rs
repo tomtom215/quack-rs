@@ -26,7 +26,7 @@ pub mod footer;
 pub mod output;
 
 use cli::{Args, Command};
-use footer::{build_metadata, dump_fields, existing_stamp_len, WASM_SECTION_HEADER};
+use footer::{build_metadata, existing_stamp_len, WASM_SECTION_HEADER};
 
 /// Produces the stamped file bytes and 512-byte metadata footer from `data`.
 ///
@@ -74,6 +74,14 @@ pub fn stamp(
 /// failure.
 pub fn run() -> Result<(), String> {
     let raw: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    run_with(&raw, &mut std::io::stdout(), &mut std::io::stderr())
+}
+
+pub(super) fn run_with(
+    raw: &[std::ffi::OsString],
+    out: &mut impl std::io::Write,
+    err: &mut impl std::io::Write,
+) -> Result<(), String> {
     let prog = raw.first().map_or_else(
         || "append_metadata".into(),
         |p| p.to_string_lossy().into_owned(),
@@ -81,7 +89,7 @@ pub fn run() -> Result<(), String> {
     let prog = prog.as_str();
     let args = match cli::parse(raw.get(1..).unwrap_or_default()) {
         Ok(Command::Help) => {
-            println!("{}", cli::help(prog));
+            let _ = writeln!(out, "{}", cli::help(prog));
             return Ok(());
         }
         Ok(Command::Run(args)) => args,
@@ -89,33 +97,36 @@ pub fn run() -> Result<(), String> {
     };
     let so_data = output::read_input(&args.input)?;
     let (stamped, metadata) = stamp(so_data, &args)?;
-    let footer_len = footer::METADATA_SIZE + usize::from(args.wasm) * WASM_SECTION_HEADER.len();
-    let payload = &stamped[..stamped.len() - footer_len];
 
     for warning in &args.warnings {
-        eprintln!("warning: {warning}");
+        let _ = writeln!(err, "warning: {warning}");
     }
     if args
         .output
         .extension()
         .is_none_or(|ext| ext != "duckdb_extension")
     {
-        eprintln!("warning: DuckDB expects a .duckdb_extension suffix for LOAD");
+        let _ = writeln!(
+            err,
+            "warning: DuckDB expects a .duckdb_extension suffix for LOAD"
+        );
     }
-    if args.abi_type != "CPP" && !args.wasm && !payload.is_empty() {
+    if args.abi_type != "CPP" && !args.wasm {
+        let payload = &stamped[..stamped.len() - footer::METADATA_SIZE];
         if let Some(note) = entry::entry_point_note_for_abi(
             payload,
             &args.output,
             &args.abi_type,
             &args.duckdb_version,
         ) {
-            eprintln!("warning: {note}");
+            let _ = writeln!(err, "warning: {note}");
         }
     }
 
     output::write_atomically(&args.output, &stamped)?;
 
-    println!(
+    let _ = writeln!(
+        out,
         "Written {} bytes → {} ({} for {})",
         stamped.len(),
         args.output.display(),
@@ -124,7 +135,7 @@ pub fn run() -> Result<(), String> {
     );
 
     if args.dump {
-        dump_fields(&metadata);
+        let _ = footer::dump_fields_to(&metadata, out);
     }
 
     Ok(())

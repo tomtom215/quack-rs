@@ -728,5 +728,16 @@ mod tests {
         assert_eq!(id_string(TypeId::Struct), None);
         assert_eq!(id_string(TypeId::Decimal), None);
         assert_eq!(id_string(TypeId::SqlNull), None);
+
+        // MED-02: GEOMETRY(...) collapses CRS strings even when single-quoted WKT2
+        // text contains unmatched parentheses or escaped quotes.
+        assert_eq!(
+            super::overload_key("GEOMETRY('PROJCS(\"a)b\", ''c)'')')"),
+            "GEOMETRY"
+        );
+        assert_eq!(
+            super::overload_key("LIST(GEOMETRY('WKT)('))"),
+            "LIST(GEOMETRY)"
+        );
     }
 }

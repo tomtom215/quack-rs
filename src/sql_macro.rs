@@ -483,6 +483,10 @@ fn validate_balanced_parens(body: &str, kind: &str) -> Result<Option<usize>, Ext
     Ok(first_top_level_semi)
 }
 
+fn advance_while(b: &[u8], i: usize, pred: impl Fn(u8) -> bool) -> usize {
+    i + b[i..].iter().take_while(|&&c| pred(c)).count()
+}
+
 /// Advances past a `DuckDB` numeric literal starting at ASCII digit `b[start]`.
 ///
 /// Mirrors `DuckDB`'s lexer so `0e'...'` stops after `0` (letting `e'...'` be
@@ -493,33 +497,17 @@ fn skip_number(b: &[u8], start: usize) -> usize {
     if b[i] == b'0' {
         match b.get(i + 1) {
             Some(b'x' | b'X') => {
-                i += 2;
-                while b
-                    .get(i)
-                    .is_some_and(|c| c.is_ascii_hexdigit() || *c == b'_')
-                {
-                    i += 1;
-                }
-                return i;
+                return advance_while(b, i + 2, |c| c.is_ascii_hexdigit() || c == b'_');
             }
             Some(b'b' | b'B') => {
-                i += 2;
-                while b.get(i).is_some_and(|c| matches!(*c, b'0' | b'1' | b'_')) {
-                    i += 1;
-                }
-                return i;
+                return advance_while(b, i + 2, |c| matches!(c, b'0' | b'1' | b'_'));
             }
             _ => {}
         }
     }
-    while b.get(i).is_some_and(|c| c.is_ascii_digit() || *c == b'_') {
-        i += 1;
-    }
+    i = advance_while(b, i, |c| c.is_ascii_digit() || c == b'_');
     if b.get(i) == Some(&b'.') && b.get(i + 1) != Some(&b'.') {
-        i += 1;
-        while b.get(i).is_some_and(|c| c.is_ascii_digit() || *c == b'_') {
-            i += 1;
-        }
+        i = advance_while(b, i + 1, |c| c.is_ascii_digit() || c == b'_');
     }
     if b.get(i).is_some_and(|c| matches!(*c, b'e' | b'E')) {
         let mut exp = i + 1;
@@ -527,10 +515,7 @@ fn skip_number(b: &[u8], start: usize) -> usize {
             exp += 1;
         }
         if b.get(exp).is_some_and(u8::is_ascii_digit) {
-            i = exp + 1;
-            while b.get(i).is_some_and(|c| c.is_ascii_digit() || *c == b'_') {
-                i += 1;
-            }
+            i = advance_while(b, exp, |c| c.is_ascii_digit() || c == b'_');
         }
     }
     i
@@ -1129,8 +1114,28 @@ mod tests {
         );
         assert_eq!(skip_number(b"0e'x'", 0), 1);
         assert_eq!(skip_number(b"1e5'x'", 0), 3);
-        assert_eq!(skip_number(b"0x1e + 1", 0), 4);
-        assert_eq!(skip_number(b"0b10_1 + 1", 0), 6);
+        assert_eq!(skip_number(b"xx 0x1e_f + 1", 3), 9);
+        assert_eq!(skip_number(b"xx 0b10_1 + 1", 3), 9);
+        assert_eq!(skip_number(b"xxx 0x1 + 1", 4), 7);
+        assert_eq!(skip_number(b"xxx 0b1 + 1", 4), 7);
+        // Start at non-zero offset (3) so `+ 1` vs `* 1` and `+= 1` vs `*= 1` diverge.
+        assert_eq!(skip_number(b"xx 12.34_5e+67_8 ", 3), 16);
+        assert_eq!(skip_number(b"xx 1.5e-20 ", 3), 10);
+        assert_eq!(skip_number(b"xx 1..2", 3), 4);
+        assert_eq!(skip_number(b"xx 1.2e'x'", 3), 6);
+
+        // `1_e'\'` consumes `1_` as numeric so `e` is standalone escape prefix (Err);
+        // `a'\'` is a 1-char non-E identifier so `'\'` terminates cleanly (Ok).
+        assert!(validate_scalar_parens(r"1_e'\'").is_err());
+        assert!(validate_scalar_parens(r"a'\'").is_ok());
+        // Top-level vs parenthesized semicolons, including unmatched `)` after `;`.
+        assert_eq!(
+            validate_balanced_parens("SELECT (1; 2); SELECT 3", "table").unwrap(),
+            Some(13)
+        );
+        assert_eq!(validate_balanced_parens("a; b", "scalar").unwrap(), Some(1));
+        assert_eq!(validate_balanced_parens("(a; b)", "scalar").unwrap(), None);
+        assert!(validate_balanced_parens("a; )", "scalar").is_err());
 
         assert_eq!(
             skip_double_quoted(br#"xxx "abcd""ef""#, 4, "scalar").unwrap(),
